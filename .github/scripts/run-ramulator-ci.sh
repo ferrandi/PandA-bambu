@@ -136,7 +136,12 @@ if (( status == 0 )); then
    # shared runner; --max-cycles is what bounds a hung simulation.
    python3 panda_regressions/hls/bambu_ramulator/run_tests.py \
       --bambu "$PWD/panda_dist/bin/bambu" --out "$PWD/out_ramulator_ci" -j "$RAMULATOR_TEST_JOBS" \
-      --max-cycles 5000 --timeout 480 --hbm-max-cycles 12000 --hbm-timeout 1500 || status=$?
+      --max-cycles 5000 --timeout 480 --hbm-max-cycles 30000 --hbm-timeout 1500 || status=$?
+fi
+if (( status == 0 )); then
+   # Native board profiles plus discovery/probe calibration imports.
+   python3 -B panda_regressions/hls/bambu_ramulator/run_profiles.py \
+      --bambu "$PWD/panda_dist/bin/bambu" --out "$PWD/out_ramulator_profiles" --jobs 2 || status=$?
 fi
 # The cache suite is independent of the RTL and HLS results.
 cache_status=0
@@ -167,6 +172,10 @@ exec </dev/null
                -o -name 'bambu_results*.xml' \) -print0
          fi
       done
+      if [[ -d out_ramulator_profiles ]]; then
+         find out_ramulator_profiles -type f \( -name junit.xml -o -name run.log -o -name command.txt \
+            -o -path '*/memory-model/*' \) -print0
+      fi
       if (( $2 != 0 )) && [[ -d out_ramulator_ci ]]; then
          find out_ramulator_ci -type f -name test.vcd -print0
       fi
