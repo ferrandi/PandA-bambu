@@ -49,8 +49,11 @@ namespace llvm
    /// the interface too, and two instances of the same module template (two hls4ml layers) would share a
    /// "weights" bundle with different data widths. Anything that is written (channels, state, this) keeps going
    /// through the parameter.
-   /// architecture.xml is not rewritten here: the remaining arguments keep their bambu.orig_index, which ArrPart
-   /// uses to find their entries, and the IR dump drops the entries and bundles of the removed ones.
+   /// The entry of the module in architecture.xml is updated in the same pass, so that it matches the new signature
+   /// whatever the order of the plugins: the parameters of the removed arguments are dropped, with their bundles
+   /// once no parameter uses them (global bundles are kept), the others are renumbered, and the kept arguments get
+   /// bambu.orig_index (and bambu.orig_name when missing) for the new positions. A module whose entry does not
+   /// match its LLVM signature is left untouched. The bundle clash is avoided only for the folded arguments.
    struct DFConstArgPass : public PassInfoMixin<DFConstArgPass>
    {
       /// topFnNames: comma separated top functions, which are never rewritten.
