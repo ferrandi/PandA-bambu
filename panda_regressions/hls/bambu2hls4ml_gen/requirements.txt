@@ -1,0 +1,4 @@
+hls4ml @ git+https://github.com/frabazz/hls4ml.git@14267fbb1fe3828e5b8abd9cb12a6aafb727a3dc
+tensorflow==2.14.0
+numpy==1.26.4
+quantizers==1.2.2
