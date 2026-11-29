@@ -56,7 +56,7 @@ jobs:
           bash .github/scripts/run-ramulator-ci.sh short
           "$RUNNER_TEMP/ramulator-short-results-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
       - name: Remove the test container
-        if: ${{ always() }}
+        if: ${{ always() && hashFiles('.github/scripts/run-ramulator-ci.sh') != '' }}
         run: bash .github/scripts/run-ramulator-ci.sh --cleanup short
       - name: Publish test summary
         if: ${{ !cancelled() }}

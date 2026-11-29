@@ -103,9 +103,11 @@ python3 -B panda_regressions/verilog/ramulator/run_tests.py \
    --bambu-prefix "$PWD/panda_dist" --out "$PWD/out_ramulator_rtl" \
    --junit "$PWD/out_ramulator_rtl/junit.xml" || status=$?
 if (( status == 0 )); then
+   # Per-case timeouts include the Verilator C++ build, which dominates on a
+   # shared runner; --max-cycles is what bounds a hung simulation.
    python3 panda_regressions/hls/bambu_ramulator/run_tests.py \
       --bambu "$PWD/panda_dist/bin/bambu" --out "$PWD/out_ramulator_ci" -j "$RAMULATOR_TEST_JOBS" \
-      --max-cycles 5000 --timeout 180 --hbm-max-cycles 12000 --hbm-timeout 600 || status=$?
+      --max-cycles 5000 --timeout 480 --hbm-max-cycles 12000 --hbm-timeout 1500 || status=$?
 fi
 # The cache suite is independent of the RTL and HLS results.
 cache_status=0
