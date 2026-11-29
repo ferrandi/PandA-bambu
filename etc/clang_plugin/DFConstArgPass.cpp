@@ -51,8 +51,8 @@
 
 #include "debug_print.hpp"
 
-#include <pugixml.hpp>
 #include <map>
+#include <pugixml.hpp>
 #include <string>
 #include <vector>
 
@@ -190,31 +190,23 @@ namespace llvm
 
             const auto xml_params = f.child("parameters").children("parameter");
             const auto n_params = static_cast<unsigned>(std::distance(xml_params.begin(), xml_params.end()));
+
             if(n_params != F->arg_size())
-            {
-               LLVM_DEBUG(dbgs() << "[DFConstArgProp] " << F->getName() << ": " << n_params
-                                 << " parameters in architecture.xml, " << F->arg_size()
-                                 << " arguments in the IR, skipped\n");
-               continue;
-            }
+               REPORT_FATAL_ERROR_WITH_REPORT(Twine(F->getName()) +
+                                              ": architecture.xml does not match the IR signature");
+
             f_info.parameters.resize(n_params);
-            auto aligned = true;
+
             for(auto param : xml_params)
             {
                const auto index = param.attribute("index").as_uint(n_params);
+
                if(index >= n_params || !f_info.parameters[index].empty())
-               {
-                  aligned = false;
-                  break;
-               }
+                  REPORT_FATAL_ERROR_WITH_REPORT(Twine(F->getName()) +
+                                                 ": invalid parameter index in architecture.xml");
+
                f_info.bundle_count[param.attribute("bundle").value()].usage_count++;
                f_info.parameters[index] = param;
-            }
-            if(!aligned)
-            {
-               LLVM_DEBUG(dbgs() << "[DFConstArgProp] " << F->getName()
-                                 << ": parameter indices in architecture.xml do not match the IR, skipped\n");
-               continue;
             }
 
             dataflow_functions.push_back(f_info);
@@ -272,11 +264,14 @@ namespace llvm
                }
                LLVM_DEBUG(dbgs() << "[DFConstArgProp] Argument " << arg_i << " of dataflow module " << F->getName()
                                  << " propagated: " << *C << "\n");
+
                arg.replaceAllUsesWith(C);
                removed_args.push_back(arg_i);
+
                auto param_node = f_info.parameters[arg_i];
                const std::string bundle_name = param_node.attribute("bundle").value();
                auto& bundle_info = f_info.bundle_count[bundle_name];
+
                if(!param_node.parent().remove_child(param_node))
                   REPORT_FATAL_ERROR_WITH_REPORT(Twine("Parameter ") + Twine(arg_i) + " of " + F->getName() +
                                                  " not found in architecture.xml");
@@ -319,6 +314,7 @@ namespace llvm
                   F->getArg(i)->addAttr(
                       llvm::Attribute::get(M.getContext(), "bambu.orig_index", std::to_string(new_index)));
                   f_info.parameters[i].attribute("index").set_value(new_index);
+
                   // On the opt path (.ll/.bc input) the tracking pass runs after CSROA, so the name is not set yet.
                   if(!F->getAttributes().getParamAttr(i, "bambu.orig_name").isStringAttribute())
                   {
