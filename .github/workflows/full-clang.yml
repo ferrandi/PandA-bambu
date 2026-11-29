@@ -219,6 +219,9 @@ jobs:
         run: >
           bash .github/scripts/run-ramulator-ci.sh long
           "$RUNNER_TEMP/ramulator-long-results-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+      - name: Remove the benchmark container
+        if: ${{ always() }}
+        run: bash .github/scripts/run-ramulator-ci.sh --cleanup long
       - name: Upload benchmark results and dependency build logs
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@v6
