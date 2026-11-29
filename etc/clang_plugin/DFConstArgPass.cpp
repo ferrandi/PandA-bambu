@@ -52,10 +52,16 @@
 #include "debug_print.hpp"
 
 #include <pugixml.hpp>
-#include <cassert>
 #include <map>
 #include <string>
 #include <vector>
+
+#define CREATE_FATAL_REPORT(msg) (llvm::Twine(msg) + " (" + __func__ + ":" + llvm::Twine(__LINE__) + ")")
+#define REPORT_FATAL_ERROR_WITH_REPORT(msg)         \
+   do                                               \
+   {                                                \
+      report_fatal_error(CREATE_FATAL_REPORT(msg)); \
+   } while(false)
 
 using namespace llvm;
 
@@ -271,17 +277,15 @@ namespace llvm
                auto param_node = f_info.parameters[arg_i];
                const std::string bundle_name = param_node.attribute("bundle").value();
                auto& bundle_info = f_info.bundle_count[bundle_name];
-               const auto param_removed = param_node.parent().remove_child(param_node);
-               assert(param_removed && "Parameter not found in architecture.xml");
-               (void)param_removed;
-               bundle_info.usage_count--;
-               assert(bundle_info.usage_count >= 0 && "Bundle used by fewer parameters than counted");
-               if(bundle_info.usage_count == 0 && std::string(bundle_info.node.attribute("global").as_string()) != "1")
+               if(!param_node.parent().remove_child(param_node))
+                  REPORT_FATAL_ERROR_WITH_REPORT(Twine("Parameter ") + Twine(arg_i) + " of " + F->getName() +
+                                                 " not found in architecture.xml");
+               if(--bundle_info.usage_count == 0 &&
+                  std::string(bundle_info.node.attribute("global").as_string()) != "1")
                {
-                  assert(!bundle_info.node.empty() && "Bundle of a parameter not declared in architecture.xml");
-                  const auto bundle_removed = bundle_info.node.parent().remove_child(bundle_info.node);
-                  assert(bundle_removed && "Bundle not found in architecture.xml");
-                  (void)bundle_removed;
+                  if(!bundle_info.node.parent().remove_child(bundle_info.node))
+                     REPORT_FATAL_ERROR_WITH_REPORT(Twine("Bundle ") + bundle_name + " of " + F->getName() +
+                                                    " not found in architecture.xml");
                   LLVM_DEBUG(dbgs() << "[DFConstArgProp] Bundle " << bundle_name << " of dataflow module "
                                     << F->getName() << " removed: no parameter uses it\n");
                }
@@ -320,9 +324,7 @@ namespace llvm
                   {
                      std::string name = f_info.parameters[i].attribute("name").value();
                      if(name.empty())
-                     {
                         name = f_info.parameters[i].attribute("port").value();
-                     }
                      F->getArg(i)->addAttr(llvm::Attribute::get(M.getContext(), "bambu.orig_name", name));
                   }
                   new_arg->setName(F->getArg(i)->getName());
@@ -387,12 +389,8 @@ namespace llvm
 
             std::vector<pugi::xml_node> kept_params;
             for(unsigned i = 0; i < f_info.parameters.size(); ++i)
-            {
                if(!llvm::is_contained(removed_args, i))
-               {
                   kept_params.push_back(f_info.parameters[i]);
-               }
-            }
             f_info.parameters = std::move(kept_params);
          }
          changed |= changed_any;
@@ -403,9 +401,7 @@ namespace llvm
          LLVM_DEBUG(dbgs() << "[DFConstArgProp] Saving the new architecture.xml\n");
          const auto arch_filename = outdirName + "/architecture.xml";
          if(!doc.save_file(arch_filename.c_str(), "  ", pugi::format_indent | pugi::format_no_empty_element_tags))
-         {
-            report_fatal_error(Twine("DFConstArgPass: cannot save ") + arch_filename);
-         }
+            REPORT_FATAL_ERROR_WITH_REPORT(Twine("Cannot save ") + arch_filename);
       }
 
       return changed ? PreservedAnalyses::none() : PreservedAnalyses::all();
