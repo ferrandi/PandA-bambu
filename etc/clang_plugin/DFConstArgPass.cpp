@@ -186,7 +186,7 @@ namespace llvm
             const auto n_params = static_cast<unsigned>(std::distance(xml_params.begin(), xml_params.end()));
             if(n_params != F->arg_size())
             {
-               LLVM_DEBUG(dbgs() << "[CSROA] " << F->getName() << ": " << n_params
+               LLVM_DEBUG(dbgs() << "[DFConstArgProp] " << F->getName() << ": " << n_params
                                  << " parameters in architecture.xml, " << F->arg_size()
                                  << " arguments in the IR, skipped\n");
                continue;
@@ -206,7 +206,7 @@ namespace llvm
             }
             if(!aligned)
             {
-               LLVM_DEBUG(dbgs() << "[CSROA] " << F->getName()
+               LLVM_DEBUG(dbgs() << "[DFConstArgProp] " << F->getName()
                                  << ": parameter indices in architecture.xml do not match the IR, skipped\n");
                continue;
             }
@@ -264,7 +264,7 @@ namespace llvm
                   params.push_back(arg.getType());
                   continue;
                }
-               LLVM_DEBUG(dbgs() << "[CSROA] Argument " << arg_i << " of dataflow module " << F->getName()
+               LLVM_DEBUG(dbgs() << "[DFConstArgProp] Argument " << arg_i << " of dataflow module " << F->getName()
                                  << " propagated: " << *C << "\n");
                arg.replaceAllUsesWith(C);
                removed_args.push_back(arg_i);
@@ -282,8 +282,8 @@ namespace llvm
                   const auto bundle_removed = bundle_info.node.parent().remove_child(bundle_info.node);
                   assert(bundle_removed && "Bundle not found in architecture.xml");
                   (void)bundle_removed;
-                  LLVM_DEBUG(dbgs() << "[CSROA] Bundle " << bundle_name << " of dataflow module " << F->getName()
-                                    << " removed: no parameter uses it\n");
+                  LLVM_DEBUG(dbgs() << "[DFConstArgProp] Bundle " << bundle_name << " of dataflow module "
+                                    << F->getName() << " removed: no parameter uses it\n");
                }
 
                changed_any = true;
@@ -400,7 +400,7 @@ namespace llvm
 
       if(changed)
       {
-         LLVM_DEBUG(dbgs() << "[CSROA] Saving the new architecture.xml\n");
+         LLVM_DEBUG(dbgs() << "[DFConstArgProp] Saving the new architecture.xml\n");
          const auto arch_filename = outdirName + "/architecture.xml";
          if(!doc.save_file(arch_filename.c_str(), "  ", pugi::format_indent | pugi::format_no_empty_element_tags))
          {
