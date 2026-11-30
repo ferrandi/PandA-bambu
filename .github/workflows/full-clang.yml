@@ -21,7 +21,7 @@ jobs:
     uses: ./.github/workflows/build-panda.yml
     with:
       package-name: bambu-clang-full
-      compilers: clang-4.0,clang-5.0,clang-6.0,clang-7,clang-8,clang-9,clang-10,clang-11,clang-12,clang-13,clang-16
+      compilers: clang-4.0,clang-5.0,clang-6.0,clang-7,clang-8,clang-9,clang-10,clang-11,clang-12,clang-13,clang-16,clang-19
       configure: --enable-opt --with-opt-level=2 --enable-release
     secrets: inherit
 
@@ -165,6 +165,13 @@ jobs:
       test-compiler: ${{matrix.compiler}}
     secrets: inherit  
 
+  openmp-task:
+    needs: [build, simulate-all]
+    uses: ./.github/workflows/reusable-openmp-task.yml
+    with:
+      package-name: ${{needs.build.outputs.package-name}}
+    secrets: inherit
+
   openmp-complex:
     needs: [build, simulate-all]
     uses: ./.github/workflows/reusable-openmp-complex.yml
@@ -173,9 +180,60 @@ jobs:
       test-compiler: I386_CLANG13
     secrets: inherit
 
+  ramulator-long:
+    name: Ramulator long benchmarks
+    needs: [build]
+    runs-on: [self-hosted, long]
+    timeout-minutes: 1440
+    permissions:
+      contents: read
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Checkout Bambu
+        uses: actions/checkout@v5
+        with:
+          submodules: false
+          persist-credentials: false
+      - name: Checkout pinned benchmark collection and its dependencies
+        run: |
+          git submodule update --init -- examples/ramulator-examples
+          git -C examples/ramulator-examples rev-parse HEAD
+          git -C examples/ramulator-examples submodule update --init --recursive
+          git submodule update --init -- ext/ramulator2-no-spdlog
+      - name: Download matching Bambu distribution
+        uses: ./.github/actions/storage-download
+        with:
+          name: ${{ needs.build.outputs.package-name }}
+          storage-url: ${{ secrets.CI_STORAGE_URL }}
+          username: ${{ secrets.CI_STORAGE_USER }}
+          password: ${{ secrets.CI_STORAGE_TOKEN }}
+      - name: Download Clang 13 when not bundled
+        run: |
+          bash .devcontainer/library-scripts/compiler-download.sh \
+            "$PWD/panda_dist/compilers" clang-13 "${LOCAL_COMPILERS_BACKUP:-}"
+      - name: Run all Ramulator benchmark suites
+        env:
+          RAMULATOR_BUILD_JOBS: '4'
+        run: >
+          bash .github/scripts/run-ramulator-ci.sh long
+          "$RUNNER_TEMP/ramulator-long-results-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+      - name: Remove the benchmark container
+        if: ${{ always() && hashFiles('.github/scripts/run-ramulator-ci.sh') != '' }}
+        run: bash .github/scripts/run-ramulator-ci.sh --cleanup long
+      - name: Upload benchmark results and dependency build logs
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v6
+        with:
+          name: ramulator-long-results-${{ github.run_id }}-${{ github.run_attempt }}
+          include-hidden-files: true
+          if-no-files-found: warn
+          path: ${{ runner.temp }}/ramulator-long-results-${{ github.run_id }}-${{ github.run_attempt }}/
+
   success:
     if: ${{ !cancelled() }}
-    needs: [grs, grs-vhdl, examples]
+    needs: [grs, grs-vhdl, examples, ramulator-long]
     runs-on: [self-hosted]
     steps:
       - name: Check GCC Regression Simple status
@@ -186,4 +244,7 @@ jobs:
         run: exit 1
       - name: Check Examples status
         if: ${{ needs.examples.result != 'success' }}
+        run: exit 1
+      - name: Check Ramulator long benchmarks status
+        if: ${{ needs['ramulator-long'].result != 'success' }}
         run: exit 1
