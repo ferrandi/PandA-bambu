@@ -68,16 +68,17 @@
 /// long double representing -infinite
 #define MINUS_INFINITE_LONG_DOUBLE (std::numeric_limits<long double>::min())
 
-/// macro used to solve problem of parameters used only in not-release
+/// Keep code used only by debug output (dropped with NDEBUG); variadic so the wrapped code may contain commas
 #ifdef NDEBUG
-#define DEBUG_PARAMETER(parameter)
+#define DEBUG_PARAMETER(...)
 #else
-#define DEBUG_PARAMETER(parameter) parameter
+#define DEBUG_PARAMETER(...) __VA_ARGS__
 #endif
+/// Keep code used only by assertions (dropped when HAVE_ASSERTS is 0); variadic so the wrapped code may contain commas
 #if HAVE_ASSERTS
-#define ASSERT_PARAMETER(parameter) parameter
+#define ASSERT_PARAMETER(...) __VA_ARGS__
 #else
-#define ASSERT_PARAMETER(parameter)
+#define ASSERT_PARAMETER(...)
 #endif
 
 /**
