@@ -29,6 +29,7 @@
 #define NDEBUG
 #endif
 #include "PointerResolutionPass.hpp"
+#include "UnreachableDefaultToLastCasePass.hpp"
 #include "plugin_includes.hpp"
 
 #include <llvm/ADT/STLExtras.h>
@@ -865,6 +866,7 @@ llvm::PassPluginLibraryInfo getdumpSSAPluginInfo()
              llvm::FunctionPassManager FPM3;
              FPM3.addPass(llvm::UnifyFunctionExitNodesPass());
              MPM.addPass(llvm::createModuleToFunctionPassAdaptor(std::move(FPM3)));
+             MPM.addPass(llvm::UnreachableDefaultToLastCasePass());
              MPM.addPass(llvm::PointerResolutionPass(llvm::outdir_name));
              // llvm::FunctionPassManager FPM4;
              // FPM4.addPass(llvm::GVNSinkPass());
@@ -938,6 +940,7 @@ static void loadPass(const llvm::PassManagerBuilder&, llvm::legacy::PassManagerB
    PM.add(llvm::createInstructionCombiningPass(1000));
    PM.add(llvm::createUnifyFunctionExitNodesPass());
    PM.add(llvm::createCFGSimplificationPass());
+   PM.add(new llvm::UnreachableDefaultToLastCasePass());
    PM.add(new llvm::PointerResolutionPass(llvm::outdir_name));
 
    PM.add(new llvm::CLANG_VERSION_SYMBOL_DUMP_SSA());
