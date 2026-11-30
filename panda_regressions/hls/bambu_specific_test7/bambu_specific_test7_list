@@ -21,3 +21,4 @@ test_complete_interface_valid.c --benchmark-name=test_complete_interface_valid -
 test_complete_interface_ovalid.c --benchmark-name=test_complete_interface_ovalid --top-fname=top_fun --generate-tb=BENCHMARKS_ROOT/testbench_complete_interface.c
 test_complete_interface_acknowledge.c --benchmark-name=test_complete_interface_acknowledge --top-fname=top_fun --generate-tb=BENCHMARKS_ROOT/testbench_complete_interface.c
 template_inline_pragma.cpp --benchmark-name=template_inline_pragma --top-fname=top_fun --generate-tb=BENCHMARKS_ROOT/testbench_complete_interface.c
+csroa_pointer_iv.cpp --benchmark-name=csroa_pointer_iv --top-fname=top --generate-tb=BENCHMARKS_ROOT/csroa_pointer_iv_tb.cpp

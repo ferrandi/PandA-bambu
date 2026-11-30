@@ -66,6 +66,9 @@
 #include <llvm/Transforms/IPO/Inliner.h>
 #include <llvm/Transforms/InstCombine/InstCombine.h>
 #include <llvm/Transforms/Scalar.h>
+#if LLVM_VERSION_MAJOR >= 7 && LLVM_VERSION_MAJOR < 13
+#include <llvm/Transforms/Utils.h> // createLoopSimplifyPass, in Scalar.h before LLVM 7
+#endif
 #include <llvm/Transforms/Scalar/ADCE.h>
 #include <llvm/Transforms/Scalar/GVN.h>
 #include <llvm/Transforms/Scalar/IndVarSimplify.h>
@@ -969,7 +972,9 @@ namespace
    ///
    /// The block holding `splitPoint` is cut in two, the switch is planted in the first half and
    /// the phi at `splitPoint`. The case blocks are left holding nothing but their branch, and
-   /// the switch default is an `unreachable` block: that is the diamond shape
+   /// the switch default is an `unreachable` block (the dump plugin's
+   /// UnreachableDefaultToLastCasePass hands it to the last case once LLVM is done with the
+   /// switch): that is the diamond shape
    /// PointerResolutionPass::runOnSwitchPointers recognises, which sinks the memory operations
    /// hanging off this pointer back into one copy per bank. Everything a caller needs to build
    /// the element pointer - the per-bank indices, computed once before the switch - comes back
@@ -1286,10 +1291,6 @@ namespace
    /// root GEP becomes a pointer into a bank, a load or a store taken straight off the base
    /// addresses element 0 and so is retargeted to bank 0, and the lifetime markers are
    /// dropped. Whatever hangs off a root GEP is never looked at.
-   ///
-   /// Calls are left alone on purpose: fixupCallInstructions has already run against the
-   /// same partition map and consumed the operands it owns, so any GEP it took over is dead
-   /// by now and is skipped here.
    template <typename PartInfoT>
    void applyArrayPartitionOnBase(Value* base, PartInfoT& partInfo, FnPartInfo* owner)
    {
@@ -1638,9 +1639,12 @@ namespace
    //
    // A call may take a partitioned object directly, or a GEP/BitCast of it. The operand is
    // classified by walking *up* to the object it is rooted at - the mirror of the downward
-   // walk used for the accesses - and is then expanded into one operand per bank when the
-   // callee has a partitioned version, or narrowed to the single bank it addresses when it
-   // does not.
+   // walk used for the accesses - and then, per callee parameter:
+   //  - partitioned parameter: the operand is the whole array (getWholeArrayBase, the very
+   //    predicate diffuseArrPartConfigs used to give both sides the same scheme), so it is
+   //    replaced by the caller's banks, one per callee bank;
+   //  - any other parameter: the operand addresses one element and is narrowed to the bank
+   //    holding it.
    // ==================================================================================
 
    struct OperandChain
@@ -2719,7 +2723,18 @@ namespace llvm
          {
             REPORT_FATAL_ERROR_WITH_REPORT("not able to retrieve the call graph");
          }
-         return exec(M);
+         // The legacy counterpart of the FPM_IV pipeline the new pass manager runs before CSROA.
+         bool changed = false;
+         for(Function& F : M)
+         {
+            if(F.isDeclaration())
+            {
+               continue;
+            }
+            changed |= runPointerIVToIndex(F, getAnalysis<LoopInfoWrapperPass>(F).getLoopInfo());
+            changed |= runGEPChainFold(F);
+         }
+         return exec(M) || changed;
 #else
          REPORT_FATAL_ERROR_WITH_REPORT("Call to runOnModule not expected with current LLVM version");
          return false;
@@ -2996,6 +3011,8 @@ static void loadPass(const llvm::PassManagerBuilder&, llvm::legacy::PassManagerB
 #else
    PM.add(llvm::createInstructionCombiningPass(true));
 #endif
+   // CustomSROA runs PointerIVToIndex first, which only rewrites loops that have a preheader
+   PM.add(llvm::createLoopSimplifyPass());
    PM.add(new llvm::CustomSROA());
    // PM.add(new llvm::ScalarizeSingletonArrayPass());
 }

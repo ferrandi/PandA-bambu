@@ -26,13 +26,19 @@
 
 namespace llvm
 {
+   class LoopInfo;
+
    /// Turn a loop-carried pointer walking an object (`*(res++)`, which SROA promotes to
    /// `p = phi T* [start, preheader], [gep T, p, C, latch]`) back into `start` + an integer
    /// index of the DataLayout index type, the way Vitis' "Eliminate pointer selection" does.
    /// CSROA can only partition accesses expressed as GEPs from the object itself: `p` is
    /// replaced by `gep T, start, idx`, and the GEPs chained on it are flattened by GEPChainFoldPass.
+   /// Returns whether F changed.
    ///
-   /// New pass manager only; it runs just before CSROA (LLVM >= 13).
+   /// It runs just before CSROA: through PointerIVToIndexPass with the new pass manager
+   /// (LLVM >= 13), called by CustomSROA::runOnModule with the legacy one.
+   bool runPointerIVToIndex(Function& F, LoopInfo& LI);
+
    struct PointerIVToIndexPass : public PassInfoMixin<PointerIVToIndexPass>
    {
       PreservedAnalyses run(Function& F, FunctionAnalysisManager& FAM);

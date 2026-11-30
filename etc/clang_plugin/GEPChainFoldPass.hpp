@@ -28,9 +28,12 @@ namespace llvm
 {
    /// Flatten `gep S, (gep T, p, ...), ...` chains into a single GEP rooted at `p`, so that CSROA
    /// only sees accesses expressed as GEPs from the object itself. LLVM >= 16 InstCombine no
-   /// longer merges a chain when that needs a new add.
+   /// longer merges a chain when that needs a new add. Returns whether F changed.
    ///
-   /// New pass manager only; it runs just before CSROA (LLVM >= 13).
+   /// It runs just before CSROA: through GEPChainFoldPass with the new pass manager
+   /// (LLVM >= 13), called by CustomSROA::runOnModule with the legacy one.
+   bool runGEPChainFold(Function& F);
+
    struct GEPChainFoldPass : public PassInfoMixin<GEPChainFoldPass>
    {
       PreservedAnalyses run(Function& F, FunctionAnalysisManager& FAM);

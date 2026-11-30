@@ -34,10 +34,8 @@
 #define NDEBUG
 #endif
 
-#include "llvm/Config/llvm-config.h"
-
-#if LLVM_VERSION_MAJOR >= 13
 #include "PointerIVToIndexPass.hpp"
+#include "llvm/Config/llvm-config.h"
 #include "llvm/IR/Module.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/Analysis/LoopInfo.h"
@@ -54,7 +52,11 @@ void processPhi(Loop* L, BasicBlock* pre, BasicBlock* latch, PHINode* phi, GetEl
    const DataLayout& DL = pre->getModule()->getDataLayout();
    Type* T = next->getSourceElementType();
    Value* start = phi->getIncomingValueForBlock(pre);
+#if LLVM_VERSION_MAJOR >= 7
    Type* idxGepTy = DL.getIndexType(next->getPointerOperandType());
+#else
+   Type* idxGepTy = DL.getIntPtrType(next->getPointerOperandType());
+#endif
 
    // phi == gep T, start, idx wherever phi is live, so every use can be swapped for it.
    auto* idx = PHINode::Create(idxGepTy, 2, phi->getName() + ".idx", phi);
@@ -76,9 +78,8 @@ void processPhi(Loop* L, BasicBlock* pre, BasicBlock* latch, PHINode* phi, GetEl
 }
 } // namespace
 
-PreservedAnalyses PointerIVToIndexPass::run(Function& F, FunctionAnalysisManager& FAM)
+bool llvm::runPointerIVToIndex(Function& F, LoopInfo& LI)
 {
-   auto& LI = FAM.getResult<LoopAnalysis>(F);
    bool changed = false;
    for(Loop* L : LI.getLoopsInPreorder())
    {
@@ -113,6 +114,11 @@ PreservedAnalyses PointerIVToIndexPass::run(Function& F, FunctionAnalysisManager
          changed = true;
       }
    }
-   return changed ? PreservedAnalyses::none() : PreservedAnalyses::all();
+   return changed;
 }
-#endif
+
+PreservedAnalyses PointerIVToIndexPass::run(Function& F, FunctionAnalysisManager& FAM)
+{
+   return runPointerIVToIndex(F, FAM.getResult<LoopAnalysis>(F)) ? PreservedAnalyses::none()
+                                                                  : PreservedAnalyses::all();
+}

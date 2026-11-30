@@ -32,10 +32,8 @@
 #define NDEBUG
 #endif
 
-#include "llvm/Config/llvm-config.h"
-
-#if LLVM_VERSION_MAJOR >= 13
 #include "GEPChainFoldPass.hpp"
+#include "llvm/Config/llvm-config.h"
 #include "llvm/IR/Module.h"
 #include "llvm/IR/Instructions.h"
 #include "llvm/IR/Constants.h"
@@ -56,7 +54,7 @@ void createConcatenateGEPs(const DataLayout& DL, GetElementPtrInst* rootGep, Get
    Value* firstIdx = nextGep->indices().begin()->get();
    auto* firstIdxConst = dyn_cast<ConstantInt>(firstIdx);
 
-   SmallVector<Value*> indices;
+   SmallVector<Value*, 8> indices;
    Value* newGep;
    // Case when the nextGep starts with 0
    if (firstIdxConst && firstIdxConst->isZero())
@@ -70,7 +68,11 @@ void createConcatenateGEPs(const DataLayout& DL, GetElementPtrInst* rootGep, Get
    {
       // General case
       indices.append(rootGep->idx_begin(), rootGep->idx_end() - 1);
+#if LLVM_VERSION_MAJOR >= 7
       Type* idxIntegerTy = DL.getIndexType(rootGep->getPointerOperandType());
+#else
+      Type* idxIntegerTy = DL.getIntPtrType(rootGep->getPointerOperandType());
+#endif
       Value* lastIdxVal = B.CreateSExtOrTrunc(*(rootGep->idx_end() - 1), idxIntegerTy);
       Value* firstIdxVal = B.CreateSExtOrTrunc(*nextGep->idx_begin(), idxIntegerTy);
       auto* add = B.CreateAdd(lastIdxVal, firstIdxVal);
@@ -126,7 +128,7 @@ bool processGEP(const DataLayout& DL, GetElementPtrInst* rootGep, SmallVector<We
 
 }
 
-PreservedAnalyses GEPChainFoldPass::run(Function& F, FunctionAnalysisManager& FAM)
+bool llvm::runGEPChainFold(Function& F)
 {
    LLVM_DEBUG(dbgs() << "Started Pass: GEP Chain Fold\n");
    bool changed = false;
@@ -146,8 +148,24 @@ PreservedAnalyses GEPChainFoldPass::run(Function& F, FunctionAnalysisManager& FA
       }
    }
 
+#if LLVM_VERSION_MAJOR >= 11
    RecursivelyDeleteTriviallyDeadInstructionsPermissive(possibleDeadInsts);
-   LLVM_DEBUG(dbgs() << "Ended Pass: GEP Chain Fold\n");
-   return changed ? PreservedAnalyses::none() : PreservedAnalyses::all();
-}
+#else
+   for(WeakTrackingVH& VH : possibleDeadInsts)
+   {
+      // a null handle is an instruction already deleted as the operand of an earlier one
+      auto* I = dyn_cast_or_null<Instruction>(VH);
+      if(I != nullptr && isInstructionTriviallyDead(I))
+      {
+         RecursivelyDeleteTriviallyDeadInstructions(I);
+      }
+   }
 #endif
+   LLVM_DEBUG(dbgs() << "Ended Pass: GEP Chain Fold\n");
+   return changed;
+}
+
+PreservedAnalyses GEPChainFoldPass::run(Function& F, FunctionAnalysisManager&)
+{
+   return runGEPChainFold(F) ? PreservedAnalyses::none() : PreservedAnalyses::all();
+}
