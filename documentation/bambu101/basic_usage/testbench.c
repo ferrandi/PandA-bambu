@@ -1,7 +1,7 @@
 #include "icrc.h"
 #include <stdio.h>
 
-unsigned short main()
+int main()
 {
    unsigned short crc = 245;
    unsigned char onech = 5;
@@ -15,5 +15,5 @@ unsigned short main()
 
    printf("res = %d\n", res);
    
-   return res;
+   return 0;
 }
