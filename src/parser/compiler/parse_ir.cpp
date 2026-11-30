@@ -98,24 +98,33 @@ void MergeIRArchiveFiles(const ParameterConstRef& Param, const CustomSet<std::st
    {
       THROW_ERROR("ar returns an error during archive extraction.");
    }
+   std::vector<std::filesystem::path> extracted_objects;
    for(const auto& archive_dir : archive_dirs)
    {
-      std::vector<std::filesystem::path> extracted_objects;
+      std::vector<std::filesystem::path> archive_objects;
       for(const auto& entry : std::filesystem::directory_iterator{archive_dir})
       {
          const auto fileExtension = entry.path().extension().string();
          if(fileExtension == ".o" || fileExtension == ".O")
          {
-            extracted_objects.emplace_back(entry.path());
+            archive_objects.emplace_back(entry.path());
          }
       }
-      std::sort(extracted_objects.begin(), extracted_objects.end());
-      for(const auto& object_path : extracted_objects)
-      {
-         INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level, "---Loading " + object_path.string());
-         TM->merge_ir_managers(ParseIRFile(Param, object_path.string()));
-      }
+      std::sort(archive_objects.begin(), archive_objects.end());
+      extracted_objects.insert(extracted_objects.end(), archive_objects.begin(), archive_objects.end());
    }
+   // A single batch merge gives the same IR as merging the objects one at a time in this order, but it does not
+   // rescan the whole (growing) IR manager at every object, which made library loading quadratic.
+   auto next_object = extracted_objects.cbegin();
+   TM->merge_ir_managers([&]() -> ir_managerRef {
+      if(next_object == extracted_objects.cend())
+      {
+         return nullptr;
+      }
+      const auto& object_path = *next_object++;
+      INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level, "---Loading " + object_path.string());
+      return ParseIRFile(Param, object_path.string());
+   });
    if(!Param->getOption<bool>(OPT_no_clean))
    {
       std::filesystem::remove_all(temp_path);
