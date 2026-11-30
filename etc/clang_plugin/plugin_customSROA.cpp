@@ -43,6 +43,8 @@
 #include "ArrPart.hpp"
 #include "DFConstArgPass.hpp"
 #include "ScalarizeArrayOfFifo.hpp"
+#include "GEPChainFoldPass.hpp"
+#include "PointerIVToIndexPass.hpp"
 #include "PointerResolutionPass.hpp"
 #include "ScalarizeSingletonBanks.hpp"
 #include "llvm/Transforms/Scalar/EarlyCSE.h"
@@ -2903,6 +2905,12 @@ llvm::PassPluginLibraryInfo getCustomSROAInfo()
                  // for the same nocapture/readonly facts CSROA needs.
                  MPM.addPass(llvm::ReversePostOrderFunctionAttrsPass());
 
+                 {
+                    FunctionPassManager FPM_IV;
+                    FPM_IV.addPass(llvm::PointerIVToIndexPass());
+                    FPM_IV.addPass(llvm::GEPChainFoldPass());
+                    MPM.addPass(llvm::createModuleToFunctionPassAdaptor(std::move(FPM_IV)));
+                 }
                  static auto BeforeOS = createOutputStream("before_CSROA.ll");
                  if(BeforeOS)
                     MPM.addPass(llvm::PrintModulePass(*BeforeOS));
