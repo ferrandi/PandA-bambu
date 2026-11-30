@@ -35,6 +35,7 @@
 #include "ir_manager.hpp"
 #include "refcount.hpp"
 #include "string_manipulation.hpp"
+#include "utility.hpp"
 
 #include <algorithm>
 #include <filesystem>
@@ -69,7 +70,7 @@ ir_managerRef ParseIRFile(const ParameterConstRef& Param, const std::string& f)
 }
 
 void MergeIRArchiveFiles(const ParameterConstRef& Param, const CustomSet<std::string>& archive_files,
-                         const ir_managerRef& TM, [[maybe_unused]] int debug_level)
+                         const ir_managerRef& TM, int DEBUG_PARAMETER(debug_level))
 {
    const auto temp_path = Param->getOption<std::filesystem::path>(OPT_output_temporary_directory) / "archives";
    std::filesystem::create_directories(temp_path);
