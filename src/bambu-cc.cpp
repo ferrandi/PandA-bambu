@@ -221,43 +221,7 @@ int main(int argc, char* argv_orig[])
          }
          if(Param->isOption(OPT_archive_files))
          {
-            const auto archive_files = Param->getOption<CustomSet<std::string>>(OPT_archive_files);
-            const auto output_temporary_directory =
-                Param->getOption<std::filesystem::path>(OPT_output_temporary_directory);
-            const auto temp_path = output_temporary_directory / "archives";
-            std::filesystem::create_directories(temp_path);
-            std::string command = "cd " + temp_path.string() + "\n";
-            for(const auto& archive_file : archive_files)
-            {
-               INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level, "---Reading " + archive_file);
-               if(!std::filesystem::exists(archive_file))
-               {
-                  THROW_ERROR("File " + archive_file + " does not exist");
-               }
-
-               command += " ar x " + std::filesystem::absolute(archive_file).lexically_proximate(temp_path).string() +
-                          " || touch error &\n";
-            }
-            command += " wait\n if [ -e \"error\" ]; then exit -1; fi";
-            if(IsError(PandaSystem(Param, command)))
-            {
-               THROW_ERROR("ar returns an error during archive extraction.");
-            }
-            for(const auto& archive : std::filesystem::directory_iterator{temp_path})
-            {
-               const auto fileExtension = archive.path().extension().string();
-               if(fileExtension != ".o" && fileExtension != ".O")
-               {
-                  continue;
-               }
-               INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level, "---Loading " + archive.path().string());
-               const auto TM_new = ParseIRFile(Param, archive.path().string());
-               TM->merge_ir_managers(TM_new);
-            }
-            if(!Param->getOption<bool>(OPT_no_clean))
-            {
-               std::filesystem::remove_all(temp_path);
-            }
+            MergeIRArchiveFiles(Param, Param->getOption<CustomSet<std::string>>(OPT_archive_files), TM, debug_level);
          }
          STOP_TIME(ir_time);
 
