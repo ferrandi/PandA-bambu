@@ -1459,7 +1459,8 @@ void __m_interface_mem_ramulator(double clock_period_ns, uint16_t channels_numbe
    (void)channels_number;
    (void)config_path;
    error("Ramulator2 was requested, but the MDPI driver has no Ramulator support. "
-         "Set RAMULATOR2_DIR to its installation prefix and rebuild the simulation.\n");
+         "Use a Bambu installation built with PANDA_BUILD_RAMULATOR, or set RAMULATOR2_DIR to a Ramulator "
+         "installation prefix, and rebuild the simulation.\n");
    ramulator_initialization_error();
 #endif
 }

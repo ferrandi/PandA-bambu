@@ -19,6 +19,14 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[2]
 
 
+def shipped_ramulator(bambu_prefix):
+    """Return the Ramulator 2 prefix installed with Bambu (PANDA_BUILD_RAMULATOR), if any."""
+    prefix = Path(bambu_prefix)
+    candidates = sorted([*prefix.glob("lib*/panda/ramulator"), *prefix.glob("lib/*/panda/ramulator")])
+    return next((path.resolve() for path in candidates
+                 if (path / "include/ramulator/base/config.h").is_file()), None)
+
+
 def execute(command, directory, env=None, timeout=180):
     with (directory / 'run.log').open('a') as log:
         log.write(shlex.join(map(str, command)) + '\n')
@@ -47,7 +55,9 @@ def main():
     parser.add_argument('--bambu-prefix', type=Path, default=ROOT / 'install')
     args = parser.parse_args()
     if not args.ramulator:
-        parser.error('export RAMULATOR2_DIR or supply --ramulator')
+        args.ramulator = shipped_ramulator(args.bambu_prefix)
+    if not args.ramulator:
+        parser.error('export RAMULATOR2_DIR, supply --ramulator, or use a Bambu prefix that ships Ramulator')
     prefix = args.ramulator.resolve()
     libdir = next((p for p in (prefix / 'lib', prefix / 'lib64') if (p / 'libramulator.so').is_file()), None)
     if not libdir:

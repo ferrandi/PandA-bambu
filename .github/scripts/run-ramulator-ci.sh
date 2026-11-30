@@ -135,9 +135,20 @@ trap 'ccache --show-log-stats || true' EXIT
 if [[ "$suite" == short ]]; then
    python3 -B -m unittest discover -s panda_regressions/hls/bambu_ramulator -p test_runner.py -v
 fi
-bash panda_regressions/hls/bambu_ramulator/prepare_ramulator.sh /work/ramulator-build
 source panda_dist/settings.sh
-export RAMULATOR2_DIR=/work/ramulator-build/install
+# Packages built with PANDA_BUILD_RAMULATOR ship the pinned Ramulator, which the
+# installed MDPI Makefile uses by default; older packages need a local build.
+shipped_ramulator=$(compgen -G "$PWD/panda_dist/lib*/panda/ramulator/lib/libramulator.so" | head -n1 || true)
+if [[ -n "$shipped_ramulator" ]]; then
+   echo "Using the Ramulator shipped with Bambu: ${shipped_ramulator%/lib/libramulator.so}"
+   # The benchmark collection requires an explicit installation prefix.
+   if [[ "$suite" == long ]]; then
+      export RAMULATOR2_DIR=${shipped_ramulator%/lib/libramulator.so}
+   fi
+else
+   bash panda_regressions/hls/bambu_ramulator/prepare_ramulator.sh /work/ramulator-build
+   export RAMULATOR2_DIR=/work/ramulator-build/install
+fi
 if [[ "$suite" == long ]]; then
    ./examples/ramulator-examples/run_tests.sh --all --no-compare --tag full-ci \
       2>&1 | tee ramulator-long.log

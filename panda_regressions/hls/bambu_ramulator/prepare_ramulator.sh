@@ -20,6 +20,9 @@ src="$root/ext/ramulator2-no-spdlog"
 jobs=${RAMULATOR_BUILD_JOBS:-${J:-2}}
 [[ $jobs =~ ^[1-9][0-9]*$ ]] || { echo "invalid build job count: $jobs" >&2; exit 2; }
 mkdir -p "$out"
+# yaml-cpp 0.7.0, fetched by Ramulator, declares a CMake minimum below 3.5,
+# which CMake >= 4 rejects unless this floor is given.
+export CMAKE_POLICY_VERSION_MINIMUM=${CMAKE_POLICY_VERSION_MINIMUM:-3.5}
 # An external build directory keeps both dependency downloads and build products
 # out of the submodule. No legacy-layout fallback: CI tests the public revision's
 # standard installation contract.

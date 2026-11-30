@@ -201,7 +201,6 @@ jobs:
           git submodule update --init -- examples/ramulator-examples
           git -C examples/ramulator-examples rev-parse HEAD
           git -C examples/ramulator-examples submodule update --init --recursive
-          git submodule update --init -- ext/ramulator2-no-spdlog
       - name: Download matching Bambu distribution
         uses: ./.github/actions/storage-download
         with:
@@ -209,6 +208,13 @@ jobs:
           storage-url: ${{ secrets.CI_STORAGE_URL }}
           username: ${{ secrets.CI_STORAGE_USER }}
           password: ${{ secrets.CI_STORAGE_TOKEN }}
+      - name: Checkout pinned Ramulator when the package does not ship it
+        run: |
+          if compgen -G 'panda_dist/lib*/panda/ramulator/lib/libramulator.so' > /dev/null; then
+            echo "panda_dist ships Ramulator; skipping the source checkout"
+          else
+            git submodule update --init -- ext/ramulator2-no-spdlog
+          fi
       - name: Download Clang 13 when not bundled
         run: |
           bash .devcontainer/library-scripts/compiler-download.sh \

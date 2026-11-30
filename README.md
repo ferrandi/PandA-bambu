@@ -115,7 +115,7 @@ The container target (`appimage_bundle`) runs a full cmake configure â†’ build â
 
 To supply a pre-downloaded runtime add `-DPANDA_APPIMAGE_RUNTIME_FILE=/path/to/runtime-x86_64`. To change staging dir use `-DPANDA_APPIMAGE_ROOT=/path/to/stage`. Keep normal installs (e.g. /opt/panda) in a separate build directory. For host-only packaging (no container) use `-DPANDA_APPIMAGE_BUILD_ENV=host`.
 
-Feature toggles: `-DPANDA_BUILD_BAMBU=ON`, `-DPANDA_BUILD_EUCALYPTUS=ON`, `-DPANDA_BUILD_CC=ON` (`bambu-cc`, required for libbambu/softfloat/softint/libm; default libbambu compiler `-DPANDA_LIBBAMBU_COMPILER=I386_CLANG13`), `-DPANDA_ENABLE_WERROR=ON` (default), `-DPANDA_ENABLE_DEBUG=ON/OFF`. Vendor deps (abseil/BuDDy/glaze/gzstream/mockturtle/or-tools/pugixml) are pulled from `ext/`.
+Feature toggles: `-DPANDA_BUILD_BAMBU=ON`, `-DPANDA_BUILD_EUCALYPTUS=ON`, `-DPANDA_BUILD_CC=ON` (`bambu-cc`, required for libbambu/softfloat/softint/libm; default libbambu compiler `-DPANDA_LIBBAMBU_COMPILER=I386_CLANG13`), `-DPANDA_ENABLE_WERROR=ON` (default), `-DPANDA_ENABLE_DEBUG=ON/OFF`, `-DPANDA_BUILD_RAMULATOR=ON/OFF` (build and install the pinned Ramulator 2 under `<prefix>/lib/panda/ramulator`; default ON when `ext/ramulator2-no-spdlog` is checked out). Vendor deps (abseil/BuDDy/glaze/gzstream/mockturtle/or-tools/pugixml) are pulled from `ext/`.
 
 Configure/build options of interest:
 - `-DPANDA_MIN_CLANG_VERSION` / `-DPANDA_MAX_CLANG_VERSION` to narrow clang plugin probing (defaults 4.0.0 and 20.0.0); results are cached per build tree.
@@ -157,11 +157,18 @@ etc/scripts/generate_bambu_parameter_registry.py \
 The `ext/ramulator2-no-spdlog` submodule pins the spdlog-free Ramulator2 fork;
 its source and license are maintained independently of Bambu.
 
-Build Ramulator2 with a C++20 compiler before running integrated co-simulation:
+The Bambu build compiles this revision and installs it under
+`<prefix>/lib/panda/ramulator` (`-DPANDA_BUILD_RAMULATOR=ON`, the default when the
+submodule is checked out; the Ramulator build downloads yaml-cpp and argparse).
+The installed MDPI driver uses it automatically, so no extra step is needed.
+The shipped library requires the GCC 13 (or newer) C++ runtime on the simulation host.
+
+To use another Ramulator2 build, install it with a C++20 compiler and select its
+prefix through `RAMULATOR2_DIR`, which overrides the shipped copy:
 
 ```bash
 git submodule update --init --recursive
-cmake -S ext/ramulator2-no-spdlog -B ext/ramulator2-no-spdlog/build -DCMAKE_BUILD_TYPE=Release
+cmake -S ext/ramulator2-no-spdlog -B ext/ramulator2-no-spdlog/build -DCMAKE_BUILD_TYPE=Release -DCMAKE_POLICY_VERSION_MINIMUM=3.5
 cmake --build ext/ramulator2-no-spdlog/build -j
 cmake --install ext/ramulator2-no-spdlog/build --prefix "$PWD/ext/ramulator2-no-spdlog/install"
 export RAMULATOR2_DIR="$PWD/ext/ramulator2-no-spdlog/install"
@@ -177,12 +184,13 @@ that memory. All backends advance once per accelerator cycle. `--channels-number
 the YAML preset controls DRAM channels. Set `RAMULATOR_OVERRIDE_CHANNELS=1` to
 match the DRAM channel count to Bambu. Memory presets are installed under
 `share/panda/libmdpi/configs`; `RAMULATOR2_CONFIG` selects a YAML preset.
-Keep `RAMULATOR2_DIR` set when using an installed Bambu so its MDPI driver can
-find the installed `include/ramulator` headers and shared library under `lib`
-(or `lib64`/a multiarch library directory). Any installation prefix is supported;
-the examples honor an explicit `RAMULATOR2_DIR` and otherwise use the local
-submodule installation. The MDPI driver records the library directory in its
-runtime search path, so `LD_LIBRARY_PATH` is unnecessary.
+Without `RAMULATOR2_DIR`, the installed MDPI driver uses the Ramulator shipped with
+Bambu (or, in a source checkout, `ext/ramulator2-no-spdlog/install`). An explicit
+`RAMULATOR2_DIR` may name any installation prefix with `include/ramulator` headers
+and the shared library under `lib` (or `lib64`/a multiarch library directory).
+The `ramulator-examples` scripts require an explicit `RAMULATOR2_DIR`; point it at
+`<prefix>/lib/panda/ramulator` to use the shipped copy. The MDPI driver records the
+library directory in its runtime search path, so `LD_LIBRARY_PATH` is unnecessary.
 
 Longer Ramulator benchmark suites and their scripts are isolated in the
 [`examples/ramulator-examples`](https://github.com/ferrandi/ramulator-examples)

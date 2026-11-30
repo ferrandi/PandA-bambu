@@ -1,11 +1,17 @@
 # Bambu + Ramulator CI suite
 
 The dedicated `Ramulator co-simulation` workflow builds Bambu with Clang 13,
-then runs a single test job. The test job checks out the exact Ramulator
-submodule revision, builds and installs it once, and reuses that installation
-for all 29 cases (20 smoke, six intermediate HBM and three memory-isolation cases). The workflow assumes the pinned public Ramulator revision
-provides the standard CMake installation layout. It never patches or overrides
-the submodule revision and does not fall back to a different memory backend.
+then runs a single test job. The Bambu build (`PANDA_BUILD_RAMULATOR`, default
+ON) compiles the exact Ramulator submodule revision and installs it with Bambu
+under `lib/panda/ramulator`, so the test job reuses that installation for all
+29 cases (20 smoke, six intermediate HBM and three memory-isolation cases) without
+building Ramulator. The installed MDPI `Makefile.mk` selects it when
+`RAMULATOR2_DIR` is unset, which is the contract the suite tests. Only for a
+distribution that does not ship Ramulator does the job check out the submodule
+and build it once with `prepare_ramulator.sh`. The pinned public Ramulator
+revision must provide the standard CMake installation layout; CI never patches
+or overrides the submodule revision and does not fall back to a different
+memory backend.
 
 The reusable workflow is called by the standard Fast Regressions (`minimal.yml`)
 after its existing Bambu build. Its result is included in the aggregate success
@@ -99,6 +105,19 @@ waveform after recording measured evidence to limit disk usage.
 
 ## Local use
 
+With a Bambu installation that ships Ramulator (the default build), no extra
+step is needed:
+
+```bash
+source install/settings.sh
+python3 panda_regressions/hls/bambu_ramulator/run_tests.py \
+  --bambu "$PWD/install/bin/bambu" --out "$PWD/out_ramulator_ci"
+```
+
+To test against an external Ramulator installation instead (or with a Bambu
+configured with `-DPANDA_BUILD_RAMULATOR=OFF`), build one and select it through
+`RAMULATOR2_DIR`:
+
 ```bash
 # This creates a fresh build and installation outside the submodule.
 # --checkout is for CI: it resets the submodule to the recorded Git revision.
@@ -112,7 +131,7 @@ python3 panda_regressions/hls/bambu_ramulator/run_tests.py \
 
 Use `--list` to print the case IDs, `--group smoke|hbm|isolation` to select a group,
 or repeat `--case ID` to run a subset.
-`RAMULATOR_BUILD_JOBS` controls the one-time dependency build parallelism.
+`RAMULATOR_BUILD_JOBS` controls the parallelism of `prepare_ramulator.sh`.
 `LD_LIBRARY_PATH` is deliberately removed from the test subprocess environment:
 the installed dependency must work through the MDPI driver's runtime path.
 
@@ -185,7 +204,7 @@ normal simulation evidence; missing summaries or a shared backend fail the test.
 The same reusable job also runs the production Verilog models against a fake
 RTL accelerator, the production MDPI IPC/driver and the installed Ramulator.
 These tests do not invoke Bambu. Both models are extracted directly from the
-technology library. The dependency is built only once for both suites.
+technology library. Both suites use the same Ramulator installation.
 
 ```bash
 python3 -B panda_regressions/verilog/ramulator/run_tests.py \
@@ -193,7 +212,8 @@ python3 -B panda_regressions/verilog/ramulator/run_tests.py \
   --junit /tmp/ramulator-rtl/junit.xml
 ```
 
-`RAMULATOR2_DIR` must name the standard installation prefix. The suite checks
+`RAMULATOR2_DIR` (or `--ramulator`) names a standard installation prefix; without
+either, the suite uses the Ramulator shipped under `--bambu-prefix`. The suite checks
 real read/write rejection at capacity, including absence of writes on rejection;
 minimal request/response queues of depth 1, 2, 4 and 64 with multiple channels;
 and AXI transaction queues of depth 1, 2 and 4. The minimal memory model exposes
