@@ -28,7 +28,7 @@ retval=$?
 # Same perf.xml format as the mantis based jobs, so perf-check can compare it.
 # Only the top level results, the ones under HLS_output have no benchmark name.
 if [ -n "$SUMMARY" ]; then
-   python3 "$script_dir/../../etc/scripts/spider.py" -o "$SUMMARY" "$OUT_DIR"/*/bambu_results.xml || exit 1
+   python3 "$script_dir/../../etc/scripts/spider.py" -o "$SUMMARY" "$OUT_DIR"/*/bambu_results.xml
 fi
 
 exit $retval

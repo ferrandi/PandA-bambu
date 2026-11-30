@@ -96,9 +96,10 @@ def main():
             print(f'[{name}] PASS', flush=True)
         except Exception:
             failures += 1
-            print(f'[{name}] FAIL', flush=True)
+            tail = log_tail(outdir / name, traceback.format_exc())
+            print(f'[{name}] FAIL\n{tail}', flush=True)
             ET.SubElement(testcase, 'failure', {'type': 'FAILURE'})
-            ET.SubElement(testcase, 'stdout').text = log_tail(outdir / name, traceback.format_exc())
+            ET.SubElement(testcase, 'stdout').text = tail
 
     testsuite.set('failures', str(failures))
     testsuites.set('failures', str(failures))
