@@ -1,0 +1,171 @@
+#!/usr/bin/env bash
+# Run a Ramulator CI suite inside a disposable ubuntu:24.04 container.
+#
+# Usage:
+#   run-ramulator-ci.sh short|long FRESH_RESULTS_DIR
+#   run-ramulator-ci.sh --cleanup short|long
+#
+# Requires the Docker CLI and daemon access on the runner host. The workspace
+# is copied into an anonymous volume instead of being bind mounted, so files
+# created as root inside the container never reach the runner workspace.
+#
+# The EXIT trap removes the container, but a SIGKILL of the job skips it. Two
+# safeguards bound such leaks: the container stops by itself after
+# RAMULATOR_CONTAINER_LIFETIME seconds (default: the job timeout), and the
+# workflow runs the --cleanup mode in an always() step.
+set -euo pipefail
+
+label=org.panda-bambu.ramulator-ci
+usage="Usage: $0 short|long FRESH_RESULTS_DIR | $0 --cleanup short|long"
+
+check_suite()
+{
+   case "$1" in
+      short|long) ;;
+      *) echo "Unknown Ramulator suite: $1" >&2; exit 2 ;;
+   esac
+}
+
+container_owner()
+{
+   # Unique per workflow job attempt, so cleanup never touches concurrent jobs.
+   printf '%s-%s-%s-%s' "${GITHUB_RUN_ID:-local}" "${GITHUB_RUN_ATTEMPT:-0}" "${GITHUB_JOB:-manual}" "$1"
+}
+
+remove_containers()
+{
+   local ids
+   ids=$(docker ps -aq "$@")
+   if [[ -n "$ids" ]]; then
+      # shellcheck disable=SC2086 # one container id per word
+      docker rm -fv $ids >/dev/null
+   fi
+}
+
+if [[ "${1:-}" == --cleanup ]]; then
+   (( $# == 2 )) || { echo "$usage" >&2; exit 2; }
+   check_suite "$2"
+   remove_containers --filter "label=$label.owner=$(container_owner "$2")"
+   exit 0
+fi
+
+(( $# == 2 )) || { echo "$usage" >&2; exit 2; }
+suite=$1
+check_suite "$suite"
+results_dir=$2
+case "$suite" in
+   short) default_lifetime=7200 ;;
+   long) default_lifetime=86400 ;;
+esac
+lifetime=${RAMULATOR_CONTAINER_LIFETIME:-$default_lifetime}
+[[ $lifetime =~ ^[1-9][0-9]*$ ]] || { echo "Invalid container lifetime: $lifetime" >&2; exit 2; }
+mkdir -- "$results_dir"
+
+# Containers of killed jobs stop when their lifetime expires; drop their volumes.
+remove_containers --filter "label=$label" --filter status=exited
+
+container=$(docker create --init --workdir /work --volume /work \
+   --label "$label=1" --label "$label.owner=$(container_owner "$suite")" \
+   --env RAMULATOR_BUILD_JOBS --env RAMULATOR_TEST_JOBS ubuntu:24.04 sleep "$lifetime")
+trap 'docker rm -fv "$container" >/dev/null' EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+docker start "$container" >/dev/null
+
+tar -cf - . | docker exec -i "$container" tar --no-same-owner -xf -
+
+# Scripts are passed with bash -c rather than on stdin: a child reading stdin
+# (a debconf prompt, a simulator) would otherwise consume the rest of the script.
+IFS= read -r -d '' benchmark_script <<'BENCHMARK' || true
+exec </dev/null
+export DEBIAN_FRONTEND=noninteractive
+suite=$1
+tools=(ca-certificates git curl wget xz-utils build-essential cmake python3 verilator gettext-base)
+if [[ "$suite" == long ]]; then
+   tools+=(clang binutils bc)
+fi
+apt-get update
+apt-get install --no-install-recommends -y "${tools[@]}"
+if [[ "$suite" == short ]]; then
+   python3 -B -m unittest discover -s panda_regressions/hls/bambu_ramulator -p test_runner.py -v
+fi
+bash panda_regressions/hls/bambu_ramulator/prepare_ramulator.sh /work/ramulator-build
+source panda_dist/settings.sh
+export RAMULATOR2_DIR=/work/ramulator-build/install
+if [[ "$suite" == long ]]; then
+   ./examples/ramulator-examples/run_tests.sh --all --no-compare --tag full-ci \
+      2>&1 | tee ramulator-long.log
+   exit
+fi
+
+status=0
+python3 -B panda_regressions/verilog/ramulator/run_tests.py \
+   --bambu-prefix "$PWD/panda_dist" --out "$PWD/out_ramulator_rtl" \
+   --junit "$PWD/out_ramulator_rtl/junit.xml" || status=$?
+if (( status == 0 )); then
+   # Per-case timeouts include the Verilator C++ build, which dominates on a
+   # shared runner; --max-cycles is what bounds a hung simulation.
+   python3 panda_regressions/hls/bambu_ramulator/run_tests.py \
+      --bambu "$PWD/panda_dist/bin/bambu" --out "$PWD/out_ramulator_ci" -j "$RAMULATOR_TEST_JOBS" \
+      --max-cycles 5000 --timeout 480 --hbm-max-cycles 12000 --hbm-timeout 1500 || status=$?
+fi
+# The cache suite is independent of the RTL and HLS results.
+cache_status=0
+python3 -B panda_regressions/hls/bambu_bus_cache/run_tests.py --ramulator \
+   --bambu "$PWD/panda_dist/bin/bambu" --out "$PWD/out_ramulator_cache" --jobs "$RAMULATOR_TEST_JOBS" \
+   --junit "$PWD/out_ramulator_cache/junit.xml" || cache_status=$?
+if (( status != 0 )); then
+   exit "$status"
+fi
+exit "$cache_status"
+BENCHMARK
+
+status=0
+docker exec "$container" bash -eo pipefail -c "$benchmark_script" ramulator-benchmark "$suite" </dev/null ||
+   status=$?
+
+IFS= read -r -d '' reports_script <<'REPORTS' || true
+exec </dev/null
+{
+   if [[ -d ramulator-build ]]; then
+      find ramulator-build -maxdepth 1 -type f \( -name '*.log' -o -name provenance.json \) -print0
+   fi
+   if [[ "$1" == short ]]; then
+      for output in out_ramulator_rtl out_ramulator_ci out_ramulator_cache; do
+         if [[ -d "$output" ]]; then
+            find "$output" -type f \( -name junit.xml -o -name 'summary.*' -o -name run.log \
+               -o -name command.txt -o -name input.xml -o -name evidence.json \
+               -o -name 'bambu_results*.xml' \) -print0
+         fi
+      done
+      if (( $2 != 0 )) && [[ -d out_ramulator_ci ]]; then
+         find out_ramulator_ci -type f -name test.vcd -print0
+      fi
+   else
+      if [[ -f ramulator-long.log ]]; then
+         printf '%s\0' ramulator-long.log
+      fi
+      runs=examples/ramulator-examples/.runs
+      if [[ -d "$runs" ]]; then
+         find "$runs" -type f \( -name batch.json -o -name metadata.json -o -name summary.csv \
+            -o -path '*/cases/*.json' -o -path '*/logs/*.gz' -o -path '*/logs/*.xml' \
+            -o -path '*/config_snapshot/*' \( -name inputs.json -o -name bambu_flags.json \
+               -o -name '*.yaml' -o -name '*.yml' \) \) -print0
+      fi
+   fi
+} | tar -cf - --null -T -
+REPORTS
+
+# Export reports after a benchmark failure as well. The runner extracts
+# them under its own account without restoring ownership from the container.
+report_status=0
+docker exec "$container" bash -eo pipefail -c "$reports_script" ramulator-reports "$suite" "$status" </dev/null |
+   tar --no-same-owner --no-same-permissions -xf - -C "$results_dir" || report_status=$?
+
+if (( report_status != 0 )); then
+   echo "Failed to export Ramulator reports (status $report_status)." >&2
+fi
+if (( status != 0 )); then
+   exit "$status"
+fi
+exit "$report_status"
