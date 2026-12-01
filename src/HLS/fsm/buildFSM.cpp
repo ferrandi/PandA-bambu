@@ -63,7 +63,10 @@
 #include <boost/graph/graph_traits.hpp>
 #include <boost/graph/incremental_components.hpp>
 
+#include <algorithm>
 #include <cmath>
+#include <list>
+#include <vector>
 
 #define PP_MAX_CYCLES_BOUNDED "max-cycles-bounded"
 #define DEFAULT_MAX_CYCLES_BOUNDED (8)
@@ -93,6 +96,30 @@ class OpVertexSchedSorter
       return sch.get_cstep(x) < sch.get_cstep(y);
    }
 };
+
+/**
+ * Return the unbounded operations of a state ordered by IR node id, without duplicates.
+ * Operation descriptors are pointers: ordering them directly makes the generated design depend on heap addresses
+ * (for example the names of the done signals of the multi-unbounded controller).
+ * @param ops is the list of operations
+ * @param dfg is the graph the operations belong to
+ * @return the ordered operations
+ */
+static std::vector<OpGraph::vertex_descriptor> ordered_unique_ops(const std::list<OpGraph::vertex_descriptor>& ops,
+                                                                  const OpGraph& dfg)
+{
+   using vd = OpGraph::vertex_descriptor;
+   const auto node_id = [&](const vd op) { return dfg.CGetNodeInfo(op).GetNodeId(); };
+   const auto id_less = [&](const vd lhs, const vd rhs) { return node_id(lhs) < node_id(rhs); };
+   std::vector<vd> res(ops.begin(), ops.end());
+   std::stable_sort(res.begin(), res.end(), id_less);
+   res.erase(std::unique(res.begin(), res.end()), res.end());
+   THROW_ASSERT(std::adjacent_find(res.begin(), res.end(), [&](const vd lhs, const vd rhs) {
+                   return !id_less(lhs, rhs);
+                }) == res.end(),
+                "distinct operations must not share an IR node id");
+   return res;
+}
 
 static FSMInfo::edgeData build_edge_condition(const CustomOrderedSet<unsigned int>& cfg_edge_ids,
                                               OpGraph::vertex_descriptor last_operation, stateTransitionType type)
@@ -665,11 +692,7 @@ DesignFlowStep_Status buildFSM::InternalExec()
                   call_states[s_curState].push_back(s_call);
                   if(call_operations.find(s_curState)->second.size() > 1)
                   {
-                     std::vector<operation_descriptor> ops(call_operations.find(s_curState)->second.begin(),
-                                                           call_operations.find(s_curState)->second.end());
-                     // TODO: ordering and uniqueness check might not be necessary
-                     std::sort(ops.begin(), ops.end());
-                     ops.erase(std::unique(ops.begin(), ops.end()), ops.end());
+                     const auto ops = ordered_unique_ops(call_operations.find(s_curState)->second, dfg);
                      fsm_info->addMultiUnboundedObj(s_curState, ops);
                   }
                }
@@ -755,11 +778,7 @@ DesignFlowStep_Status buildFSM::InternalExec()
                                              call_operations.find(previousState)->second.end(),
                                      "unexpected condition");
                         THROW_ASSERT(call_states.count(previousState), "unexpected condition");
-                        std::vector<operation_descriptor> ops(call_operations.find(previousState)->second.begin(),
-                                                              call_operations.find(previousState)->second.end());
-                        // TODO: ordering and uniqueness check might not be necessary
-                        std::sort(ops.begin(), ops.end());
-                        ops.erase(std::unique(ops.begin(), ops.end()), ops.end());
+                        const auto ops = ordered_unique_ops(call_operations.find(previousState)->second, dfg);
                         auto call_sets = call_states.find(previousState)->second;
                         THROW_ASSERT(s_cur.find(previousBB) != s_cur.end(), "unexpected condition");
                         auto edgeInfoObj = FSMInfo::buildUnboundedCondition(doneVariableLatencyOpEdgeCondition, ops,
@@ -818,11 +837,7 @@ DesignFlowStep_Status buildFSM::InternalExec()
                                "unexpected condition");
                   const auto waiting_state = call_states.at(s_curState).front();
 
-                  std::vector<operation_descriptor> ops(call_operations.at(s_curState).begin(),
-                                                        call_operations.at(s_curState).end());
-                  // TODO: ordering and uniqueness check might not be necessary
-                  std::sort(ops.begin(), ops.end());
-                  ops.erase(std::unique(ops.begin(), ops.end()), ops.end());
+                  const auto ops = ordered_unique_ops(call_operations.at(s_curState), dfg);
 
                   auto edgeInfoObj = FSMInfo::buildUnboundedCondition(runningVariableLatencyOpEdgeCondition, ops,
                                                                       s_curState, stEdgeNormal);
@@ -867,11 +882,7 @@ DesignFlowStep_Status buildFSM::InternalExec()
                ed.edgeSelector = stEdgeFeedback;
                if(call_states.count(s_curState))
                {
-                  std::vector<operation_descriptor> ops(call_operations.at(s_curState).begin(),
-                                                        call_operations.at(s_curState).end());
-                  // TODO: ordering and uniqueness check might not be necessary
-                  std::sort(ops.begin(), ops.end());
-                  ops.erase(std::unique(ops.begin(), ops.end()), ops.end());
+                  const auto ops = ordered_unique_ops(call_operations.at(s_curState), dfg);
                   ed = FSMInfo::buildUnboundedCondition(doneVariableLatencyOpEdgeCondition, ops, current_LP_first_state,
                                                         stEdgeFeedback);
                }
@@ -990,10 +1001,7 @@ DesignFlowStep_Status buildFSM::InternalExec()
             {
                if(call_operations.find(ls) != call_operations.end())
                {
-                  std::vector<operation_descriptor> ops(call_operations.at(ls).begin(), call_operations.at(ls).end());
-                  // TODO: ordering and uniqueness check might not be necessary
-                  std::sort(ops.begin(), ops.end());
-                  ops.erase(std::unique(ops.begin(), ops.end()), ops.end());
+                  const auto ops = ordered_unique_ops(call_operations.at(ls), dfg);
                   edgeInfoObj =
                       FSMInfo::buildUnboundedCondition(doneVariableLatencyOpEdgeCondition, ops, ls, edge_type);
                }
@@ -1017,11 +1025,7 @@ DesignFlowStep_Status buildFSM::InternalExec()
                   }
                   else
                   {
-                     std::vector<operation_descriptor> ops(call_operations.at(ls).begin(),
-                                                           call_operations.at(ls).end());
-                     // TODO: ordering and uniqueness check might not be necessary
-                     std::sort(ops.begin(), ops.end());
-                     ops.erase(std::unique(ops.begin(), ops.end()), ops.end());
+                     const auto ops = ordered_unique_ops(call_operations.at(ls), dfg);
 
                      auto edgeInfoObj1 =
                          FSMInfo::buildUnboundedCondition(doneVariableLatencyOpEdgeCondition, ops, ls, edge_type);

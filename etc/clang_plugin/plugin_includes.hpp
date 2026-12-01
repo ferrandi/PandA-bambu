@@ -34,6 +34,7 @@
 #include "llvm/ADT/DenseMapInfo.h"
 #include "llvm/ADT/Hashing.h"
 #include "llvm/ADT/STLExtras.h"
+#include "llvm/ADT/SetVector.h"
 #include "llvm/ADT/StringRef.h"
 #include "llvm/IR/Function.h"
 #include "llvm/IR/GlobalObject.h"
@@ -321,7 +322,8 @@ namespace llvm
          bool escaped;
          bool ipa_escaped;
          bool null;
-         std::set<const void*> vars;
+         /// insertion order, not pointer order: serialization numbers the variables in this order
+         llvm::SetVector<const void*> vars;
          pt_solution() : anything(false), nonlocal(false), escaped(false), ipa_escaped(false), null(false)
          {
          }
