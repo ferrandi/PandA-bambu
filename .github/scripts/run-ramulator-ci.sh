@@ -84,6 +84,19 @@ tools=(ca-certificates git curl wget xz-utils build-essential cmake python3 veri
 if [[ "$suite" == long ]]; then
    tools+=(clang binutils bc)
 fi
+# Canonical's archive and security hosts time out from the runners at times, and
+# the whole job then fails on apt. Fetch every pocket from the GARR mirror, on the
+# runners' research network, and fall back to Canonical's archive, which also
+# serves noble-security: apt's mirror method tries the next URI when one fails.
+printf '%s\n' http://it.archive.ubuntu.com/ubuntu/ http://archive.ubuntu.com/ubuntu/ >/etc/apt/mirrors.list
+cat >/etc/apt/sources.list.d/ubuntu.sources <<'SOURCES'
+Types: deb
+URIs: mirror+file:/etc/apt/mirrors.list
+Suites: noble noble-updates noble-backports noble-security
+Components: main universe restricted multiverse
+Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg
+SOURCES
+printf 'Acquire::Retries "3";\nAcquire::http::Timeout "10";\n' >/etc/apt/apt.conf.d/80-ci-network
 apt-get update
 apt-get install --no-install-recommends -y "${tools[@]}"
 if [[ "$suite" == short ]]; then
