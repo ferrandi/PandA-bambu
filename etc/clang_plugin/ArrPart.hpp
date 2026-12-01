@@ -341,6 +341,9 @@ auto findPartInfoInContainer(const ValueT* value, std::vector<PartInfoT>& partit
 void describeArrPartRequests(const ArrPartCtx& ctx);
 void printModuleOnFile(Module& M, const std::string& outPath);
 void diffuseArrPartConfigs(ArrPartCtx& arrPartCtx, const std::vector<std::string>& workQueue);
+/// The memory `v` points to as a whole array (through all-zero GEPs and bitcasts only), or nullptr when `v`
+/// addresses only a part of it. Two memories share a partition scheme exactly when a call links them this way.
+Value* getWholeArrayBase(Value* v);
 void populateArrPartCtx(Module& M, ArrPartCtx& arrPartCtx);
 bool isArrPartFunctionPresent(Module& M);
 FnPartInfo& getFnInfoOrDie(StringMap<FnPartInfo>& table, StringRef fnName);

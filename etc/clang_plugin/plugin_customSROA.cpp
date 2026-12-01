@@ -1795,41 +1795,8 @@ namespace
       return ptr;
    }
 
-   /// Whether the indices addressing *partitioned* dimensions are all constant zero. Only
-   /// then does the operand still denote the whole object, so the callee can be handed one
-   /// pointer per bank. Indices into non-partitioned dimensions are free to be anything and
-   /// are carried through to each bank unchanged.
-   bool partitioningIndicesAllZero(const std::vector<Value*>& indices, const PartitionScheme& scheme)
-   {
-      for(size_t i = 0; i < scheme.size(); i++)
-      {
-         if(scheme[i].format == PartInfoFormat::NONE)
-         {
-            continue;
-         }
-         auto* constIdx = dyn_cast<ConstantInt>(indices[i]);
-         if(constIdx == nullptr || !constIdx->isZero())
-         {
-            return false;
-         }
-      }
-      return true;
-   }
-
-   /// Does the operand still address the object as a whole, rather than one element of it?
-   bool addressesWholeObject(const OperandChain& chain)
-   {
-      if(chain.rootGep == nullptr)
-      {
-         return true;
-      }
-      std::vector<Value*> idxs(chain.rootGep->idx_begin(), chain.rootGep->idx_end());
-      Type* indexed = GetElementPtrInst::getIndexedType(chain.rootGep->getSourceElementType(), idxs);
-      return indexed != nullptr && indexed->isArrayTy();
-   }
-
-   /// The operand addresses one element, and the callee has no partitioned version: hand it
-   /// the single bank that element lives in.
+   /// The operand addresses one element, and the callee parameter receiving it is not
+   /// partitioned: hand it the single bank that element lives in.
    template <typename PartInfoT>
    void pushSingleBankOperand(IRBuilder<>& b, std::vector<Value*>& operands, const OperandChain& chain,
                               PartInfoT& partInfo, std::vector<Value*>& indices, ArrayType* partTy,
@@ -1880,63 +1847,52 @@ namespace
       operands.push_back(b.CreateGEP(bankGepSourceType<PartInfoT>(partTy), phiInst, indicesBank));
    }
 
-   /// Expand one call operand rooted at a partitioned object into the operands the callee
-   /// expects: every bank when it has a partitioned version, one bank otherwise.
+   /// Expand one call operand rooted at a partitioned object. `bankParamTys` holds the types of the callee
+   /// parameters receiving the banks, one per bank; empty when that parameter is not partitioned.
    template <typename PartInfoT>
-   void pushBankOperands(IRBuilder<>& b, std::vector<Value*>& operands, const OperandChain& chain,
-                         PartInfoT& partInfo, bool calleeIsPartitioned, FnPartInfo& callerFnPartInfo)
+   void pushBankOperands(IRBuilder<>& b, std::vector<Value*>& operands, Value* operand, const OperandChain& chain,
+                         PartInfoT& partInfo, ArrayRef<Type*> bankParamTys, FnPartInfo& callerFnPartInfo)
    {
+      // Same predicate diffuseArrPartConfigs used to give caller and callee the same scheme.
+      const bool wholeArray = getWholeArrayBase(operand) == chain.base;
+
+      if(!bankParamTys.empty())
+      {
+         if(!wholeArray)
+         {
+            reportUnsupportedAccess(chain.base, chain.rootGep,
+                                    "only a whole array can be passed to a partitioned parameter");
+         }
+         if(bankParamTys.size() != partInfo.getNumPartitions())
+         {
+            REPORT_FATAL_ERROR_WITH_REPORT("Caller and callee disagree on the number of banks of a partitioned "
+                                           "call operand");
+         }
+         // Bank k of the caller is bank k of the callee: same address, at most the pointer type differs.
+         for(uint64_t k = 0; k < bankParamTys.size(); k++)
+         {
+            operands.push_back(b.CreatePointerCast(partInfo.partitionMap.at(k), bankParamTys[k]));
+         }
+         return;
+      }
+
+      if(wholeArray)
+      {
+         // A callee that knows nothing about banks would see only one bank of a non-contiguous array.
+         // The builder still sits on the call being rewritten.
+         reportUnsupportedAccess(chain.base, &*b.GetInsertPoint(),
+                                 "whole partitioned array passed to a parameter with no partitioned version");
+      }
+      // A non-whole operand always has a root GEP, and addresses a single element.
       std::vector<Value*> indices;
-      ArrayType* partTy = nullptr;
-      if(chain.rootGep != nullptr)
-      {
-         if(!getPartitioningIndices(chain.rootGep, partInfo, indices))
-         {
-            reportUnsupportedAccess(chain.base, chain.rootGep,
-                                    "GEP call operand does not address the object from its base with enough "
-                                    "indices to select a partition");
-         }
-         partTy = getPartitionTypeFromGep(chain.rootGep, partInfo.getPartitionedDims());
-      }
-
-      if(!calleeIsPartitioned)
-      {
-         if(!addressesWholeObject(chain))
-         {
-            pushSingleBankOperand(b, operands, chain, partInfo, indices, partTy, callerFnPartInfo);
-            return;
-         }
-         if(chain.rootGep != nullptr)
-         {
-            // A GEP still denoting a whole (sub)array, handed to a callee that knows nothing
-            // about banks: it would see only one bank's worth of a non-contiguous array.
-            reportUnsupportedAccess(chain.base, chain.rootGep,
-                                    "whole-array GEP passed to a callee with no partitioned version");
-         }
-      }
-
-      // Whole-object operand: the indices into partitioned dimensions must all be zero,
-      // otherwise the operand denotes a slice spread across banks and no set of bank
-      // pointers can represent it. The old code silently zeroed every index here instead,
-      // which turned foo(&arr[i]) into foo(&arr[0]).
-      if(chain.rootGep != nullptr && !partitioningIndicesAllZero(indices, partInfo.scheme))
+      if(!getPartitioningIndices(chain.rootGep, partInfo, indices))
       {
          reportUnsupportedAccess(chain.base, chain.rootGep,
-                                 "a call operand indexing into a partitioned dimension cannot be passed as a "
-                                 "whole partitioned array");
+                                 "GEP call operand does not address the object from its base with enough "
+                                 "indices to select a partition");
       }
-
-      const uint64_t numBanks = calleeIsPartitioned ? partInfo.getNumPartitions() : 1;
-      for(uint64_t i = 0; i < numBanks; i++)
-      {
-         Value* ptr = partInfo.partitionMap.at(i);
-         if(chain.rootGep != nullptr)
-         {
-            std::vector<Value*> indicesBank = computeIndexCellInMemory(b, indices, partInfo, partTy);
-            ptr = b.CreateGEP(bankGepSourceType<PartInfoT>(partTy), ptr, indicesBank);
-         }
-         operands.push_back(replayTailLinks(ptr, chain, b));
-      }
+      ArrayType* partTy = getPartitionTypeFromGep(chain.rootGep, partInfo.getPartitionedDims());
+      pushSingleBankOperand(b, operands, chain, partInfo, indices, partTy, callerFnPartInfo);
    }
 
    void fixupSingleCallInstruction(ArrPartCtx& arrPartCtx, CallInst* callInst, FnPartInfo& callerFnPartInfo,
@@ -1972,11 +1928,28 @@ namespace
       const bool calleeHasPartitionedVersion =
           fnPartitionedIt != arrPartCtx.fnTable.end() && fnPartitionedIt->second.fnPartitioned != nullptr;
       const auto& DL = arrPartCtx.topFn->getParent()->getDataLayout();
+      FunctionType* newFnTy =
+          calleeHasPartitionedVersion ? fnPartitionedIt->second.fnPartitioned->getFunctionType() : nullptr;
 
       std::vector<Value*> operands;
       for(size_t i = 0; i < CALL_INST_ARG_SIZE(callInst); i++)
       {
          Value* operand = callInst->getArgOperand(i);
+
+         // Whether to expand into banks is decided per parameter, not per callee: a partitioned
+         // callee can still take a plain element pointer in its other parameters.
+         ArrayRef<Type*> bankParamTys;
+         if(calleeHasPartitionedVersion)
+         {
+            auto& calleeInfo = fnPartitionedIt->second;
+            // args were remapped onto fnPartitionedWithDupl: same lookup as arrPartCloneFunctionFinal.
+            auto argIt = findPartInfoInContainer(GET_ARG_PT(calleeInfo.fnPartitionedWithDupl, i), calleeInfo.args);
+            if(isArgPartitioned(argIt, calleeInfo.args))
+            {
+               // Operands are pushed in parameter order, so operands.size() is the next parameter index.
+               bankParamTys = newFnTy->params().slice(operands.size(), argIt->getNumPartitions());
+            }
+         }
 
          // One classification drives everything: walk up from the operand to the object it
          // is rooted at, then look that object up. The selection pass that picked this call
@@ -1992,6 +1965,10 @@ namespace
                                        "a call operand rooted at a partitioned object must be a plain GEP/BitCast "
                                        "chain: phi, select and similar merges are not supported");
             }
+            if(!bankParamTys.empty())
+            {
+               REPORT_WITH_PRINT(callInst, "Partitioned parameter receives an operand that is not partitioned");
+            }
             LLVM_DEBUG({
                dbgs() << "[CSROA] Processing other operand: ";
                operand->print(dbgs());
@@ -2005,8 +1982,12 @@ namespace
          const bool expanded =
              withPartInfoOfBase(chain.base, arrPartCtx, callerFnPartInfo, [&](auto& partInfo) {
                 printValueDebug("[CSROA] Expanding call operand rooted at: ", chain.base);
-                pushBankOperands(b, operands, chain, partInfo, calleeHasPartitionedVersion, callerFnPartInfo);
+                pushBankOperands(b, operands, operand, chain, partInfo, bankParamTys, callerFnPartInfo);
              });
+         if(!expanded && !bankParamTys.empty())
+         {
+            REPORT_WITH_PRINT(callInst, "Partitioned parameter receives an operand that is not partitioned");
+         }
 
          if(!expanded)
          {

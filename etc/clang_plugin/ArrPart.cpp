@@ -351,7 +351,7 @@ static bool isWholeArrayPointer(const Value* V)
 
 /// Walks back through whole-array GEPs and bitcasts to the memory a pointer refers to.
 /// Returns nullptr when the pointer addresses only a part of the memory (or its origin is unknown).
-static Value* getWholeArrayBase(Value* v)
+Value* getWholeArrayBase(Value* v)
 {
    while(!isa<AllocaInst>(v) && !isa<Argument>(v) && !isa<GlobalVariable>(v))
    {
