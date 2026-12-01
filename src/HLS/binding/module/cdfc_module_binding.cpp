@@ -521,6 +521,177 @@ void estimate_muxes(const connection_relation& con_rel, unsigned long long mux_p
    n_shared = n_tot_shared;
 }
 
+namespace
+{
+   /**
+    * Mux inputs and bound successors of one operation, classified as estimate_muxes classifies them.
+    * The mux estimation of a cluster of two operations only combines these per-operation sets, so computing them once
+    * per operation avoids walking the data flow graph again for each of the quadratically many pairs.
+    */
+   struct mux_signature
+   {
+      /// number of input ports of the operation
+      size_t n_ports = 0;
+      /// for each (possibly swapped) port index, the sorted distinct mux inputs tagged by their kind:
+      /// 0 register, 1 chained or undefined value, 2 chained output of a bound module, 3 registered output of a bound
+      /// module
+      std::vector<std::vector<std::tuple<unsigned int, unsigned int, unsigned int>>> inputs;
+      /// sorted distinct bound modules (assigned unit, unit index) the operation feeds through scalar data edges
+      std::vector<std::pair<unsigned int, unsigned int>> out_modules;
+      /// number of scalar data edges toward a bound module already counted in out_modules
+      unsigned int repeated_out_modules = 0;
+   };
+
+   mux_signature compute_mux_signature(const connection_relation& con_rel, gc_vertex_descriptor v, const OpGraph& data,
+                                       const hlsRef HLS)
+   {
+      const auto fu = HLS->Rfu;
+      const bool has_register_done = HLS->Rreg && HLS->Rreg->size() != 0;
+      const auto& v_con_rel = con_rel.find(v)->second;
+      mux_signature signature;
+      signature.n_ports = v_con_rel.size();
+      signature.inputs.resize(v_con_rel.size());
+      for(unsigned int port_index_actual = 0; port_index_actual < v_con_rel.size(); ++port_index_actual)
+      {
+         auto port_index = port_index_actual;
+         if(fu->get_ports_are_swapped(v))
+         {
+            port_index = port_index_actual == 0 ? 1 : 0;
+         }
+         if(port_index >= signature.inputs.size())
+         {
+            signature.inputs.resize(port_index + 1);
+         }
+         auto& port_inputs = signature.inputs[port_index];
+         for(const auto& triple : v_con_rel[port_index_actual])
+         {
+            switch(triple.first)
+            {
+               case no_def:
+               {
+                  port_inputs.emplace_back(1U, triple.second.first, 0U);
+                  break;
+               }
+               case no_phi_chained:
+               {
+                  const auto def_op = triple.second.second;
+                  if(fu->get_index(def_op) != INFINITE_UINT)
+                  {
+                     port_inputs.emplace_back(2U, fu->get_assign(def_op), fu->get_index(def_op));
+                  }
+                  else
+                  {
+                     port_inputs.emplace_back(1U, triple.second.first, 0U);
+                  }
+                  break;
+               }
+               case no_phi_no_chained:
+               case phi:
+               {
+                  const auto storage_value = triple.second.first;
+                  const auto def_op = triple.second.second;
+                  if(has_register_done)
+                  {
+                     port_inputs.emplace_back(0U, HLS->Rreg->get_register(storage_value), 0U);
+                  }
+                  else if(fu->get_index(def_op) != INFINITE_UINT)
+                  {
+                     port_inputs.emplace_back(3U, fu->get_assign(def_op), fu->get_index(def_op));
+                  }
+                  else
+                  {
+                     port_inputs.emplace_back(0U, storage_value, 0U);
+                  }
+                  break;
+               }
+               default:
+               {
+                  THROW_ERROR("unexpected connection code");
+               }
+            }
+         }
+      }
+      for(auto& port_inputs : signature.inputs)
+      {
+         std::sort(port_inputs.begin(), port_inputs.end());
+         port_inputs.erase(std::unique(port_inputs.begin(), port_inputs.end()), port_inputs.end());
+      }
+      unsigned int n_out_modules = 0;
+      for(const auto& oe : data.CGetOutEdges(v))
+      {
+         if(data.GetSelector(oe) & (DFG_SCA_SELECTOR | FB_DFG_SCA_SELECTOR))
+         {
+            const auto tgt = boost::target(oe, data);
+            if(fu->get_index(tgt) != INFINITE_UINT)
+            {
+               signature.out_modules.emplace_back(fu->get_assign(tgt), fu->get_index(tgt));
+               ++n_out_modules;
+            }
+         }
+      }
+      std::sort(signature.out_modules.begin(), signature.out_modules.end());
+      signature.out_modules.erase(std::unique(signature.out_modules.begin(), signature.out_modules.end()),
+                                  signature.out_modules.end());
+      signature.repeated_out_modules = n_out_modules - static_cast<unsigned int>(signature.out_modules.size());
+      return signature;
+   }
+
+   /// Number of elements in common between two sorted ranges without duplicates.
+   template <typename T>
+   size_t sorted_intersection_size(const std::vector<T>& lhs, const std::vector<T>& rhs)
+   {
+      size_t common = 0;
+      auto l = lhs.begin();
+      auto r = rhs.begin();
+      while(l != lhs.end() && r != rhs.end())
+      {
+         if(*l < *r)
+         {
+            ++l;
+         }
+         else if(*r < *l)
+         {
+            ++r;
+         }
+         else
+         {
+            ++common;
+            ++l;
+            ++r;
+         }
+      }
+      return common;
+   }
+
+   /**
+    * Same total_muxes and n_shared as estimate_muxes<false, false> on the cluster {v1, v2}: per port, the number of
+    * distinct inputs is the size of the union of the two operations' inputs, and a bound module counts as shared once
+    * for each data edge toward it beyond the first one.
+    */
+   void pair_mux_estimation(const mux_signature& s1, const mux_signature& s2, unsigned int& total_muxes,
+                            unsigned int& n_shared)
+   {
+      total_muxes = 0;
+      const auto n_ports = std::max(s1.inputs.size(), s2.inputs.size());
+      for(size_t port_index = 0; port_index < n_ports; ++port_index)
+      {
+         const auto size1 = port_index < s1.inputs.size() ? s1.inputs[port_index].size() : 0;
+         const auto size2 = port_index < s2.inputs.size() ? s2.inputs[port_index].size() : 0;
+         auto current_muxs = size1 + size2;
+         if(size1 && size2)
+         {
+            current_muxs -= sorted_intersection_size(s1.inputs[port_index], s2.inputs[port_index]);
+         }
+         if(current_muxs > 1)
+         {
+            total_muxes += static_cast<unsigned int>(current_muxs - 1);
+         }
+      }
+      n_shared = s1.repeated_out_modules + s2.repeated_out_modules +
+                 static_cast<unsigned int>(sorted_intersection_size(s1.out_modules, s2.out_modules));
+   }
+} // namespace
+
 struct slack_based_filtering : public filter_clique<gc_vertex_descriptor>
 {
    slack_based_filtering(const CustomUnorderedMap<OpGraph::vertex_descriptor, double>& _slack_time,
@@ -1338,6 +1509,14 @@ DesignFlowStep_Status cdfc_module_binding::InternalExec()
          regb->Exec();
       }
 
+      /// The mux estimation of each pair below combines per-operation data that does not change during the loop:
+      /// classify the sources of each candidate operation once instead of once per pair.
+      CustomUnorderedMap<gc_vertex_descriptor, mux_signature> mux_signatures;
+      for(const auto cv : all_candidate_vertices)
+      {
+         mux_signatures.emplace(cv, compute_mux_signature(con_rel, cv, fdfg, HLS));
+      }
+
       for(const auto& fu_cv : candidate_vertices)
       {
          auto fu_s1 = fu_cv.first;
@@ -1362,12 +1541,25 @@ DesignFlowStep_Status cdfc_module_binding::InternalExec()
          const auto fu_prec = allocation_information->get_prec(fu_s1);
          const auto cond1 = compute_condition1(lib_name, allocation_information, local_mux_time, fu_s1);
          const auto cond2 = compute_condition2(cond1, fu_prec, resource_area, small_normalized_resource_area);
+         const bool check_execution_frames = !disabling_slack_based_binding &&
+                                             !allocation_information->is_proxy_unit(fu_s1) &&
+                                             allocation_information->get_number_channels(fu_s1) < 2;
+         /// whether each operation takes at most one cycle on this unit, computed once per operation
+         CustomUnorderedMap<gc_vertex_descriptor, bool> single_cycle;
+         if(check_execution_frames)
+         {
+            for(const auto cv : fu_cv.second)
+            {
+               single_cycle[cv] = allocation_information->get_cycles(fu_s1, cv, sdg) <= 1;
+            }
+         }
 
          const auto cv_it_end = fu_cv.second.end();
          for(auto cv_it = fu_cv.second.begin(); cv_it != cv_it_end;)
          {
             auto cv1_it = cv_it;
             const auto& cv1_info = sdg.CGetNodeInfo(*cv1_it);
+            const auto& cv1_signature = mux_signatures.at(*cv1_it);
             INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level, "-->First operation is " + cv1_info.vertex_name);
             ++cv_it;
             for(auto cv2_it = cv_it; cv2_it != cv_it_end; ++cv2_it)
@@ -1382,10 +1574,7 @@ DesignFlowStep_Status cdfc_module_binding::InternalExec()
                                      ")");
                   continue;
                }
-               if(!disabling_slack_based_binding && !allocation_information->is_proxy_unit(fu_s1) &&
-                  allocation_information->get_number_channels(fu_s1) < 2 &&
-                  allocation_information->get_cycles(fu_s1, *cv1_it, sdg) <= 1 &&
-                  allocation_information->get_cycles(fu_s1, *cv2_it, sdg) <= 1)
+               if(check_execution_frames && single_cycle.at(*cv1_it) && single_cycle.at(*cv2_it))
                {
                   INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level, "---Checking for execution frames");
                   if(clock_cycle <
@@ -1424,12 +1613,19 @@ DesignFlowStep_Status cdfc_module_binding::InternalExec()
                   continue;
                }
 
-               _w = weight_computation(cond1, cond2, *cv1_it, *cv2_it, local_mux_time, dfg, fu, slack_time,
-                                       starting_time,
+               const auto& cv2_signature = mux_signatures.at(*cv2_it);
+               unsigned int total_muxes = 0;
+               unsigned int n_shared = 0;
+               if(cv1_signature.n_ports == cv2_signature.n_ports)
+               {
+                  pair_mux_estimation(cv1_signature, cv2_signature, total_muxes, n_shared);
+               }
+               _w = weight_from_mux_estimation(
+                   cond1, cond2, *cv1_it, *cv2_it, local_mux_time, dfg, fu, slack_time, starting_time,
 #ifdef HC_APPROACH
-                                       hc,
+                   hc,
 #endif
-                                       con_rel, controller_delay, fu_prec);
+                   controller_delay, fu_prec, cv1_signature.n_ports, cv2_signature.n_ports, total_muxes, n_shared);
                // std::cerr << "possible sharing between " << cv1_info.vertex_name << " and " << GET_NAME(sdg,
                // *cv2_it) << ", but.... maybe next time " << _w << " " << mux_time  << " -- " + STR(s2c[*cv1_it]) +
                // "->" + STR(s2c[*cv2_it])<<  std::endl;
@@ -2470,17 +2666,8 @@ bool cdfc_module_binding::can_be_clustered(OpGraph::vertex_descriptor v, const O
 }
 
 int cdfc_module_binding::weight_computation(bool cond1, bool cond2, OpGraph::vertex_descriptor v1,
-                                            OpGraph::vertex_descriptor v2, const double mux_time,
-                                            const OpGraph&
-#ifndef NDEBUG
-                                                fsdg
-#endif
-                                            ,
-                                            fu_bindingConstRef
-#ifdef HC_APPROACH
-                                                fu
-#endif
-                                            ,
+                                            OpGraph::vertex_descriptor v2, const double mux_time, const OpGraph& fsdg,
+                                            fu_bindingConstRef fu,
                                             const CustomUnorderedMap<OpGraph::vertex_descriptor, double>& slack_time,
                                             CustomUnorderedMap<OpGraph::vertex_descriptor, double>& starting_time,
 #ifdef HC_APPROACH
@@ -2489,35 +2676,66 @@ int cdfc_module_binding::weight_computation(bool cond1, bool cond2, OpGraph::ver
                                             connection_relation& con_rel, double controller_delay,
                                             unsigned long long prec)
 {
-   INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
-                  "-->Weight computation of " + fsdg.CGetNodeInfo(v1).vertex_name + "-->" +
-                      fsdg.CGetNodeInfo(v2).vertex_name);
-   size_t _w = 1;
-   size_t threshold1, threshold2;
-   size_t in1 = con_rel.find(v1)->second.size();
-   size_t in2 = con_rel.find(v2)->second.size();
+   const auto in1 = con_rel.find(v1)->second.size();
+   const auto in2 = con_rel.find(v2)->second.size();
    unsigned int total_muxes = 0;
+   unsigned int n_shared = 0;
    if(in1 == in2)
    {
-      // std::cerr << "same number of operand" << std::endl;
-      size_t n_inputs = in1;
-      threshold1 = 2 * n_inputs;
       CustomUnorderedMap<gc_vertex_descriptor, gc_vertex_descriptor> converter;
       std::vector<gc_vertex_descriptor> cluster(2);
       converter[v1] = v1;
       cluster[0] = v1;
       converter[v2] = v2;
       cluster[1] = v2;
-      unsigned int n_shared;
       double mux_area_estimation, mux_time_estimation;
       estimate_muxes<false, false>(con_rel, prec, mux_time_estimation, mux_area_estimation, cluster, total_muxes,
                                    n_shared, converter, HLSMgr, HLS, debug_level);
+   }
+   return weight_from_mux_estimation(cond1, cond2, v1, v2, mux_time, fsdg, fu, slack_time, starting_time,
+#ifdef HC_APPROACH
+                                     hc,
+#endif
+                                     controller_delay, prec, in1, in2, total_muxes, n_shared);
+}
+
+int cdfc_module_binding::weight_from_mux_estimation(
+    bool cond1, bool cond2, OpGraph::vertex_descriptor v1, OpGraph::vertex_descriptor v2, const double mux_time,
+    const OpGraph&
+#if !defined(NDEBUG) || defined(HC_APPROACH)
+        fsdg
+#endif
+    ,
+    fu_bindingConstRef
+#ifdef HC_APPROACH
+        fu
+#endif
+    ,
+    const CustomUnorderedMap<OpGraph::vertex_descriptor, double>& slack_time,
+    CustomUnorderedMap<OpGraph::vertex_descriptor, double>& starting_time,
+#ifdef HC_APPROACH
+    spec_hierarchical_clustering& hc,
+#endif
+    double controller_delay,
+    unsigned long long
+#ifndef NDEBUG
+        prec
+#endif
+    ,
+    size_t in1, size_t in2, unsigned int total_muxes, unsigned int n_shared)
+{
+   INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
+                  "-->Weight computation of " + fsdg.CGetNodeInfo(v1).vertex_name + "-->" +
+                      fsdg.CGetNodeInfo(v2).vertex_name);
+   size_t _w = 1;
+   size_t threshold1, threshold2;
+   if(in1 == in2)
+   {
+      size_t n_inputs = in1;
+      threshold1 = 2 * n_inputs;
       INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
                      "---total_muxes=" + STR(total_muxes) + " n_shared=" + STR(n_shared) +
                          " n_inputs=" + STR(n_inputs));
-      // std::cerr << "total_muxes " << total_muxes << " n_shared " << n_shared << " n_inputs " << n_inputs << " " <<
-      // GET_OP(fsdg, v1) + "-" + GET_OP(fsdg, v2) << std::endl;
-
       if(total_muxes > n_inputs)
       {
          _w = n_inputs;
@@ -2534,7 +2752,6 @@ int cdfc_module_binding::weight_computation(bool cond1, bool cond2, OpGraph::ver
       threshold1 = 2 * std::max(in1, in2);
       threshold2 = threshold1;
    }
-   // std::cerr << "_w=" << _w << std::endl;
 
    double max_starting_time = std::max(starting_time.find(v1)->second, starting_time.find(v2)->second);
    if(max_starting_time < controller_delay && total_muxes > 0)
