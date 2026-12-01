@@ -74,9 +74,13 @@ void MergeIRArchiveFiles(const ParameterConstRef& Param, const CustomSet<std::st
 {
    const auto temp_path = Param->getOption<std::filesystem::path>(OPT_output_temporary_directory) / "archives";
    std::filesystem::create_directories(temp_path);
+   // The merge order determines the IR node ids: do not depend on the iteration order of CustomSet, which is not
+   // stable across processes when unordered containers are enabled.
+   std::vector<std::string> sorted_archive_files(archive_files.begin(), archive_files.end());
+   std::sort(sorted_archive_files.begin(), sorted_archive_files.end());
    std::vector<std::filesystem::path> archive_dirs;
    std::string command = "cd " + temp_path.string() + "\n";
-   for(const auto& archive_file : archive_files)
+   for(const auto& archive_file : sorted_archive_files)
    {
       INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level, "---Reading " + archive_file);
       if(!std::filesystem::exists(archive_file))
@@ -84,9 +88,9 @@ void MergeIRArchiveFiles(const ParameterConstRef& Param, const CustomSet<std::st
          THROW_ERROR("File " + archive_file + " does not exist");
       }
       // Archives are extracted concurrently and different archives may contain members with the same name (e.g.,
-      // isnan.o in libbambu and libsoftfloat): a shared directory would keep only the member written last.
-      const auto archive_dir =
-          temp_path / (STR(archive_dirs.size()) + "_" + std::filesystem::path(archive_file).stem().string());
+      // isnan.o in libbambu and libsoftfloat): a shared directory would keep only the member written last. The index
+      // alone names the directory, so long archive names cannot exceed NAME_MAX.
+      const auto archive_dir = temp_path / STR(archive_dirs.size());
       std::filesystem::create_directories(archive_dir);
       command += " (cd " + archive_dir.filename().string() + " && ar x " +
                  std::filesystem::absolute(archive_file).lexically_proximate(archive_dir).string() +

@@ -50,8 +50,8 @@ ir_managerRef ParseIRFile(const ParameterConstRef& Param, const std::string& f);
  * Extract the objects contained in the given archives and merge their IR into an IR manager.
  *
  * Each archive is extracted in a private directory, so that members with the same name in different archives are all
- * preserved. Objects are merged following the archive order and then the member name order, which keeps the IR node
- * numbering independent of the extraction timing.
+ * preserved. Objects are merged following the sorted archive paths and then the member name order, which keeps the IR
+ * node numbering independent of the extraction timing and of the container iteration order.
  *
  * @param Param is the set of input parameters
  * @param archive_files is the set of archives to be loaded
