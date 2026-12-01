@@ -1056,21 +1056,27 @@ void ir_manager::merge_ir_managers_impl(const ir_managerRef& source_ir_manager, 
    /// Inside a batch the references of this instance are not fixed between merges: the scans below resolve them through
    /// their index, which yields the node a FixIRReindex would have bound them to
    const ir_manager* const resolver = batch ? this : nullptr;
-   /// Visit either every index or, inside a batch, only the candidate ones (in the same increasing order)
+   /// Visit either every index or, inside a batch, only the candidate ones (in the same increasing order). The
+   /// candidate set does not change while the symbol tables are built, so a single iterator walks it.
+   std::set<unsigned int>::const_iterator candidate_it;
+   const auto candidate_index = [&]() -> unsigned int {
+      return candidate_it == batch->candidates.end() ? std::numeric_limits<unsigned int>::max() : *candidate_it;
+   };
    const auto first_index = [&]() -> unsigned int {
       if(!batch)
       {
          return 0U;
       }
-      return batch->candidates.empty() ? std::numeric_limits<unsigned int>::max() : *batch->candidates.begin();
+      candidate_it = batch->candidates.begin();
+      return candidate_index();
    };
    const auto next_index = [&](unsigned int idx) -> unsigned int {
       if(!batch)
       {
          return idx + 1U;
       }
-      const auto it = batch->candidates.upper_bound(idx);
-      return it == batch->candidates.end() ? std::numeric_limits<unsigned int>::max() : *it;
+      ++candidate_it;
+      return candidate_index();
    };
 
 #ifndef NDEBUG
