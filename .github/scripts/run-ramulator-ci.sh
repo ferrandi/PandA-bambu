@@ -88,7 +88,23 @@ fi
 # the whole job then fails on apt. Fetch every pocket from the GARR mirror, on the
 # runners' research network, and fall back to Canonical's archive, which also
 # serves noble-security: apt's mirror method tries the next URI when one fails.
-printf '%s\n' http://it.archive.ubuntu.com/ubuntu/ http://archive.ubuntu.com/ubuntu/ >/etc/apt/mirrors.list
+# Without a priority apt picks the first mirror at random (apt-transport-mirror(1));
+# GARR gets priority 1, and Canonical, with none, is tried last.
+# apt retries every file on a mirror before moving to the next one, so a mirror
+# whose connections hang costs minutes per file: GARR is left out when it does not
+# accept a connection, unless Canonical does not either.
+garr=it.archive.ubuntu.com
+canonical=archive.ubuntu.com
+accepts_connections()
+{
+   timeout 10 bash -c "exec 3<>/dev/tcp/$1/80" 2>/dev/null
+}
+if accepts_connections "$garr" || ! accepts_connections "$canonical"; then
+   printf 'http://%s/ubuntu/\tpriority:1\nhttp://%s/ubuntu/\n' "$garr" "$canonical"
+else
+   echo "$garr does not accept connections: using $canonical only" >&2
+   printf 'http://%s/ubuntu/\n' "$canonical"
+fi >/etc/apt/mirrors.list
 cat >/etc/apt/sources.list.d/ubuntu.sources <<'SOURCES'
 Types: deb
 URIs: mirror+file:/etc/apt/mirrors.list
