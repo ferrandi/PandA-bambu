@@ -582,6 +582,11 @@ class FSMInfo
    void writeDot(const std::filesystem::path& file_name, FunctionBehaviorConstRef FB, hlsRef HLS,
                  const int detail_level = 0) const;
 
+   /**
+    * Create the multi-unbounded controller of a state.
+    * @param s is the state
+    * @param ops are the unbounded operations of the state: distinct, in the order their done signals are generated
+    */
    void addMultiUnboundedObj(state_descriptor s, const std::vector<operation_descriptor>& ops);
 
    void specialiseMu(structural_objectRef& mu_mod, generic_objRef mu, bool is_function_pipelined) const;
