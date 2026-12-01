@@ -740,8 +740,16 @@ DesignFlowStep_Status simple_code_motion::InternalExec()
          return false;
       }
       CustomUnorderedSet<unsigned int> visited;
-      std::vector<unsigned int> pending(list_of_bloc.at(source)->list_of_pred.begin(),
-                                        list_of_bloc.at(source)->list_of_pred.end());
+      // Predecessors are pushed one at a time: range construction/insert followed by pop_back makes GCC 15 report a
+      // spurious -Wfree-nonheap-object on the vector destructor.
+      std::vector<unsigned int> pending;
+      const auto push_predecessors = [&](const unsigned int block) {
+         for(const auto predecessor : list_of_bloc.at(block)->list_of_pred)
+         {
+            pending.push_back(predecessor);
+         }
+      };
+      push_predecessors(source);
       while(!pending.empty())
       {
          const auto block = pending.back();
@@ -754,8 +762,7 @@ DesignFlowStep_Status simple_code_motion::InternalExec()
          {
             return true;
          }
-         const auto& predecessors = list_of_bloc.at(block)->list_of_pred;
-         pending.insert(pending.end(), predecessors.begin(), predecessors.end());
+         push_predecessors(block);
       }
       return false;
    };

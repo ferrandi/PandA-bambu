@@ -30,10 +30,18 @@
 
 #include "Parameter.hpp"
 #include "dbgPrintHelper.hpp"
+#include "exceptions.hpp"
+#include "fileIO.hpp"
+#include "ir_manager.hpp"
 #include "refcount.hpp"
+#include "string_manipulation.hpp"
+#include "utility.hpp"
 
+#include <algorithm>
+#include <filesystem>
 #include <iostream>
 #include <string>
+#include <vector>
 
 // exit_code is stored in bambu.cpp
 extern int exit_code;
@@ -59,4 +67,57 @@ ir_managerRef ParseIRFile(const ParameterConstRef& Param, const std::string& f)
    }
    THROW_ERROR_CODE(exit_code, "Error in IR parsing");
    return ir_managerRef();
+}
+
+void MergeIRArchiveFiles(const ParameterConstRef& Param, const CustomSet<std::string>& archive_files,
+                         const ir_managerRef& TM, int DEBUG_PARAMETER(debug_level))
+{
+   const auto temp_path = Param->getOption<std::filesystem::path>(OPT_output_temporary_directory) / "archives";
+   std::filesystem::create_directories(temp_path);
+   std::vector<std::filesystem::path> archive_dirs;
+   std::string command = "cd " + temp_path.string() + "\n";
+   for(const auto& archive_file : archive_files)
+   {
+      INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level, "---Reading " + archive_file);
+      if(!std::filesystem::exists(archive_file))
+      {
+         THROW_ERROR("File " + archive_file + " does not exist");
+      }
+      // Archives are extracted concurrently and different archives may contain members with the same name (e.g.,
+      // isnan.o in libbambu and libsoftfloat): a shared directory would keep only the member written last.
+      const auto archive_dir =
+          temp_path / (STR(archive_dirs.size()) + "_" + std::filesystem::path(archive_file).stem().string());
+      std::filesystem::create_directories(archive_dir);
+      command += " (cd " + archive_dir.filename().string() + " && ar x " +
+                 std::filesystem::absolute(archive_file).lexically_proximate(archive_dir).string() +
+                 ") || touch error &\n";
+      archive_dirs.push_back(archive_dir);
+   }
+   command += " wait\n if [ -e \"error\" ]; then exit -1; fi";
+   if(IsError(PandaSystem(Param, command)))
+   {
+      THROW_ERROR("ar returns an error during archive extraction.");
+   }
+   for(const auto& archive_dir : archive_dirs)
+   {
+      std::vector<std::filesystem::path> extracted_objects;
+      for(const auto& entry : std::filesystem::directory_iterator{archive_dir})
+      {
+         const auto fileExtension = entry.path().extension().string();
+         if(fileExtension == ".o" || fileExtension == ".O")
+         {
+            extracted_objects.emplace_back(entry.path());
+         }
+      }
+      std::sort(extracted_objects.begin(), extracted_objects.end());
+      for(const auto& object_path : extracted_objects)
+      {
+         INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level, "---Loading " + object_path.string());
+         TM->merge_ir_managers(ParseIRFile(Param, object_path.string()));
+      }
+   }
+   if(!Param->getOption<bool>(OPT_no_clean))
+   {
+      std::filesystem::remove_all(temp_path);
+   }
 }
