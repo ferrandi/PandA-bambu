@@ -994,7 +994,7 @@ bool pred;
                 ;
 
    call_node_args : /*empty*/
-                 | arg {ADDV(call_node,AddArg)} call_node_args
+                 | call_node_args arg {ADDV(call_node,AddArg)}
                  ;
 
    wcall_stmt : TOK_BISON_CALL_STMT{CTN(call_stmt)}
@@ -1004,7 +1004,7 @@ bool pred;
                ;
 
    call_stmt_args : /*empty*/
-                   | arg {ADDV(call_stmt,AddArg)} call_stmt_args
+                   | call_stmt_args arg {ADDV(call_stmt,AddArg)}
                    ;
 
 //SUBROUTINES
