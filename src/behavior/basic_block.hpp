@@ -48,7 +48,6 @@
 #include <utility>
 
 #include "config_HAVE_HLS_BUILT.hpp"
-#include "config_HAVE_UNORDERED.hpp"
 
 CONSTREF_FORWARD_DECL(application_manager);
 CONSTREF_FORWARD_DECL(BehavioralHelper);
@@ -216,7 +215,6 @@ class BBGraph : public graph<BBGraphsCollection>
                  const int detail_level = 0) const;
 };
 
-#if !HAVE_UNORDERED
 class BBVertexSorter
 {
    /// The basic block graph to which vertices belong
@@ -263,7 +261,6 @@ class BBEdgeSorter
     */
    bool operator()(const BBGraphsCollection::edge_descriptor& x, const BBGraphsCollection::edge_descriptor& y) const;
 };
-#endif
 
 /**
  * The key comparison function for vertices set based on levels

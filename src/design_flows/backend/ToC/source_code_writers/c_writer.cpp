@@ -68,33 +68,9 @@
 #include "basic_blocks_profiling_c_writer.hpp"
 #endif
 #if __WORDSIZE < 64
-#include <boost/functional/hash/hash.hpp>
 #endif
 
 /// Hash function for std::pair<ir_nodeRef, ir_nodeRef>
-struct IRNodesPairHash
-{
-   size_t operator()(const std::pair<ir_nodeRef, ir_nodeRef>& val) const
-   {
-      size_t hash_value = 0;
-#if __WORDSIZE < 64
-      boost::hash_combine(hash_value, val.first);
-      boost::hash_combine(hash_value, val.second);
-#else
-      hash_value = (static_cast<size_t>(val.second->index) << 32) | val.first->index;
-#endif
-      return hash_value;
-   }
-};
-
-struct IRNodesPairEqual
-{
-   bool operator()(const std::pair<ir_nodeRef, ir_nodeRef>& x, const std::pair<ir_nodeRef, ir_nodeRef>& y) const
-   {
-      return x.first->index == y.first->index && x.second->index == y.second->index;
-   }
-};
-
 struct IRNodesPairSorter
 {
    bool operator()(const std::pair<ir_nodeRef, ir_nodeRef>& x, const std::pair<ir_nodeRef, ir_nodeRef>& y) const
@@ -103,11 +79,7 @@ struct IRNodesPairSorter
    }
 };
 
-#if HAVE_UNORDERED
-using IRNodesPairSet = CustomUnorderedSet<std::pair<ir_nodeRef, ir_nodeRef>, IRNodesPairHash, IRNodesPairEqual>;
-#else
 using IRNodesPairSet = CustomOrderedSet<std::pair<ir_nodeRef, ir_nodeRef>, IRNodesPairSorter>;
-#endif
 
 CWriter::CWriter(const HLS_managerConstRef _HLSMgr, const InstructionWriterRef _instruction_writer,
                  const IndentedOutputStreamRef _indented_output_stream)

@@ -140,35 +140,4 @@ struct priority_fixed : public priority_data<int>
    }
 };
 
-/**
- * Functor used to compare two vertices with respect to a priority object
- */
-template <class Type>
-struct priority_compare_functor
-{
-   /**
-    * functor function used to compare two vertices with respect to the priority data structure.
-    * @param a is the first vertex
-    * @param b is the second vertex
-    * @return true when priority(a) < priority(b)
-    */
-   bool operator()(OpGraph::vertex_descriptor a, OpGraph::vertex_descriptor b) const
-   {
-      return priority_values->operator()(a) < priority_values->operator()(b) ||
-             (priority_values->operator()(a) == priority_values->operator()(b) && a > b);
-   }
-
-   /**
-    * Constructor
-    * @param pri is the priority data structure which associate at each vertex a priority value of type Type.
-    */
-   priority_compare_functor(const refcount<priority_data<Type>>& pri) : priority_values(pri)
-   {
-   }
-
- private:
-   /// copy of the priority values
-   const refcount<priority_data<Type>> priority_values;
-};
-
 #endif

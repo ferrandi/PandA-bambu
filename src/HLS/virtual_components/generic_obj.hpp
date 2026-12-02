@@ -36,8 +36,6 @@
 #include <string>
 #include <utility>
 
-#include "config_HAVE_UNORDERED.hpp"
-
 REF_FORWARD_DECL(structural_object);
 
 /**
@@ -177,7 +175,6 @@ class generic_obj
 /// RefCount definition for generic_obj class
 using generic_objRef = refcount<generic_obj>;
 
-#if !HAVE_UNORDERED
 class GenericObjSorter
 {
  public:
@@ -206,5 +203,4 @@ class GenericObjUnsignedIntSorter
     */
    bool operator()(const std::pair<generic_objRef, int>& x, const std::pair<generic_objRef, int>& y) const;
 };
-#endif
 #endif

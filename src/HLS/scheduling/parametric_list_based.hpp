@@ -42,17 +42,14 @@
 #include "custom_set.hpp"
 #include "hash_helper.hpp"
 #include "op_graph.hpp"
+#include "priority.hpp"
 #include "refcount.hpp"
-#include "rehashed_heap.hpp"
 
 class resource_ordering_functor;
 class Schedule;
 REF_FORWARD_DECL(fu_binding);
 REF_FORWARD_DECL(hls);
 
-#if HAVE_UNORDERED
-using PriorityQueues = std::vector<rehashed_heap<int>>;
-#else
 /// Sorter for connection
 struct PrioritySorter
 {
@@ -79,7 +76,6 @@ struct PrioritySorter
 };
 
 using PriorityQueues = std::vector<std::set<OpGraph::vertex_descriptor, PrioritySorter>>;
-#endif
 
 enum class ParametricListBased_Metric
 {
