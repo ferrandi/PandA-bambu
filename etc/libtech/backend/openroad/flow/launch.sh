@@ -327,6 +327,10 @@ EOF
    fi
    local use_docker="${OPENROAD_USE_DOCKER:-1}"
    local orfs_mode="image"
+   local metrics_only=0
+   case "${OPENROAD_METRICS_ONLY:-0}" in
+      1 | true | TRUE | yes | YES) metrics_only=1 ;;
+   esac
 
    if [[ -n "${OPENROAD_FLOW_DATA_INSTALLDIR:-}" ]]; then
       orfs_mode="repo"
@@ -430,6 +434,12 @@ EOF
          exit 1
       fi
       echo "export CORE_UTILIZATION       = ${core_utilization}" >> "${config_mk}"
+   fi
+   if [[ "${metrics_only}" -eq 1 ]]; then
+      # An empty value overrides the platform '?=' default and makes
+      # final_report skip analyze_power_grid and the IR-drop image.
+      echo "export PWR_NETS_VOLTAGES      =" >> "${config_mk}"
+      echo "export GND_NETS_VOLTAGES      =" >> "${config_mk}"
    fi
    if [[ -n "${FP_CORE_SPACE:-}" ]]; then
       echo "export FP_CORE_SPACE          = ${FP_CORE_SPACE}" >> "${config_mk}"
@@ -617,7 +627,18 @@ EOF
       fi
    fi
 
-   run_orfs_make_cmd
+   # Bambu only reads the 6_report area, power and setup slack metrics. With
+   # OPENROAD_METRICS_ONLY=1 the flow stops at 6_report, skipping the KLayout
+   # GDS merge, and the static IR-drop analysis is disabled (see config.mk).
+   local -a flow_targets=()
+   if [[ "${metrics_only}" -eq 1 ]]; then
+      local log_dir_target="${WORK_DIR}/logs/${PLATFORM}/${DESIGN_NAME}/${flow_variant}"
+      if [[ "${use_docker}" -eq 1 ]]; then
+         log_dir_target="${WORK_DIR_CONTAINER}${log_dir_target#"${WORK_DIR}"}"
+      fi
+      flow_targets=(synth floorplan place cts route "${log_dir_target}/6_report.log" elapsed)
+   fi
+   run_orfs_make_cmd "${flow_targets[@]}"
    run_orfs_make_cmd metadata-generate
 
    local metadata_json="${WORK_DIR}/reports/${PLATFORM}/${DESIGN_NAME}/${FLOW_VARIANT}/metadata.json"

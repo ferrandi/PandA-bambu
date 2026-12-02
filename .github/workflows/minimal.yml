@@ -1026,9 +1026,8 @@ jobs:
     env:
       outname: panda_bench_openroad_1_${{matrix.config.outname}}
       OPENROAD_BENCH_LIST: panda_bench_openroad_list_1
-      args: -c=--evaluation -c=--parallel-backend=16
+      args: -c=--evaluation
       datapoints: CYCLES,PERIOD,AREA,REGISTERS,DSPS,BRAMS
-      J: 1
     steps:
       - name: Setup repository + distribution
         uses: ./.github/actions/panda-setup
@@ -1048,9 +1047,20 @@ jobs:
           # Force the OpenROAD backend to run in image-only mode.
           unset OPENROAD_FLOW_DATA_INSTALLDIR
           export OPENROAD_USE_DOCKER=1
+          # Skip the GDS merge and the IR-drop analysis: bambu only reads area,
+          # power and setup slack from the ORFS final report.
+          export OPENROAD_METRICS_ONLY=1
+          # Run the three benchmarks of the list concurrently, within the J the
+          # runner allows. An asap7 detailed route peaks at about 6 GB, so on
+          # hosts below 64 GB, which can hold two of these jobs, asap7 runs one
+          # benchmark at a time. The thread count does not change the results.
+          jobs=$(( ${J:-1} < 3 ? ${J:-1} : 3 ))
+          mem_gb=$(awk '/^MemTotal:/ {print int($2 / 1048576)}' /proc/meminfo)
+          if [[ "${{matrix.config.name}}" == asap7-* && "${mem_gb}" -lt 64 ]]; then jobs=1; fi
+          threads=$(( jobs > 1 ? 8 : 16 ))
 
-          OPENROAD_CONFIGURATION="${{matrix.config.name}}" \
-            ./examples/panda_bench_openroad.sh ${{env.NO_CLEAN_ARG}} --returnfail --junitdir="${{env.report-dir}}" --summary="${{env.report-dir}}/perf.xml" ${{env.args}}
+          OPENROAD_CONFIGURATION="${{matrix.config.name}}" J="${jobs}" \
+            ./examples/panda_bench_openroad.sh ${{env.NO_CLEAN_ARG}} --returnfail --junitdir="${{env.report-dir}}" --summary="${{env.report-dir}}/perf.xml" ${{env.args}} -c=--parallel-backend=${threads}
       - name: Collect post-mortem data
         if: ${{ failure() }}
         shell: bash
@@ -1094,9 +1104,8 @@ jobs:
     env:
       outname: panda_bench_openroad_2_${{matrix.config.outname}}
       OPENROAD_BENCH_LIST: panda_bench_openroad_list_2
-      args: -c=--evaluation -c=--parallel-backend=16
+      args: -c=--evaluation
       datapoints: CYCLES,PERIOD,AREA,REGISTERS,DSPS,BRAMS
-      J: 1
     steps:
       - name: Setup repository + distribution
         uses: ./.github/actions/panda-setup
@@ -1116,9 +1125,20 @@ jobs:
           # Force the OpenROAD backend to run in image-only mode.
           unset OPENROAD_FLOW_DATA_INSTALLDIR
           export OPENROAD_USE_DOCKER=1
+          # Skip the GDS merge and the IR-drop analysis: bambu only reads area,
+          # power and setup slack from the ORFS final report.
+          export OPENROAD_METRICS_ONLY=1
+          # Run the three benchmarks of the list concurrently, within the J the
+          # runner allows. An asap7 detailed route peaks at about 6 GB, so on
+          # hosts below 64 GB, which can hold two of these jobs, asap7 runs one
+          # benchmark at a time. The thread count does not change the results.
+          jobs=$(( ${J:-1} < 3 ? ${J:-1} : 3 ))
+          mem_gb=$(awk '/^MemTotal:/ {print int($2 / 1048576)}' /proc/meminfo)
+          if [[ "${{matrix.config.name}}" == asap7-* && "${mem_gb}" -lt 64 ]]; then jobs=1; fi
+          threads=$(( jobs > 1 ? 8 : 16 ))
 
-          OPENROAD_CONFIGURATION="${{matrix.config.name}}" \
-            ./examples/panda_bench_openroad.sh ${{env.NO_CLEAN_ARG}} --returnfail --junitdir="${{env.report-dir}}" --summary="${{env.report-dir}}/perf.xml" ${{env.args}}
+          OPENROAD_CONFIGURATION="${{matrix.config.name}}" J="${jobs}" \
+            ./examples/panda_bench_openroad.sh ${{env.NO_CLEAN_ARG}} --returnfail --junitdir="${{env.report-dir}}" --summary="${{env.report-dir}}/perf.xml" ${{env.args}} -c=--parallel-backend=${threads}
       - name: Collect post-mortem data
         if: ${{ failure() }}
         shell: bash
