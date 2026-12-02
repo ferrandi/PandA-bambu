@@ -40,8 +40,6 @@
 #include <map>
 #include <unordered_map>
 
-#include "config_HAVE_UNORDERED.hpp"
-
 template <class T, class U, class Hash = std::hash<T>, class Eq = std::equal_to<T>,
           class Alloc = std::allocator<std::pair<const T, U>>>
 using UnorderedMapStd = std::unordered_map<T, U, Hash, Eq, Alloc>;
@@ -69,12 +67,7 @@ template <typename Key, typename Value, typename Compare = std::less<Key>,
           typename Alloc = std::allocator<std::pair<const Key, Value>>>
 using CustomOrderedMap = absl::btree_map<Key, Value, Compare, Alloc>;
 
-#if HAVE_UNORDERED
-template <typename T, typename U>
-using CustomMap = CustomUnorderedMap<T, U>;
-#else
 template <typename T, typename U>
 using CustomMap = CustomOrderedMap<T, U>;
-#endif
 
 #endif

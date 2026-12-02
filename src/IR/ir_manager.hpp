@@ -38,6 +38,7 @@
 #include "refcount.hpp"
 
 #include <deque>
+#include <functional>
 #include <iosfwd>
 #include <string>
 #include <utility>
@@ -114,14 +115,27 @@ class ir_manager
     * @return true if symbol has not to be inserted into symbol table
     */
    bool check_for_decl(const ir_nodeRef& tn, std::string& symbol_name, std::string& symbol_scope, unsigned int node_id,
-                       const CustomUnorderedMap<unsigned int, std::string>& global_type_unql_symbol_table);
+                       const CustomUnorderedMap<unsigned int, std::string>& global_type_unql_symbol_table,
+                       const ir_manager* resolver = nullptr);
 
    /**
     * check for type and return true if not suitable for symbol table or otherwise its symbol_name and symbol_scope.
     */
    bool check_for_type(const ir_nodeRef& tn, std::string& symbol_name, std::string& symbol_scope,
                        const CustomUnorderedMapUnstable<std::string, unsigned int>& global_type_symbol_table,
-                       unsigned int node_id);
+                       unsigned int node_id, const ir_manager* resolver = nullptr);
+
+   /// State shared by the merges of a batch (see the batch overload of merge_ir_managers)
+   struct merge_batch_state;
+
+   /**
+    * Merge source_ir_manager into this instance.
+    * @param source_ir_manager is the IR manager merged into this instance.
+    * @param batch is nullptr for a standalone merge; otherwise this merge is part of a batch: the references of this
+    * instance are not fixed at the beginning and at the end of the merge (the batch does it once) and the symbol tables
+    * are built only from the declaration and record type nodes listed in batch.
+    */
+   void merge_ir_managers_impl(const ir_managerRef& source_ir_manager, merge_batch_state* batch);
 
    /**
     * Erase the information about variable usage (remove stmt from use_stmts attribute) in ssa variables recursively
@@ -313,6 +327,18 @@ class ir_manager
     * @param source_ir_manager is the IR manager merged into this instance.
     */
    void merge_ir_managers(const ir_managerRef& source_ir_manager);
+
+   /**
+    * Merge a sequence of IR managers into this instance, in order. The result is the same as calling
+    * merge_ir_managers(source) on each source in turn, but the references are fixed once for the whole batch instead
+    * of once per source, and the symbol tables are rebuilt only from the declaration and record type nodes, whose
+    * indices are tracked incrementally. The symbol tables are still rebuilt for every source, so each merge costs time
+    * proportional to the declarations and record types accumulated so far: the batch avoids the per-source scans of
+    * the whole IR, not a cost quadratic in the number of declarations.
+    * @param next_source returns the next IR manager to be merged, or nullptr when the sequence is over; it is called
+    * lazily so that only one source has to be kept in memory at a time.
+    */
+   void merge_ir_managers(const std::function<ir_managerRef()>& next_source);
 
    /**
     * Increment the number of added gotos

@@ -555,11 +555,11 @@ void FSMInfo::addMultiUnboundedObj(state_descriptor s, const std::vector<operati
 {
    if(multiUnboundedTable.find(s) == multiUnboundedTable.end())
    {
-      auto ordered_ops = ops;
-      std::sort(ordered_ops.begin(), ordered_ops.end());
-      ordered_ops.erase(std::unique(ordered_ops.begin(), ordered_ops.end()), ordered_ops.end());
-      multiUnboundedTable[s] =
-          generic_objRef(new multi_unbounded_obj(s, ordered_ops, std::string("mu_") + getState(s).name));
+      // Keep the caller's order: operation descriptors are pointers, so sorting them here would make the generated
+      // design depend on heap addresses.
+      THROW_ASSERT(CustomUnorderedSet<operation_descriptor>(ops.begin(), ops.end()).size() == ops.size(),
+                   "operations of a multi-unbounded controller must be distinct");
+      multiUnboundedTable[s] = generic_objRef(new multi_unbounded_obj(s, ops, std::string("mu_") + getState(s).name));
    }
 }
 

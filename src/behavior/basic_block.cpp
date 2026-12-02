@@ -145,7 +145,6 @@ CustomOrderedSet<unsigned int> BBEdgeInfo::get_labels(const int selector) const
    }
 }
 
-#if !HAVE_UNORDERED
 BBVertexSorter::BBVertexSorter(const BBGraphsCollection* _bb_graph) : bb_graph(_bb_graph)
 {
 }
@@ -172,7 +171,6 @@ bool BBEdgeSorter::operator()(const BBGraph::edge_descriptor& x, const BBGraph::
       return bb_sorter(source_x, source_y);
    }
 }
-#endif
 
 BBVertexWriter::BBVertexWriter(const BBGraph& _g, CustomUnorderedSet<BBGraph::vertex_descriptor> _annotated)
     : VertexWriter(_g, 0),

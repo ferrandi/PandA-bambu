@@ -65,6 +65,8 @@ BuildVirtualPhi::ComputeFrontendRelationships(const DesignFlowStep::Relationship
       case(DEPENDENCE_RELATIONSHIP):
       {
          relationships.insert(std::make_pair(BB_FEEDBACK_EDGES_IDENTIFICATION, SAME_FUNCTION));
+         /// The basic blocks to be processed are sorted by the levels this step computes
+         relationships.insert(std::make_pair(BB_ORDER_COMPUTATION, SAME_FUNCTION));
          relationships.insert(std::make_pair(DOM_POST_DOM_COMPUTATION, SAME_FUNCTION));
          relationships.insert(std::make_pair(USE_COUNTING, SAME_FUNCTION));
          break;

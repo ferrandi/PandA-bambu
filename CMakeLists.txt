@@ -44,7 +44,6 @@ option(PANDA_ENABLE_ASSERTS "Enable runtime asserts" ON)
 option(PANDA_ENABLE_OPT "Enable aggressive optimization flags" ON)
 option(PANDA_ENABLE_WERROR "Enable warnings-as-errors set" ON)
 option(PANDA_ENABLE_DEBUG "Enable debug symbols" OFF)
-option(PANDA_ENABLE_UNORDERED "Enable unordered data structure support" OFF)
 option(PANDA_SYNC_PARAMETER_METADATA "Rewrite documentation/bambu_parameters_metadata.json during registry generation" OFF)
 set(PANDA_APPIMAGE_NAME "" CACHE STRING "Name for AppImage package (empty to disable)")
 set(PANDA_APPIMAGE_ROOT "" CACHE PATH "AppImage staging root (used when PANDA_APPIMAGE_NAME is set)")
@@ -185,7 +184,6 @@ panda_generate_config_headers(
    BUILD_CC "${PANDA_BUILD_CC}"
    ENABLE_ASSERTS "${PANDA_ENABLE_ASSERTS}"
    ENABLE_RELEASE "${PANDA_ENABLE_RELEASE}"
-   ENABLE_UNORDERED "${PANDA_ENABLE_UNORDERED}"
    ENABLE_DEBUG "${PANDA_ENABLE_DEBUG}"
    APPIMAGE_NAME "${PANDA_APPIMAGE_NAME}"
    MIN_CLANG_VERSION "${PANDA_MIN_CLANG_VERSION}"

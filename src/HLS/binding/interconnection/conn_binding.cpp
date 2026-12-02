@@ -85,6 +85,18 @@ namespace
       }
       return {};
    }
+
+   /// Orders structural objects by hierarchical path: names generated while iterating a container keyed by
+   /// structural objects must not depend on heap addresses.
+   struct structural_object_path_less
+   {
+      bool operator()(const structural_objectRef& lhs, const structural_objectRef& rhs) const
+      {
+         const auto lhs_path = lhs->get_path();
+         const auto rhs_path = rhs->get_path();
+         return lhs_path != rhs_path ? lhs_path < rhs_path : lhs.get() < rhs.get();
+      }
+   };
 } // namespace
 
 unsigned conn_binding::unique_id = 0;
@@ -1253,7 +1265,12 @@ void conn_binding::add_command_ports(const HLS_managerRef HLSMgr, const hlsRef H
    };
 
    INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level, "-->Adding starting ports");
-   const auto& operations = HLS->operations;
+   // HLS->operations is an unordered set of vertex descriptors (pointers): visit the operations by IR node id, since
+   // the names of the gates and signals added below take their unique_id in this order.
+   std::vector<gc_vertex_descriptor> operations(HLS->operations.begin(), HLS->operations.end());
+   std::sort(operations.begin(), operations.end(), [&](const gc_vertex_descriptor lhs, const gc_vertex_descriptor rhs) {
+      return data.CGetNodeInfo(lhs).GetNodeId() < data.CGetNodeInfo(rhs).GetNodeId();
+   });
    for(auto j : operations)
    {
       auto tn = HLS->allocation_information->get_fu(HLS->Rfu->get_assign(j));
@@ -1282,7 +1299,7 @@ void conn_binding::add_command_ports(const HLS_managerRef HLSMgr, const hlsRef H
    INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level, "<--Added starting ports");
 
    INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level, "-->Adding inputs");
-   std::map<structural_objectRef, std::list<structural_objectRef>> calls;
+   std::map<structural_objectRef, std::list<structural_objectRef>, structural_object_path_less> calls;
    std::map<structural_objectRef, std::list<gc_vertex_descriptor>> start_to_vertex;
    std::map<gc_vertex_descriptor, structural_objectRef> vertex_to_selector;
    if(selectors.find(conn_binding::IN) != selectors.end())
@@ -1464,7 +1481,7 @@ void conn_binding::add_command_ports(const HLS_managerRef HLSMgr, const hlsRef H
          {
             THROW_ASSERT(start_to_vertex.find(call.first) != start_to_vertex.end(), "unexpected condition");
             THROW_ASSERT(call.first->get_kind() == port_vector_o_K, "unexpected condition");
-            std::map<structural_objectRef, std::list<structural_objectRef>> toOred;
+            std::map<structural_objectRef, std::list<structural_objectRef>, structural_object_path_less> toOred;
             auto ports_it = call.second.begin();
             for(auto v : start_to_vertex.at(call.first))
             {
@@ -1642,7 +1659,6 @@ conn_binding::ConnectionTarget::ConnectionTarget(generic_objRef tgt, unsigned in
 {
 }
 
-#if !HAVE_UNORDERED
 bool conn_binding::ConnectionTarget::operator<(const ConnectionTarget& other) const
 {
    /// Note we compare by using refcount; if they are different, we use name to sort, assuming that they are different
@@ -1699,4 +1715,3 @@ bool conn_binding::ConnectionSorter::operator()(const connection& x, const conne
    }
    return false;
 }
-#endif

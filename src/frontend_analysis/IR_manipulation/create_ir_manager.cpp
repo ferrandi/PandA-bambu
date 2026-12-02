@@ -47,8 +47,6 @@
 #include "time_info.hpp"
 #include "utility.hpp"
 
-#include <algorithm>
-
 create_ir_manager::create_ir_manager(const ParameterConstRef _parameters, const application_managerRef _AppM,
                                      const DesignFlowManager& _design_flow_manager)
     : ApplicationFrontendFlowStep(_AppM, CREATE_IR_MANAGER, _design_flow_manager, _parameters)
@@ -215,49 +213,8 @@ DesignFlowStep_Status create_ir_manager::Exec()
    /// parsing of archive files
    if(parameters->isOption(OPT_archive_files))
    {
-      const auto archive_files = parameters->getOption<CustomSet<std::string>>(OPT_archive_files);
-      const auto output_temporary_directory =
-          parameters->getOption<std::filesystem::path>(OPT_output_temporary_directory);
-      const auto temp_path = output_temporary_directory / "archives";
-      std::filesystem::create_directories(temp_path);
-      std::string command = "cd " + temp_path.string() + "\n";
-      for(const auto& archive_file : archive_files)
-      {
-         INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level, "---Reading " + archive_file);
-         if(!std::filesystem::exists(archive_file))
-         {
-            THROW_ERROR("File " + archive_file + " does not exist");
-         }
-
-         command += " ar x " + std::filesystem::absolute(archive_file).lexically_proximate(temp_path).string() +
-                    " || touch error &\n";
-      }
-      command += " wait\n if [ -e \"error\" ]; then exit -1; fi";
-      if(IsError(PandaSystem(parameters, command)))
-      {
-         THROW_ERROR("ar returns an error during archive extraction.");
-      }
-      std::vector<std::filesystem::path> extracted_objects;
-      for(const auto& archive : std::filesystem::directory_iterator{temp_path})
-      {
-         const auto fileExtension = archive.path().extension().string();
-         if(fileExtension != ".o" && fileExtension != ".O")
-         {
-            continue;
-         }
-         extracted_objects.emplace_back(archive.path());
-      }
-      std::sort(extracted_objects.begin(), extracted_objects.end());
-      for(const auto& archive_path : extracted_objects)
-      {
-         INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level, "---Loading " + archive_path.string());
-         const auto TM_new = ParseIRFile(parameters, archive_path.string());
-         TM->merge_ir_managers(TM_new);
-      }
-      if(!parameters->getOption<bool>(OPT_no_clean))
-      {
-         std::filesystem::remove_all(temp_path);
-      }
+      MergeIRArchiveFiles(parameters, parameters->getOption<CustomSet<std::string>>(OPT_archive_files), TM,
+                          debug_level);
    }
 
    if(parameters->getOption<Parameters_FileFormat>(OPT_input_format) == Parameters_FileFormat::FF_RAW)

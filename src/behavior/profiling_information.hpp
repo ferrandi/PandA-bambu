@@ -37,38 +37,18 @@
 
 #include "algorithms/loops_detection/loop.hpp"
 
-#include "config_HAVE_UNORDERED.hpp"
-
 class xml_element;
 
 /**
  * Map storing path profiling information
  */
-#if HAVE_UNORDERED
-class PathProfilingInformation
-    : public CustomUnorderedMap<unsigned int, std::map<CustomOrderedSet<unsigned int>, long double>>
-{
-};
-#else
 class PathProfilingInformation : public std::map<unsigned int, std::map<CustomOrderedSet<unsigned int>, long double>>
 {
 };
-#endif
 
 /**
  * Map storing number of executions of each basic block
  */
-#if HAVE_UNORDERED
-class BBExecutions : public CustomUnorderedMap<BBGraphsCollection::vertex_descriptor, unsigned long long int>
-{
- public:
-   /**
-    * Constructor
-    * @param bb_graph is the basic block graph
-    */
-   explicit BBExecutions(const BBGraphsCollection* bb_graph);
-};
-#else
 class BBExecutions : public std::map<BBGraphsCollection::vertex_descriptor, unsigned long long int, BBVertexSorter>
 {
  public:
@@ -78,22 +58,10 @@ class BBExecutions : public std::map<BBGraphsCollection::vertex_descriptor, unsi
     */
    explicit BBExecutions(const BBGraphsCollection* bb_graph);
 };
-#endif
 
 /**
  * Map storing number of executions of each basic block edge
  */
-#if HAVE_UNORDERED
-class BBEdgeExecutions : public CustomUnorderedMap<BBGraph::edge_descriptor, unsigned long long int>
-{
- public:
-   /**
-    * Constructor
-    * @param bb_graph is the basic block graph
-    */
-   explicit BBEdgeExecutions(const BBGraphsCollection* bb_graph);
-};
-#else
 class BBEdgeExecutions : public std::map<BBGraph::edge_descriptor, unsigned long long int, BBEdgeSorter>
 {
  public:
@@ -103,33 +71,20 @@ class BBEdgeExecutions : public std::map<BBGraph::edge_descriptor, unsigned long
     */
    explicit BBEdgeExecutions(const BBGraphsCollection* bb_graph);
 };
-#endif
 
 /**
  * Map storing number of average iterations
  */
-#if HAVE_UNORDERED
-class AvgIterations : public CustomUnorderedMap<unsigned int, long double>
-{
-};
-#else
 class AvgIterations : public std::map<unsigned int, long double>
 {
 };
-#endif
 
 /**
  * Map storing number of abs/max iterations
  */
-#if HAVE_UNORDERED
-class Iterations : public CustomUnorderedMap<unsigned int, unsigned long long int>
-{
-};
-#else
 class Iterations : public std::map<unsigned int, unsigned long long int>
 {
 };
-#endif
 
 /**
  * Definition of the profiling information class.

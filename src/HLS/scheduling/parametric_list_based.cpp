@@ -65,7 +65,6 @@
 
 #include <utility>
 
-#if !HAVE_UNORDERED
 PrioritySorter::PrioritySorter(refcount<priority_data<int>> _priority, const OpGraph& _op_graph)
     : priority(std::move(_priority)), op_graph(_op_graph)
 {
@@ -81,7 +80,6 @@ bool PrioritySorter::operator()(OpGraph::vertex_descriptor x, OpGraph::vertex_de
    }
    return op_graph.CGetNodeInfo(x).vertex_name < op_graph.CGetNodeInfo(y).vertex_name;
 }
-#endif
 
 /**
  * Functor used to compare two vertices with respect to an order based on the control steps associated with the
@@ -1041,13 +1039,8 @@ bool parametric_list_based::exec(
 
    /// priory queues set up
    unsigned int n_resources = HLS->allocation_information->get_number_fu_types();
-#if HAVE_UNORDERED
-   priority_compare_functor<int> priority_functors(Priority);
-   PriorityQueues priority_queues(n_resources, priority_functors);
-#else
    PriorityQueues priority_queues(
        n_resources, std::set<OpGraph::vertex_descriptor, PrioritySorter>(PrioritySorter(Priority, flow_graph)));
-#endif
    unsigned int cstep_vuses_others = 0;
    bool cstep_has_RET_conflict = false;
 
@@ -1223,17 +1216,10 @@ bool parametric_list_based::exec(
             /// Ignore empty list
             while(queue.size())
             {
-#if HAVE_UNORDERED
-               auto current_vertex = queue.top();
-#else
                auto current_vertex = *(queue.begin());
-#endif
                const auto& current_info = flow_graph.CGetNodeInfo(current_vertex);
                INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
                               "---First operation ready for this unit is " + current_info.vertex_name);
-#if HAVE_UNORDERED
-               queue.pop();
-#else
                queue.erase(queue.begin());
 #ifndef NDEBUG
                INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
@@ -1245,7 +1231,6 @@ bool parametric_list_based::exec(
                                      STR((*Priority)(temp_operation)));
                }
                INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level, "<--");
-#endif
 #endif
                /// Ignore already scheduled operation
                if(schedule.is_scheduled(current_vertex))
@@ -2000,11 +1985,7 @@ bool parametric_list_based::exec(
                auto v_end = bl.second.end();
                for(auto v = bl.second.begin(); v != v_end; ++v)
                {
-#if HAVE_UNORDERED
-                  priority_queues[bl.first].push(*v);
-#else
                   priority_queues[bl.first].insert(*v);
-#endif
                }
                ready_resources.insert(bl.first);
             }
@@ -2025,11 +2006,7 @@ bool parametric_list_based::exec(
                auto v_end = bl.second.end();
                for(auto v = bl.second.begin(); v != v_end; ++v)
                {
-#if HAVE_UNORDERED
-                  priority_queues[bl.first].push(*v);
-#else
                   priority_queues[bl.first].insert(*v);
-#endif
                }
                ready_resources.insert(bl.first);
             }
@@ -2048,27 +2025,11 @@ bool parametric_list_based::exec(
          auto v_end = bl.second.end();
          for(auto v = bl.second.begin(); v != v_end; ++v)
          {
-#if HAVE_UNORDERED
-            priority_queues[bl.first].push(*v);
-#else
             priority_queues[bl.first].insert(*v);
-#endif
          }
       }
-      /// update priorities and possibly rehash the queues
-#if HAVE_UNORDERED
-      const auto updated =
-#endif
-          Priority->update();
-#if HAVE_UNORDERED
-      if(updated)
-      {
-         for(unsigned int i = 0; i < n_resources; i++)
-         {
-            priority_queues[i].rehash();
-         }
-      }
-#endif
+      /// update priorities
+      Priority->update();
       cstep_vuses_others = cstep_vuses_others > 0 ? cstep_vuses_others - 1 : 0;
       /// move to the next cycle
       ++current_cycle;
@@ -2550,25 +2511,17 @@ void parametric_list_based::add_to_priority_queues(PriorityQueues& priority_queu
    unsigned int fu_name;
    if(HLS->allocation_information->is_vertex_bounded_with(v, fu_name))
    {
-#if HAVE_UNORDERED
-      priority_queue[fu_name].push(v);
-#else
       INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
                      "---" + flow_graph.CGetNodeInfo(v).vertex_name + " bound to " +
                          HLS->allocation_information->get_fu_name(fu_name).first);
       priority_queue[fu_name].insert(v);
-#endif
       ready_resources.insert(fu_name);
    }
    else
    {
       for(const auto& fu_set : HLS->allocation_information->can_implement_set(v))
       {
-#if HAVE_UNORDERED
-         priority_queue[fu_set].push(v);
-#else
          priority_queue[fu_set].insert(v);
-#endif
          ready_resources.insert(fu_set);
       }
    }

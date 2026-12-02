@@ -51,7 +51,9 @@
 #include <cstring>
 #include <fstream>
 #include <iostream>
+#include <limits>
 #include <list>
+#include <set>
 #include <vector>
 
 #include "config_HAVE_HEXFLOAT.hpp"
@@ -960,7 +962,64 @@ void ir_manager::insert_usage_info(const ir_nodeRef& tn, const ir_nodeRef& stmt)
     tn->get_kind() == function_ty_node_K || tn->get_kind() == real_ty_node_K || tn->get_kind() == struct_ty_node_K ||  \
     tn->get_kind() == vector_ty_node_K)
 
+/// Nodes of the destination IR manager which can contribute to the symbol tables built by merge_ir_managers_impl: the
+/// scans skip every other node before looking at it, so restricting them to these indices does not change the tables.
+struct ir_manager::merge_batch_state
+{
+   std::set<unsigned int> candidates;
+
+   static bool is_candidate(const ir_nodeRef& tn)
+   {
+      return tn && (IS_DECL_NODE(tn) || tn->get_kind() == struct_ty_node_K);
+   }
+
+   /// Re-evaluate the node currently stored at index idx (it may be new or it may have replaced an older node)
+   void update(const std::vector<ir_nodeRef>& nodes, unsigned int idx)
+   {
+      if(idx < nodes.size() && is_candidate(nodes[idx]))
+      {
+         candidates.insert(idx);
+      }
+      else
+      {
+         candidates.erase(idx);
+      }
+   }
+};
+
 void ir_manager::merge_ir_managers(const ir_managerRef& source_ir_manager)
+{
+   merge_ir_managers_impl(source_ir_manager, nullptr);
+}
+
+void ir_manager::merge_ir_managers(const std::function<ir_managerRef()>& next_source)
+{
+   auto source_ir_manager = next_source();
+   if(!source_ir_manager)
+   {
+      return;
+   }
+   /// Same as the first call of the standalone merge; the later ones would find nothing left to fix, since every
+   /// standalone merge fixes this instance before returning
+   FixIRReindex();
+   merge_batch_state batch;
+   for(unsigned int idx = 0; idx < ir_nodes.size(); ++idx)
+   {
+      if(merge_batch_state::is_candidate(ir_nodes[idx]))
+      {
+         batch.candidates.insert(idx);
+      }
+   }
+   do
+   {
+      merge_ir_managers_impl(source_ir_manager, &batch);
+      source_ir_manager = next_source();
+   } while(source_ir_manager);
+   /// Every reference now points to the node currently stored at its index, as after the last standalone merge
+   FixIRReindex();
+}
+
+void ir_manager::merge_ir_managers_impl(const ir_managerRef& source_ir_manager, merge_batch_state* batch)
 {
    INDENT_DBG_MEX(DEBUG_LEVEL_PARANOIC, debug_level, "-->Starting merging of new ir_manager");
    /// a declaration is uniquely identified by the name and by the scope
@@ -990,7 +1049,35 @@ void ir_manager::merge_ir_managers(const ir_managerRef& source_ir_manager)
 
    // TODO: this call may be useless since FixIRReindex is called on every ir_manager after parsing is completed,
    // thus no "un-fixed" ir_manager should be able to call merge_ir_managers
-   FixIRReindex();
+   if(!batch)
+   {
+      FixIRReindex();
+   }
+   /// Inside a batch the references of this instance are not fixed between merges: the scans below resolve them through
+   /// their index, which yields the node a FixIRReindex would have bound them to
+   const ir_manager* const resolver = batch ? this : nullptr;
+   /// Visit either every index or, inside a batch, only the candidate ones (in the same increasing order). The
+   /// candidate set does not change while the symbol tables are built, so a single iterator walks it.
+   std::set<unsigned int>::const_iterator candidate_it;
+   const auto candidate_index = [&]() -> unsigned int {
+      return candidate_it == batch->candidates.end() ? std::numeric_limits<unsigned int>::max() : *candidate_it;
+   };
+   const auto first_index = [&]() -> unsigned int {
+      if(!batch)
+      {
+         return 0U;
+      }
+      candidate_it = batch->candidates.begin();
+      return candidate_index();
+   };
+   const auto next_index = [&](unsigned int idx) -> unsigned int {
+      if(!batch)
+      {
+         return idx + 1U;
+      }
+      ++candidate_it;
+      return candidate_index();
+   };
 
 #ifndef NDEBUG
    if(debug_level >= DEBUG_LEVEL_PARANOIC)
@@ -1009,13 +1096,13 @@ void ir_manager::merge_ir_managers(const ir_managerRef& source_ir_manager)
    std::string symbol_name;
    std::string symbol_scope;
    INDENT_DBG_MEX(DEBUG_LEVEL_PARANOIC, debug_level, "-->Checking types");
-   for(unsigned int idx = 0; idx < ir_nodes.size(); ++idx)
+   for(unsigned int idx = first_index(); idx < ir_nodes.size(); idx = next_index(idx))
    {
       const auto& tn = ir_nodes.at(idx);
       if(tn && !IS_DECL_NODE(tn))
       {
          INDENT_DBG_MEX(DEBUG_LEVEL_PARANOIC, debug_level, "---Checking " + STR(idx));
-         if(check_for_type(tn, symbol_name, symbol_scope, global_type_symbol_table, idx))
+         if(check_for_type(tn, symbol_name, symbol_scope, global_type_symbol_table, idx, resolver))
          {
             INDENT_DBG_MEX(DEBUG_LEVEL_PARANOIC, debug_level, "---Is NOT inserted in the symbol table");
             continue;
@@ -1030,14 +1117,14 @@ void ir_manager::merge_ir_managers(const ir_managerRef& source_ir_manager)
    }
    INDENT_DBG_MEX(DEBUG_LEVEL_PARANOIC, debug_level, "<--Checked types");
    INDENT_DBG_MEX(DEBUG_LEVEL_PARANOIC, debug_level, "-->Checking declarations");
-   for(unsigned int idx = 0; idx < ir_nodes.size(); ++idx)
+   for(unsigned int idx = first_index(); idx < ir_nodes.size(); idx = next_index(idx))
    {
       const auto& tn = ir_nodes.at(idx);
       /// check for decl_node
       if(tn && IS_DECL_NODE(tn))
       {
          INDENT_DBG_MEX(DEBUG_LEVEL_PARANOIC, debug_level, "---Checking " + STR(idx));
-         if(check_for_decl(tn, symbol_name, symbol_scope, idx, global_type_unql_symbol_table))
+         if(check_for_decl(tn, symbol_name, symbol_scope, idx, global_type_unql_symbol_table, resolver))
          {
             INDENT_DBG_MEX(DEBUG_LEVEL_PARANOIC, debug_level, "---Is NOT inserted in the symbol table");
             continue;
@@ -1465,8 +1552,19 @@ void ir_manager::merge_ir_managers(const ir_managerRef& source_ir_manager)
       raw_file.close();
    }
 #endif
-   INDENT_DBG_MEX(DEBUG_LEVEL_PARANOIC, debug_level, "Fix IR reindex nodes");
-   FixIRReindex();
+   if(batch)
+   {
+      /// The only indices of this instance written by the merge are the targets of not_yet_remapped
+      for(const auto idx : not_yet_remapped)
+      {
+         batch->update(ir_nodes, remap.at(idx));
+      }
+   }
+   else
+   {
+      INDENT_DBG_MEX(DEBUG_LEVEL_PARANOIC, debug_level, "Fix IR reindex nodes");
+      FixIRReindex();
+   }
    INDENT_DBG_MEX(DEBUG_LEVEL_PARANOIC, debug_level, "<--Ended merging of new ir_manager");
 }
 
@@ -1477,9 +1575,16 @@ static std::string get_type_name(const ir_nodeRef& _tn)
    return "Internal_" + STR(type->index);
 }
 
+/// Return the node currently stored at the index of tn in resolver; tn itself when there is no resolver
+static ir_nodeRef resolve_ref(const ir_nodeRef& tn, const ir_manager* resolver)
+{
+   return (resolver && tn) ? resolver->GetIRNode(tn->index) : tn;
+}
+
 bool ir_manager::check_for_decl(const ir_nodeRef& tn, std::string& symbol_name, std::string& symbol_scope,
                                 unsigned int ASSERT_PARAMETER(node_id),
-                                const CustomUnorderedMap<unsigned int, std::string>& global_type_unql_symbol_table)
+                                const CustomUnorderedMap<unsigned int, std::string>& global_type_unql_symbol_table,
+                                const ir_manager* resolver)
 {
    THROW_ASSERT(IS_DECL_NODE(tn), "Node should be a declaration node");
    const auto dn = GetPointerS<const decl_node>(tn);
@@ -1489,10 +1594,13 @@ bool ir_manager::check_for_decl(const ir_nodeRef& tn, std::string& symbol_name, 
    {
       return true;
    }
-   if(dn->name->get_kind() == identifier_node_K)
+   const auto dn_name = resolve_ref(dn->name, resolver);
+   const auto dn_parent = resolve_ref(dn->parent, resolver);
+   const auto dn_mngl = resolve_ref(dn->mngl, resolver);
+   if(dn_name->get_kind() == identifier_node_K)
    {
       INDENT_DBG_MEX(DEBUG_LEVEL_PARANOIC, debug_level,
-                     "---check_for_decl is considering: " + GetPointerS<const identifier_node>(dn->name)->strg + ":" +
+                     "---check_for_decl is considering: " + GetPointerS<const identifier_node>(dn_name)->strg + ":" +
                          dn->include_name);
    }
    /// check for argument_val_node
@@ -1501,26 +1609,26 @@ bool ir_manager::check_for_decl(const ir_nodeRef& tn, std::string& symbol_name, 
       return true;
    }
    /// check for scope
-   if(dn->parent && dn->parent->get_kind() == function_val_node_K)
+   if(dn_parent && dn_parent->get_kind() == function_val_node_K)
    {
       return true;
    }
-   if(tn->get_kind() != function_val_node_K && dn->parent && dn->parent->get_kind() == struct_ty_node_K &&
-      (!GetPointerS<const struct_ty_node>(dn->parent)->name &&
-       global_type_unql_symbol_table.find(dn->parent->index) == global_type_unql_symbol_table.end()))
+   if(tn->get_kind() != function_val_node_K && dn_parent && dn_parent->get_kind() == struct_ty_node_K &&
+      (!GetPointerS<const struct_ty_node>(dn_parent)->name &&
+       global_type_unql_symbol_table.find(dn_parent->index) == global_type_unql_symbol_table.end()))
    {
       return true;
    }
-   THROW_ASSERT(dn->name->get_kind() == identifier_node_K,
-                "expected an identifier_node: " + STR(dn->name->get_kind_text()) + " " + STR(node_id) + " " +
-                    STR(dn->name->index));
-   if(dn->mngl)
+   THROW_ASSERT(dn_name->get_kind() == identifier_node_K,
+                "expected an identifier_node: " + STR(dn_name->get_kind_text()) + " " + STR(node_id) + " " +
+                    STR(dn_name->index));
+   if(dn_mngl)
    {
-      THROW_ASSERT(dn->mngl->get_kind() == identifier_node_K,
-                   "expected an identifier_node: " + STR(dn->mngl->get_kind_text()));
+      THROW_ASSERT(dn_mngl->get_kind() == identifier_node_K,
+                   "expected an identifier_node: " + STR(dn_mngl->get_kind_text()));
       if(tn->get_kind() == function_val_node_K && GetPointerS<const function_val_node>(tn)->builtin_flag)
       {
-         symbol_name = GetPointerS<const identifier_node>(dn->name)->strg;
+         symbol_name = GetPointerS<const identifier_node>(dn_name)->strg;
          if(starts_with(symbol_name, "__builtin_"))
          {
             symbol_name = symbol_name.substr(sizeof("__builtin_") - 1U);
@@ -1528,29 +1636,30 @@ bool ir_manager::check_for_decl(const ir_nodeRef& tn, std::string& symbol_name, 
       }
       else
       {
-         symbol_name = GetPointerS<const identifier_node>(dn->mngl)->strg;
+         symbol_name = GetPointerS<const identifier_node>(dn_mngl)->strg;
       }
    }
    else
    {
-      symbol_name = GetPointerS<const identifier_node>(dn->name)->strg;
+      symbol_name = GetPointerS<const identifier_node>(dn_name)->strg;
       if(starts_with(symbol_name, "__builtin_"))
       {
          symbol_name = symbol_name.substr(strlen("__builtin_"));
       }
    }
-   if(dn->parent && dn->parent->get_kind() == struct_ty_node_K && GetPointerS<const struct_ty_node>(dn->parent)->name)
+   if(dn_parent && dn_parent->get_kind() == struct_ty_node_K && GetPointerS<const struct_ty_node>(dn_parent)->name)
    {
-      const auto* type = GetPointerS<const struct_ty_node>(dn->parent);
-      THROW_ASSERT(type, "expected a type_node: " + dn->parent->get_kind_text());
+      const auto* type = GetPointerS<const struct_ty_node>(dn_parent);
+      THROW_ASSERT(type, "expected a type_node: " + dn_parent->get_kind_text());
+      const auto type_name_node = resolve_ref(type->name, resolver);
       std::string type_name;
-      if(type->name->get_kind() == identifier_node_K)
+      if(type_name_node->get_kind() == identifier_node_K)
       {
-         type_name = GetPointerS<identifier_node>(type->name)->strg;
+         type_name = GetPointerS<identifier_node>(type_name_node)->strg;
       }
       else
       {
-         type_name = get_type_name(type->name);
+         type_name = get_type_name(type_name_node);
       }
       if(type->name)
       {
@@ -1561,18 +1670,18 @@ bool ir_manager::check_for_decl(const ir_nodeRef& tn, std::string& symbol_name, 
          symbol_scope = symbol_scope + "#F";
       }
    }
-   else if(dn->parent && dn->parent->get_kind() == struct_ty_node_K &&
-           !GetPointerS<const struct_ty_node>(dn->parent)->name &&
-           global_type_unql_symbol_table.find(dn->parent->index) != global_type_unql_symbol_table.end())
+   else if(dn_parent && dn_parent->get_kind() == struct_ty_node_K &&
+           !GetPointerS<const struct_ty_node>(dn_parent)->name &&
+           global_type_unql_symbol_table.find(dn_parent->index) != global_type_unql_symbol_table.end())
    {
-      symbol_scope = global_type_unql_symbol_table.find(dn->parent->index)->second;
+      symbol_scope = global_type_unql_symbol_table.find(dn_parent->index)->second;
    }
    else if(tn->get_kind() == variable_val_node_K)
    {
       const auto* vd = GetPointerS<const variable_val_node>(tn);
-      if(vd->parent && vd->parent->get_kind() != module_unit_node_K && vd->static_flag)
+      if(dn_parent && dn_parent->get_kind() != module_unit_node_K && vd->static_flag)
       {
-         symbol_scope = "#V:" + STR(vd->parent->index);
+         symbol_scope = "#V:" + STR(dn_parent->index);
       }
       else
       {
@@ -1582,9 +1691,9 @@ bool ir_manager::check_for_decl(const ir_nodeRef& tn, std::string& symbol_name, 
    else if(tn->get_kind() == function_val_node_K)
    {
       const auto* fd = GetPointerS<const function_val_node>(tn);
-      if(fd->parent && fd->parent->get_kind() != module_unit_node_K && fd->static_flag)
+      if(dn_parent && dn_parent->get_kind() != module_unit_node_K && fd->static_flag)
       {
-         symbol_scope = "#F:" + STR(fd->parent->index);
+         symbol_scope = "#F:" + STR(dn_parent->index);
       }
       else
       {
@@ -1596,7 +1705,7 @@ bool ir_manager::check_for_decl(const ir_nodeRef& tn, std::string& symbol_name, 
 
 bool ir_manager::check_for_type(const ir_nodeRef& tn, std::string& symbol_name, std::string& symbol_scope,
                                 const CustomUnorderedMapUnstable<std::string, unsigned int>& global_type_symbol_table,
-                                unsigned int DEBUG_PARAMETER(node_id))
+                                unsigned int DEBUG_PARAMETER(node_id), const ir_manager* resolver)
 {
    PRINT_DBG_MEX(DEBUG_LEVEL_PARANOIC, debug_level, "Checking for type " + STR(node_id));
    symbol_name = symbol_scope = "";
@@ -1609,14 +1718,15 @@ bool ir_manager::check_for_type(const ir_nodeRef& tn, std::string& symbol_name, 
    { /// integer_ty_node and real_ty_node have some duplication
       return true;
    }
+   const auto type_name_node = resolve_ref(type->name, resolver);
    std::string type_name;
-   if(type->name->get_kind() == identifier_node_K)
+   if(type_name_node->get_kind() == identifier_node_K)
    {
-      type_name = GetPointerS<identifier_node>(type->name)->strg;
+      type_name = GetPointerS<identifier_node>(type_name_node)->strg;
    }
    else
    {
-      type_name = get_type_name(type->name);
+      type_name = get_type_name(type_name_node);
    }
    if(tn->get_kind() == struct_ty_node_K)
    {

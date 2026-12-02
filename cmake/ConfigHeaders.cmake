@@ -14,7 +14,6 @@ function(panda_generate_config_headers)
       BUILD_CC
       ENABLE_ASSERTS
       ENABLE_RELEASE
-      ENABLE_UNORDERED
       APPIMAGE_NAME
       ENABLE_DEBUG
       MIN_CLANG_VERSION
@@ -95,7 +94,6 @@ function(panda_generate_config_headers)
 
    _panda_bool_to_int("${PANDA_CFG_ENABLE_RELEASE}" _rel)
    _panda_bool_to_int("${PANDA_CFG_ENABLE_ASSERTS}" _asserts)
-   _panda_bool_to_int("${PANDA_CFG_ENABLE_UNORDERED}" _unordered)
    _panda_bool_to_int("${PANDA_CFG_ENABLE_DEBUG}" _debug)
    _panda_bool_to_int("${PANDA_CFG_BUILD_BAMBU}" _bambu)
    _panda_bool_to_int("${PANDA_CFG_BUILD_EUCALYPTUS}" _euca)
@@ -112,7 +110,6 @@ function(panda_generate_config_headers)
    _panda_write_config(RELEASE ${_rel})
    _panda_write_config(NPROFILE ${_rel})
    _panda_write_config(HAVE_ASSERTS ${_asserts})
-   _panda_write_config(HAVE_UNORDERED ${_unordered})
    _panda_write_config(HAVE_PRINT_STACK ${_debug})
 
    # Tool gates

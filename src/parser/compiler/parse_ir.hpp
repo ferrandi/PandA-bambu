@@ -28,7 +28,10 @@
 #ifndef PARSE_IR_HPP
 #define PARSE_IR_HPP
 
+#include "custom_set.hpp"
 #include "refcount.hpp"
+
+#include <string>
 
 CONSTREF_FORWARD_DECL(Parameter);
 REF_FORWARD_DECL(ir_manager);
@@ -42,5 +45,20 @@ REF_FORWARD_DECL(ir_manager);
 
 */
 ir_managerRef ParseIRFile(const ParameterConstRef& Param, const std::string& f);
+
+/**
+ * Extract the objects contained in the given archives and merge their IR into an IR manager.
+ *
+ * Each archive is extracted in a private directory, so that members with the same name in different archives are all
+ * preserved. Objects are merged following the sorted archive paths and then the member name order, which keeps the IR
+ * node numbering independent of the extraction timing and of the container iteration order.
+ *
+ * @param Param is the set of input parameters
+ * @param archive_files is the set of archives to be loaded
+ * @param TM is the IR manager the objects are merged into
+ * @param debug_level is the debug level of the caller
+ */
+void MergeIRArchiveFiles(const ParameterConstRef& Param, const CustomSet<std::string>& archive_files,
+                         const ir_managerRef& TM, int debug_level);
 
 #endif
