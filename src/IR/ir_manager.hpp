@@ -330,9 +330,11 @@ class ir_manager
 
    /**
     * Merge a sequence of IR managers into this instance, in order. The result is the same as calling
-    * merge_ir_managers(source) on each source in turn, but the cost no longer grows with the size of this instance at
-    * every merge: the references are fixed once for the whole batch and the symbol tables are rebuilt only from the
-    * declaration and record type nodes, tracked incrementally.
+    * merge_ir_managers(source) on each source in turn, but the references are fixed once for the whole batch instead
+    * of once per source, and the symbol tables are rebuilt only from the declaration and record type nodes, whose
+    * indices are tracked incrementally. The symbol tables are still rebuilt for every source, so each merge costs time
+    * proportional to the declarations and record types accumulated so far: the batch avoids the per-source scans of
+    * the whole IR, not a cost quadratic in the number of declarations.
     * @param next_source returns the next IR manager to be merged, or nullptr when the sequence is over; it is called
     * lazily so that only one source has to be kept in memory at a time.
     */

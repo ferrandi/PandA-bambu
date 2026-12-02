@@ -2512,19 +2512,14 @@ namespace llvm
       std::vector<std::pair<const void*, unsigned int>> res;
       const auto si = reinterpret_cast<const llvm::SwitchInst*>(g);
       auto var = getSignedOperand(si, getOperand(si->getCondition(), si->getFunction()), 0);
-      // Case values of a switch are distinct: keep them in case order. Ordering the guards by node address made the
-      // or-chain, and therefore the generated object, depend on the allocator.
+      // Case values of a valid switch are distinct, so each guard is appended once, in case order. Ordering the guards
+      // by node address made the or-chain, and therefore the generated object, depend on the allocator.
       std::map<unsigned int, std::vector<const void*>> case_labels;
       for(auto case_expr : si->cases())
       {
          const void* guard0 = assignCodeAuto(case_expr.getCaseValue());
          auto BB = case_expr.getCaseSuccessor();
-         auto olabel = getBB_index(BB);
-         auto& guards = case_labels[olabel];
-         if(std::find(guards.begin(), guards.end(), guard0) == guards.end())
-         {
-            guards.push_back(guard0);
-         }
+         case_labels[getBB_index(BB)].push_back(guard0);
       }
       for(auto label_guards : case_labels)
       {
