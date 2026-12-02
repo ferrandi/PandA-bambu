@@ -207,6 +207,23 @@ class cdfc_module_binding : public fu_binding_creator
 #endif
                           connection_relation& con_rel, double controller_delay, unsigned long long prec);
 
+   /**
+    * Compatibility weight of two operations from the mux estimation of the cluster they would form.
+    * @param in1 is the number of input ports of v1
+    * @param in2 is the number of input ports of v2
+    * @param total_muxes is the number of 2-to-1 muxes the cluster needs (meaningful only when in1 == in2)
+    * @param n_shared is the number of bound modules both operations feed (meaningful only when in1 == in2)
+    */
+   int weight_from_mux_estimation(bool cond1, bool cond2, gc_vertex_descriptor v1, gc_vertex_descriptor v2,
+                                  const double mux_time, const OpGraph& fdfg, const fu_bindingConstRef fu,
+                                  const CustomUnorderedMap<gc_vertex_descriptor, double>& slack_time,
+                                  CustomUnorderedMap<gc_vertex_descriptor, double>& starting_time,
+#ifdef HC_APPROACH
+                                  spec_hierarchical_clustering& hc,
+#endif
+                                  double controller_delay, unsigned long long prec, size_t in1, size_t in2,
+                                  unsigned int total_muxes, unsigned int n_shared);
+
    void update_slack_starting_time(const OpGraph& fdfg, OpVertexSet& sorted_vertices,
                                    CustomUnorderedMap<gc_vertex_descriptor, double>& slack_time,
                                    CustomUnorderedMap<gc_vertex_descriptor, double>& starting_time,
