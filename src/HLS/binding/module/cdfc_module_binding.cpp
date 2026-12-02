@@ -2068,13 +2068,8 @@ DesignFlowStep_Status cdfc_module_binding::InternalExec()
             {
                auto src = c2s[boost::get(boost::vertex_index, CG_subgraph, boost::source(cg_ei, CG_subgraph))];
                auto tgt = c2s[boost::get(boost::vertex_index, CG_subgraph, boost::target(cg_ei, CG_subgraph))];
-#if HAVE_UNORDERED
-               if(src > tgt)
-               {
-#else
                if(dfg.CGetNodeInfo(src).vertex_name > dfg.CGetNodeInfo(tgt).vertex_name)
                {
-#endif
                   continue; /// only one edge is needed to build the undirected compatibility graph
                }
                _w = weight_computation(cond1, cond2, src, tgt, local_mux_time, dfg, fu, slack_time, starting_time,
@@ -2202,11 +2197,7 @@ DesignFlowStep_Status cdfc_module_binding::InternalExec()
                          c2s[boost::get(boost::vertex_index, CG_subgraph0, boost::source(cg_ei, CG_subgraph0))];
                      const auto tgt =
                          c2s[boost::get(boost::vertex_index, CG_subgraph0, boost::target(cg_ei, CG_subgraph0))];
-#if HAVE_UNORDERED
-                     if(src > tgt)
-#else
                      if(dfg.CGetNodeInfo(src).vertex_name > dfg.CGetNodeInfo(tgt).vertex_name)
-#endif
                      {
                         continue; /// only one edge is needed to build the undirected compatibility graph
                      }
@@ -2316,12 +2307,8 @@ DesignFlowStep_Status cdfc_module_binding::InternalExec()
                   continue;
                }
 
-#if HAVE_UNORDERED
-               const auto clique = clique_temp;
-#else
                OpVertexSet clique(&FB->GetOpGraphsCollection());
                clique.insert(clique_temp.begin(), clique_temp.end());
-#endif
 
                INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level, "-->Analyzing clique");
                auto fu_unit = fu->get_assign(*(clique.begin()));

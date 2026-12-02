@@ -38,8 +38,6 @@
 #include <string>
 #include <vector>
 
-#include "config_HAVE_UNORDERED.hpp"
-
 class GenericObjUnsignedIntSorter;
 CONSTREF_FORWARD_DECL(BehavioralHelper);
 CONSTREF_FORWARD_DECL(OpGraph);
@@ -75,9 +73,6 @@ class conn_binding
    using connection = std::tuple<generic_objRef, generic_objRef, unsigned int, unsigned int>;
 
    /// definition of the connection implementations
-#if HAVE_UNORDERED
-   using conn_implementation_map = std::map<connection, connection_objRef>;
-#else
 
    /// Sorter for connection
    struct ConnectionSorter
@@ -92,7 +87,6 @@ class conn_binding
    };
 
    using conn_implementation_map = std::map<connection, connection_objRef, ConnectionSorter>;
-#endif
 
    /// definition of the key to deal with constant parameters
    using const_param = std::tuple<std::string, std::string, bool>;
@@ -108,21 +102,15 @@ class conn_binding
        */
       ConnectionTarget(generic_objRef tgt, unsigned int tgt_port, unsigned int tgt_port_index);
 
-#if !HAVE_UNORDERED
       /**
        * @param other is the second operand
        * @return this < y
        */
       bool operator<(const ConnectionTarget& other) const;
-#endif
    };
 
    /// definition of sources of a connection
-#if HAVE_UNORDERED
-   using ConnectionSources = CustomUnorderedMap<generic_objRef, CustomOrderedSet<data_transfer>>;
-#else
    using ConnectionSources = std::map<generic_objRef, CustomOrderedSet<data_transfer>, GenericObjSorter>;
-#endif
 
  protected:
    /// The set of input parameters
@@ -190,19 +178,11 @@ class conn_binding
    std::vector<generic_objRef> stallable_fu_units;
 
    /// selector ports
-#if HAVE_UNORDERED
-   using Selectors = std::map<std::pair<generic_objRef, unsigned int>, generic_objRef>;
-#else
    using Selectors = std::map<std::pair<generic_objRef, unsigned int>, generic_objRef, GenericObjUnsignedIntSorter>;
-#endif
    std::map<unsigned int, Selectors> selectors;
 
    /// set containing all the sparse logic contained into the datapath
-#if HAVE_UNORDERED
-   CustomUnorderedSet<generic_objRef> sparse_logic;
-#else
    CustomOrderedSet<generic_objRef, GenericObjSorter> sparse_logic;
-#endif
 
    /// map between the input of the unit and the corresponding incoming connections.
    /// The key <tgt, tgt_port, tgt_port_index> is the target of the connection, while the value is a set of pairs <src,

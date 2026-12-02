@@ -32,7 +32,6 @@
 
 #include "exceptions.hpp"
 
-#if !HAVE_UNORDERED
 GenericObjSorter::GenericObjSorter() = default;
 
 bool GenericObjSorter::operator()(const generic_objRef& x, const generic_objRef& y) const
@@ -58,8 +57,6 @@ bool GenericObjUnsignedIntSorter::operator()(const std::pair<generic_objRef, int
    THROW_ASSERT(x.first->get_string() != y.first->get_string(), x.first->get_string());
    return x.first->get_string() < y.first->get_string();
 }
-
-#endif
 
 bool generic_obj::operator<(const generic_obj& other) const
 {

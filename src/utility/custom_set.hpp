@@ -41,8 +41,6 @@
 #include <set>
 #include <unordered_set>
 
-#include "config_HAVE_UNORDERED.hpp"
-
 template <class _Value, class _Hash = std::hash<_Value>, class _Pred = std::equal_to<_Value>,
           class _Alloc = std::allocator<_Value>>
 using UnorderedSetStd = std::unordered_set<_Value, _Hash, _Pred, _Alloc>;
@@ -61,12 +59,7 @@ using CustomUnorderedSet = absl::flat_hash_set<T, Hash, Eq, Allocator>;
 template <typename Key, typename Compare = std::less<Key>, typename Alloc = std::allocator<Key>>
 using CustomOrderedSet = absl::btree_set<Key, Compare, Alloc>;
 
-#if HAVE_UNORDERED
-template <typename T>
-using CustomSet = CustomUnorderedSet<T>;
-#else
 template <typename T>
 using CustomSet = CustomOrderedSet<T>;
-#endif
 
 #endif

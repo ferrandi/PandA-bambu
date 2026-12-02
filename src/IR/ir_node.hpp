@@ -47,8 +47,6 @@
 #include <utility>
 #include <vector>
 
-#include "config_HAVE_UNORDERED.hpp"
-
 REF_FORWARD_DECL(bloc);
 REF_FORWARD_DECL(ir_manager);
 CONSTREF_FORWARD_DECL(ir_node);
@@ -178,47 +176,6 @@ struct IRNodeConstSorter
    }
 };
 
-struct IRNodeEqual
-{
-   bool operator()(const ir_nodeRef& x, const ir_nodeRef& y) const
-   {
-      return x->index == y->index;
-   }
-};
-
-struct IRNodeConstEqual
-{
-   bool operator()(const ir_nodeConstRef& x, const ir_nodeConstRef& y) const
-   {
-      return x->index == y->index;
-   }
-};
-
-#if HAVE_UNORDERED
-struct IRNodeHash
-{
-   size_t operator()(const ir_nodeRef& tn) const
-   {
-      return tn->index;
-   }
-};
-
-struct IRNodeConstHash
-{
-   size_t operator()(const ir_nodeConstRef& tn) const
-   {
-      return tn->index;
-   }
-};
-
-using IRNodeSet = CustomUnorderedSet<ir_nodeRef, IRNodeHash, IRNodeEqual>;
-using IRNodeConstSet = CustomUnorderedSet<ir_nodeConstRef, IRNodeConstHash, IRNodeConstEqual>;
-
-template <typename T>
-using IRNodeMap = CustomUnorderedMap<ir_nodeRef, T, IRNodeHash, IRNodeEqual>;
-template <typename T>
-using IRNodeConstMap = CustomUnorderedMap<ir_nodeConstRef, T, IRNodeConstHash, IRNodeConstEqual>;
-#else
 using IRNodeSet = CustomOrderedSet<ir_nodeRef, IRNodeSorter>;
 using IRNodeConstSet = CustomOrderedSet<ir_nodeConstRef, IRNodeConstSorter>;
 
@@ -226,7 +183,6 @@ template <typename T>
 using IRNodeMap = CustomOrderedMap<ir_nodeRef, T, IRNodeSorter>;
 template <typename T>
 using IRNodeConstMap = CustomOrderedMap<ir_nodeConstRef, T, IRNodeConstSorter>;
-#endif
 
 using OrderedIRNodeSet = CustomOrderedSet<ir_nodeRef, IRNodeSorter>;
 using OrderedIRNodeConstSet = CustomOrderedSet<ir_nodeConstRef, IRNodeConstSorter>;

@@ -45,7 +45,6 @@
 #include <string>
 
 #include "config_HAVE_HLS_BUILT.hpp"
-#include "config_HAVE_UNORDERED.hpp"
 
 class OpGraph;
 class OpGraphsCollection;
@@ -451,34 +450,6 @@ struct OpGraphInfo : public GraphInfo
    void clear();
 };
 
-#if HAVE_UNORDERED
-/**
- * A set of operation vertices
- */
-class OpVertexSet : public CustomUnorderedSet<gc_vertex_descriptor>
-{
- public:
-   explicit OpVertexSet(const OpGraphsCollection* op_graph);
-};
-
-/**
- * Map from operation vertices to value
- */
-template <typename value>
-class OpVertexMap : public CustomUnorderedMap<gc_vertex_descriptor, value>
-{
- public:
-   explicit OpVertexMap(const OpGraphsCollection*) : CustomUnorderedMap<gc_vertex_descriptor, value>()
-   {
-   }
-};
-
-class OpEdgeSet : public CustomUnorderedSet<gc_edge_descriptor>
-{
- public:
-   explicit OpEdgeSet(const OpGraphsCollection* op_graph);
-};
-#else
 class OpVertexSorter
 {
    /// The operation graph to which vertices belong
@@ -551,7 +522,6 @@ class OpEdgeSet : public std::set<gc_edge_descriptor, OpEdgeSorter>
  public:
    explicit OpEdgeSet(const OpGraphsCollection* op_graph);
 };
-#endif
 
 /**
  * This structure defines graphs where nodes are operations
@@ -651,21 +621,13 @@ struct OpGraph : public graph<OpGraphsCollection>
     * Return the edge ingoing in a vertex
     * @param v is the vertex
     */
-#if HAVE_UNORDERED
-   boost::iterator_range<InEdgeIterator> CGetInEdges(vertex_descriptor v) const;
-#else
    OpEdgeSet CGetInEdges(vertex_descriptor v) const;
-#endif
 
    /**
     * Return the edge outgoing from a vertex
     * @param v is the vertex
     */
-#if HAVE_UNORDERED
-   boost::iterator_range<OutEdgeIterator> CGetOutEdges(vertex_descriptor v) const;
-#else
    OpEdgeSet CGetOutEdges(vertex_descriptor v) const;
-#endif
 };
 
 struct OpVertexWriter : public VertexWriter<OpGraph>

@@ -193,16 +193,6 @@ void OpGraphsCollection::Clear()
    Base::clear();
 }
 
-#if HAVE_UNORDERED
-OpVertexSet::OpVertexSet(const OpGraphsCollection*) : CustomUnorderedSet<OpGraph::vertex_descriptor>()
-{
-}
-
-OpEdgeSet::OpEdgeSet(const OpGraphsCollection*) : CustomUnorderedSet<OpGraph::edge_descriptor>()
-{
-}
-
-#else
 OpVertexSorter::OpVertexSorter(const OpGraphsCollection* _op_graph) : op_graph(_op_graph)
 {
 }
@@ -236,7 +226,6 @@ OpEdgeSet::OpEdgeSet(const OpGraphsCollection* _op_graph)
     : std::set<OpGraph::edge_descriptor, OpEdgeSorter>(OpEdgeSorter(_op_graph))
 {
 }
-#endif
 
 OpGraph::OpGraph(const OpGraphsCollection& _op_graphs_collection, int _selector)
     : graph<OpGraphsCollection>(_op_graphs_collection, _selector)
@@ -284,12 +273,6 @@ OpVertexSet OpGraph::CGetOperations() const
    return m_collection.CGetOperations();
 }
 
-#if HAVE_UNORDERED
-auto OpGraph::CGetInEdges(const vertex_descriptor v) const
-{
-   return in_edges(v);
-}
-#else
 OpEdgeSet OpGraph::CGetInEdges(const vertex_descriptor v) const
 {
    OpEdgeSet ret_value(&m_collection);
@@ -299,14 +282,7 @@ OpEdgeSet OpGraph::CGetInEdges(const vertex_descriptor v) const
    }
    return ret_value;
 }
-#endif
 
-#if HAVE_UNORDERED
-auto OpGraph::CGetOutEdges(const vertex_descriptor v) const
-{
-   return out_edges(v);
-}
-#else
 OpEdgeSet OpGraph::CGetOutEdges(const vertex_descriptor v) const
 {
    OpEdgeSet ret_value(&m_collection);
@@ -316,7 +292,6 @@ OpEdgeSet OpGraph::CGetOutEdges(const vertex_descriptor v) const
    }
    return ret_value;
 }
-#endif
 
 OpVertexWriter::OpVertexWriter(const OpGraph& operation_graph, const int _detail_level)
     : VertexWriter(operation_graph, _detail_level)

@@ -42,29 +42,15 @@
 #include <string>
 #include <utility>
 
-#if HAVE_UNORDERED
-BBExecutions::BBExecutions(const BBGraphsCollection*)
-    : CustomUnorderedMap<BBGraphsCollection::vertex_descriptor, unsigned long long int>()
-{
-}
-#else
 BBExecutions::BBExecutions(const BBGraphsCollection* _bb_graph)
     : std::map<BBGraphsCollection::vertex_descriptor, unsigned long long int, BBVertexSorter>(BBVertexSorter(_bb_graph))
 {
 }
-#endif
 
-#if HAVE_UNORDERED
-BBEdgeExecutions::BBEdgeExecutions(const BBGraphsCollection*)
-    : CustomUnorderedMap<BBGraphsCollection::edge_descriptor, unsigned long long int>()
-{
-}
-#else
 BBEdgeExecutions::BBEdgeExecutions(const BBGraphsCollection* _bb_graph)
     : std::map<BBGraph::edge_descriptor, unsigned long long int, BBEdgeSorter>(BBEdgeSorter(_bb_graph))
 {
 }
-#endif
 
 ProfilingInformation::ProfilingInformation(const BBGraphsCollection* bb_graph)
     : bb_executions(bb_graph), edge_executions(bb_graph)

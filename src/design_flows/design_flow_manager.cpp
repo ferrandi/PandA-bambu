@@ -53,9 +53,8 @@
 #include <utility>
 
 #include "config_HAVE_ASSERTS.hpp"
-#include "config_HAVE_UNORDERED.hpp"
 
-#if !HAVE_UNORDERED && !defined(NDEBUG)
+#if !defined(NDEBUG)
 #include <random>
 #endif
 
@@ -92,13 +91,7 @@ class DesignFlowStepPrioritySet
       idx += (info->status == DesignFlowStep_Status::SKIPPED || info->status == DesignFlowStep_Status::UNNECESSARY) ?
                  absl::MakeUint128(1, 0) :
                  0;
-      idx +=
-#if HAVE_UNORDERED
-          static_cast<unsigned long>(v)
-#else
-          info->design_flow_step->GetSignature()
-#endif
-          ;
+      idx += info->design_flow_step->GetSignature();
       return idx;
    }
 
@@ -518,7 +511,7 @@ DesignFlowGraphConstRef DesignFlowManager::CGetDesignFlowGraph() const
 
 void DesignFlowManager::Exec()
 {
-#if !HAVE_UNORDERED && !defined(NDEBUG)
+#if !defined(NDEBUG)
    INDENT_DBG_MEX(DEBUG_LEVEL_PARANOIC, debug_level,
                   "---Seed for design flow manager: " +
                       STR(parameters->isOption(OPT_test_single_non_deterministic_flow) ?
@@ -570,7 +563,7 @@ void DesignFlowManager::Exec()
       }
       step_counter++;
       const auto next = [&]() {
-#if !HAVE_UNORDERED && !defined(NDEBUG)
+#if !defined(NDEBUG)
          if(parameters->isOption(OPT_test_single_non_deterministic_flow))
          {
             const auto random = uid(urng);

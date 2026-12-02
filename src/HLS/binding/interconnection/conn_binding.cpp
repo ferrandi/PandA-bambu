@@ -1659,7 +1659,6 @@ conn_binding::ConnectionTarget::ConnectionTarget(generic_objRef tgt, unsigned in
 {
 }
 
-#if !HAVE_UNORDERED
 bool conn_binding::ConnectionTarget::operator<(const ConnectionTarget& other) const
 {
    /// Note we compare by using refcount; if they are different, we use name to sort, assuming that they are different
@@ -1716,4 +1715,3 @@ bool conn_binding::ConnectionSorter::operator()(const connection& x, const conne
    }
    return false;
 }
-#endif
