@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 SWD="$(dirname "$(readlink -e "$0")")"
 OUT_LVL="$(bambu_results /application@verbosity)"
-ORFS_DEFAULT_PINNED_DIGEST="a2bb042b6ea0811b4a63b6be41dcac5dc49e72f8"
+ORFS_DEFAULT_PINNED_DIGEST="58710a4b342a6f8b3e4b1a87b51def0e2121bcc6"
 ORFS_REQUIRED_DIGEST="${OPENROAD_ORFS_PINNED_DIGEST:-${ORFS_DEFAULT_PINNED_DIGEST}}"
 ORFS_REPO_URL="https://github.com/The-OpenROAD-Project/OpenROAD-flow-scripts.git"
 ORFS_DEFAULT_MODULES_TO_KEEP_AND_RETIME="mul_node_FU widen_mul_node_FU ui_widen_mul_node_FU ui_mul_node_FU"
@@ -184,9 +184,12 @@ resolve_orfs_module_names()
    local required_keep="$3"
    local optional_retime="$4"
    local required_retime="$5"
+   local glob_literal="$6"
 
-   python3 - "${rtlil_file}" "${optional_keep}" "${required_keep}" "${optional_retime}" "${required_retime}" <<'PY'
+   python3 - "${rtlil_file}" "${optional_keep}" "${required_keep}" "${optional_retime}" "${required_retime}" \
+      "${glob_literal}" <<'PY'
 import pathlib
+import re
 import sys
 
 rtlil_path = pathlib.Path(sys.argv[1])
@@ -194,6 +197,7 @@ optional_keep = sys.argv[2].split()
 required_keep = sys.argv[3].split()
 optional_retime = sys.argv[4].split()
 required_retime = sys.argv[5].split()
+glob_literal = sys.argv[6] == "1"
 
 if not rtlil_path.is_file():
    raise SystemExit(f"ERROR: canonicalized RTLIL not found: {rtlil_path}")
@@ -245,10 +249,18 @@ for requested_name, required in [(name, False) for name in optional_retime] + [(
          seen_retime.add(resolved)
          retime_modules.append(resolved)
 
-# Tcl list parsing in 'foreach module $::env(SYNTH_KEEP_MODULES)' consumes one
-# backslash level, so preserve RTLIL escaped identifiers by doubling '\'.
-keep_value = " ".join(module_name.replace("\\", "\\\\") for module_name in keep_modules)
-retime_value = " ".join(module_name.replace("\\", "\\\\") for module_name in retime_modules)
+def to_orfs_entry(module_name: str) -> str:
+   # Newer ORFS synth.tcl matches each entry as a glob pattern (Yosys select
+   # and Tcl lsearch -glob), so escape the glob metacharacters, including the
+   # '\' of '$paramod$<hash>\name', to match exactly this module.
+   if glob_literal:
+      module_name = re.sub(r"([\\*?\[\]])", r"\\\1", module_name)
+   # Tcl list parsing in 'foreach module $::env(SYNTH_KEEP_MODULES)' consumes one
+   # backslash level, so preserve the backslashes by doubling them.
+   return module_name.replace("\\", "\\\\")
+
+keep_value = " ".join(to_orfs_entry(module_name) for module_name in keep_modules)
+retime_value = " ".join(to_orfs_entry(module_name) for module_name in retime_modules)
 
 sys.stdout.write(keep_value)
 sys.stdout.write("\0")
@@ -428,7 +440,7 @@ EOF
    append_asap7_fakeram_assets_config "${config_mk}"
 
    local flow_makefile=""
-   local docker_image="${OR_IMAGE:-openroad/orfs:v3.0-4639-ga2bb042b6}"
+   local docker_image="${OR_IMAGE:-openroad/orfs:26Q4-626-g58710a4b3}"
    local flow_variant="${FLOW_VARIANT:-base}"
    local results_dir_host="${WORK_DIR}/results/${PLATFORM}/${DESIGN_NAME}/${flow_variant}"
    local canonicalize_target_host="${results_dir_host}/1_1_yosys_canonicalize.rtlil"
@@ -553,12 +565,27 @@ EOF
       fi
    fi
 
+   if [[ -z "${source_synth_script_host}" ]]; then
+      source_synth_script_host="${WORK_DIR}/orfs_scripts/original_synth.tcl"
+      mkdir -p "$(dirname "${source_synth_script_host}")"
+      docker run --rm "${docker_image}" \
+         bash -lc 'cat /OpenROAD-flow-scripts/flow/scripts/synth.tcl' > "${source_synth_script_host}"
+   fi
+   # Since ORFS 26Q4, synth.tcl matches SYNTH_KEEP_MODULES and
+   # SYNTH_RETIME_MODULES entries as glob patterns and retimes every listed
+   # module itself. Older revisions need exact names and the custom script.
+   local native_module_patterns=0
+   if grep -qF 'lsearch -glob $modules $pattern' "${source_synth_script_host}"; then
+      native_module_patterns=1
+   fi
+
    if [[ "${resolve_keep_modules}" -eq 1 || "${resolve_retime_modules}" -eq 1 ]]; then
       run_orfs_make_cmd "${canonicalize_target}"
       local -a resolved_module_vars=()
       mapfile -d '' -t resolved_module_vars < <(
          resolve_orfs_module_names "${canonicalize_target_host}" "${default_keep_modules_to_resolve}" \
-            "${keep_to_resolve}" "${default_retime_modules_to_resolve}" "${retime_to_resolve}"
+            "${keep_to_resolve}" "${default_retime_modules_to_resolve}" "${retime_to_resolve}" \
+            "${native_module_patterns}"
       )
       if [[ "${resolve_keep_modules}" -eq 1 ]]; then
          resolved_keep_modules="${resolved_module_vars[0]}"
@@ -575,14 +602,10 @@ EOF
    fi
    if [[ -n "${resolved_retime_modules}" ]]; then
       orfs_extra_env_vars+=("SYNTH_RETIME_MODULES=${resolved_retime_modules}")
-      if [[ -z "${source_synth_script_host}" ]]; then
-         source_synth_script_host="${WORK_DIR}/orfs_scripts/original_synth.tcl"
-         mkdir -p "$(dirname "${source_synth_script_host}")"
-         docker run --rm "${docker_image}" \
-            bash -lc 'cat /OpenROAD-flow-scripts/flow/scripts/synth.tcl' > "${source_synth_script_host}"
+      if [[ "${native_module_patterns}" -eq 0 ]]; then
+         create_custom_orfs_synth_script "${source_synth_script_host}" "${custom_synth_script_host}"
+         orfs_extra_env_vars+=("SYNTH_SCRIPT=${custom_synth_script}")
       fi
-      create_custom_orfs_synth_script "${source_synth_script_host}" "${custom_synth_script_host}"
-      orfs_extra_env_vars+=("SYNTH_SCRIPT=${custom_synth_script}")
    fi
 
    run_orfs_make_cmd
