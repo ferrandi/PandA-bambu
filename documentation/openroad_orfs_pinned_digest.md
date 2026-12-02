@@ -83,6 +83,26 @@ Behavior notes:
 5. If you provide a more complex raw ORFS expression instead of a simple module
    list, Bambu forwards it unchanged and does not try to resolve names.
 
+## Metrics-Only Runs
+
+Bambu reads only the area, power and setup slack that ORFS reports in
+`6_report`. Setting
+
+```bash
+export OPENROAD_METRICS_ONLY=1
+```
+
+makes the backend skip two steps that do not feed those metrics:
+
+1. The static IR-drop analysis (`analyze_power_grid`) and its image in
+   `6_report`: `config.mk` sets `PWR_NETS_VOLTAGES` and `GND_NETS_VOLTAGES` to
+   empty values, which override the platform defaults.
+2. The KLayout GDS merge: the flow stops at `6_report.log` instead of `finish`,
+   so `6_final.gds` is not written.
+
+The `metadata.json` then lacks only the `finish__design_powergrid__*` keys.
+The default (`0`) runs the full flow. The CI OpenROAD benchmark jobs set it.
+
 ## Image Migration Note
 
 The OpenROAD project replaced `openroad/flow-ubuntu22.04-builder` with `openroad/orfs` (see ORFS issue #2760 comment: <https://github.com/The-OpenROAD-Project/OpenROAD-flow-scripts/issues/2760#issuecomment-3214592060>).
