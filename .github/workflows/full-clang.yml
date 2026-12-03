@@ -100,6 +100,10 @@ jobs:
       submodules: ${{ steps.spec.outputs.submodules }}
       compiler: ${{ steps.spec.outputs.compiler }}
       suite: ${{ steps.spec.outputs.suite }}
+      batch: ${{ steps.spec.outputs.batch }}
+      known-issues: ${{ steps.spec.outputs.known-issues }}
+      post-mortem: ${{ steps.spec.outputs.post-mortem }}
+      pre: ${{ steps.spec.outputs.pre }}
       outname: ${{ steps.spec.outputs.outname }}
       previous: ${{ steps.spec.outputs.previous }}
     steps:
@@ -244,43 +248,59 @@ jobs:
           if-no-files-found: warn
           path: ${{ runner.temp }}/${{ env.RESULTS }}/
 
-  openmp:
+  batch:
     needs: [setup]
-    if: ${{ needs.setup.outputs.kind == 'openmp' }}
-    uses: ./.github/workflows/reusable-openmp.yml
-    with:
-      package-name: ${{ needs.setup.outputs.package }}
-      test-compiler: ${{ needs.setup.outputs.compiler }}
-    secrets: inherit
-
-  openmp-task:
-    needs: [setup]
-    if: ${{ needs.setup.outputs.kind == 'openmp-task' }}
-    uses: ./.github/workflows/reusable-openmp-task.yml
-    with:
-      package-name: ${{ needs.setup.outputs.package }}
-    secrets: inherit
-
-  openmp-complex:
-    needs: [setup]
-    if: ${{ needs.setup.outputs.kind == 'openmp-complex' }}
-    uses: ./.github/workflows/reusable-openmp-complex.yml
-    with:
-      package-name: ${{ needs.setup.outputs.package }}
-      test-compiler: ${{ needs.setup.outputs.compiler }}
-    secrets: inherit
-
-  examples:
-    needs: [setup]
-    if: ${{ needs.setup.outputs.kind == 'examples' }}
-    uses: ./.github/workflows/reusable-examples.yml
-    with:
-      package-name: ${{ needs.setup.outputs.package }}
-      test-compiler: ${{ needs.setup.outputs.compiler }}
-    secrets: inherit
+    if: ${{ needs.setup.outputs.kind == 'batch' }}
+    name: ${{ inputs.task }}
+    runs-on: ${{ fromJSON(needs.setup.outputs.runs-on) }}
+    timeout-minutes: ${{ fromJSON(needs.setup.outputs.timeout) }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v5
+        with:
+          submodules: ${{ needs.setup.outputs.submodules }}
+      - name: Check priority encoder implementations
+        if: ${{ needs.setup.outputs.pre == 'priority-encoder' }}
+        shell: bash
+        run: |
+          if command -v verilator >/dev/null 2>&1; then
+            python3 panda_regressions/verilog/priority_encoder/test_priority_encoders.py
+          else
+            echo "::warning::Priority encoder regression skipped: Verilator is unavailable"
+          fi
+      - name: Download PandA distribution
+        uses: ./.github/actions/storage-download
+        with:
+          name: ${{ needs.setup.outputs.package }}
+          storage-url: "${{ secrets.CI_STORAGE_URL }}"
+          username: "${{ secrets.CI_STORAGE_USER }}"
+          password: "${{ secrets.CI_STORAGE_TOKEN }}"
+      - name: Launch test batch
+        id: batch
+        # Lattice examples with known issues do not fail the task.
+        continue-on-error: ${{ needs.setup.outputs.known-issues == 'true' }}
+        shell: bash
+        env:
+          OPENMP_BATCH_SCRIPT: ${{ needs.setup.outputs.script }}
+          OPENMP_BATCH_CONFIGURATIONS: ${{ needs.setup.outputs.batch }}
+          OPENMP_BATCH_COMPILER: ${{ needs.setup.outputs.compiler }}
+          OPENMP_EXTRA_ARGS: ${{ needs.setup.outputs.args }}
+          OPENMP_REPORT_DIR: test-reports
+          OPENMP_DIST_DIR: panda_dist
+        run: bash .github/scripts/run-openmp-batch.sh
+      - name: Collect post-mortem data
+        if: ${{ failure() && needs.setup.outputs.post-mortem == 'true' }}
+        shell: bash
+        run: bash .github/scripts/collect-post-mortem.sh test-reports "$GITHUB_JOB" "" panda_dist
+      - name: Upload test reports
+        if: ${{ !cancelled() && steps.batch.outputs.test-reports-dir != '' }}
+        uses: actions/upload-artifact@v6
+        with:
+          name: ${{ needs.setup.outputs.outname }}
+          path: ${{ steps.batch.outputs.test-reports-dir }}
 
   finish:
-    needs: [setup, build, script, ramulator, openmp, openmp-task, openmp-complex, examples]
+    needs: [setup, build, script, batch, ramulator]
     if: ${{ always() && inputs.task }}
     runs-on: ubuntu-latest
     permissions:

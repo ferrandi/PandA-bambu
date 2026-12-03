@@ -56,7 +56,7 @@ DRY_RUN = False
 # ---------------------------------------------------------------------------
 # Task list. The order is the order of dispatch: quick suites first, so that a
 # regression stops the campaign early; the VHDL suites, which take up to a day
-# per job, come last.
+# per job, come last. Every task but build is one job on one runner.
 
 GRS_COMPILERS = [f"I386_CLANG{v}" for v in (4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 16)]
 OPENMP_COMPILERS = [f"I386_CLANG{v}" for v in (4, 5, 6, 7, 8, 9, 10, 11, 12, 13)]
@@ -73,6 +73,79 @@ SIMULATE = [
     ("softfloat-vhdl", "all_clang_softfloat-tests.sh", "-c=-wH"),
     ("CHStone-vhdl", "all_clang_CHStone-frontend.sh", "-c=-wH"),
 ]
+# Examples: (vendor, runner labels, vendor args, [(basename, script, args, batch, known issues)]).
+# Each configuration of a batch (device_period) is one task.
+EXAMPLES = [
+    ("altera", ["self-hosted", "long", "altera", "intelFPGA"], "-c=--evaluation -t180m", [
+        ("softfloat", "examples/softfloat/generic_softfloat.sh", "",
+         "5CSEMA5F31C6_6.6,5CSEMA5F31C6_10.0,5SGXEA7N2F45C1_3.3,5SGXEA7N2F45C1_10.0", False),
+        ("truefloat", "examples/truefloat/generic_truefloat.sh", "-c=--evaluation=CYCLES",
+         "5CSEMA5F31C6_6.6,5CSEMA5F31C6_10.0,5SGXEA7N2F45C1_3.3,5SGXEA7N2F45C1_10.0", False),
+        ("libm", "examples/libm/generic_libm.sh", "",
+         "5SGXEA7N2F45C1_3.3,5SGXEA7N2F45C1_5.0,5SGXEA7N2F45C1_10.0", False),
+        ("CHStone_O2", "examples/CHStone/generic_CHStone.sh",
+         "-c=--experimental-setup=BAMBU-BALANCED-MP -c=--aligned-access",
+         "5CSEMA5F31C6_10.0,5CSEMA5F31C6_15.0,5SGXEA7N2F45C1_5.0,5SGXEA7N2F45C1_10.0", False),
+        ("CHStone_O3", "examples/CHStone/generic_CHStone.sh",
+         "-c=--experimental-setup=BAMBU-PERFORMANCE-MP -l./examples/CHStone/chstone_list.altera",
+         "5CSEMA5F31C6_10.0,5CSEMA5F31C6_15.0,5SGXEA7N2F45C1_5.0,5SGXEA7N2F45C1_10.0", False),
+        ("hls_study", "examples/hls_study/generic_hls_study.sh", "", "5SGXEA7N2F45C1_2.5", False),
+    ]),
+    ("xilinx", ["self-hosted", "long", "xilinx"], "-c=--evaluation -t180m", [
+        ("softfloat", "examples/softfloat/generic_softfloat.sh", "",
+         "xc7vx330t-1ffg1157_10.0,xc7vx690t-3ffg1930_5.0,xc7vx690t-3ffg1930_10.0,xc7z020-1clg484_5.0,"
+         "xc7z020-1clg484_10.0", False),
+        ("truefloat", "examples/truefloat/generic_truefloat.sh", "-c=--evaluation=CYCLES",
+         "xc7vx330t-1ffg1157_10.0,xc7vx690t-3ffg1930_5.0,xc7vx690t-3ffg1930_10.0,xc7z020-1clg484_5.0,"
+         "xc7z020-1clg484_10.0", False),
+        ("libm", "examples/libm/generic_libm.sh", "",
+         "xc7vx330t-1ffg1157_10.0,xc7vx690t-3ffg1930_5.0,xc7vx690t-3ffg1930_10.0,xc7z020-1clg484_5.0,"
+         "xc7z020-1clg484_10.0", False),
+        ("CHStone_O2", "examples/CHStone/generic_CHStone.sh",
+         "-c=--experimental-setup=BAMBU-BALANCED-MP -c=--aligned-access",
+         "xc7vx330t-1ffg1157_10.0,xc7vx690t-3ffg1930_5.0,xc7vx690t-3ffg1930_10.0,xc7z020-1clg484_10.0,"
+         "xc7z020-1clg484_15.0", False),
+        ("CHStone_O3", "examples/CHStone/generic_CHStone.sh", "-c=--experimental-setup=BAMBU-PERFORMANCE-MP",
+         "xc7vx330t-1ffg1157_10.0,xc7vx690t-3ffg1930_5.0,xc7vx690t-3ffg1930_10.0,xc7z020-1clg484_10.0,"
+         "xc7z020-1clg484_15.0", False),
+        ("MachSuite", "examples/MachSuite/generic_MachSuite.sh", "", "xc7vx690t-3ffg1930_10.0", False),
+        ("hls_study", "examples/hls_study/generic_hls_study.sh", "", "xc7vx690t-3ffg1930_2.5", False),
+    ]),
+    ("lattice", ["self-hosted", "long", "lattice"], "-c=--evaluation=CYCLES -t180m", [
+        ("softfloat", "examples/softfloat/generic_softfloat.sh", "", "LFE335EA8FN484C_10.0", False),
+        ("truefloat", "examples/truefloat/generic_truefloat.sh", "-c=--evaluation=CYCLES",
+         "LFE335EA8FN484C_10.0", False),
+        ("libm", "examples/libm/generic_libm.sh", "", "LFE335EA8FN484C_10.0", True),
+        ("CHStone_O2", "examples/CHStone/generic_CHStone.sh",
+         "-c=--experimental-setup=BAMBU-BALANCED-MP -c=--aligned-access -l./examples/CHStone/chstone_list.lattice",
+         "LFE335EA8FN484C_15.0", True),
+        ("CHStone_O3", "examples/CHStone/generic_CHStone.sh",
+         "-c=--experimental-setup=BAMBU-PERFORMANCE-MP -l./examples/CHStone/chstone_list.lattice",
+         "LFE335EA8FN484C_15.0", True),
+    ]),
+]
+OPENMP_DEVICE = "xc7vx690t-3ffg1930_10.0"
+OPENMP_BASE = [
+    ("functional", "examples/OpenMP/functional/openmp_functional.sh"),
+    ("arbiter", "examples/OpenMP/functional/openmp_arbiter.sh"),
+    ("axi", "examples/OpenMP/axi/openmp_axi.sh"),
+    ("banked", "examples/OpenMP/banked-memory/openmp_banked.sh"),
+    ("banked_cache", "examples/OpenMP/banked-memory/openmp_banked_cache.sh"),
+    ("banked_allocation", "examples/OpenMP/banked-memory/openmp_banked_allocation.sh"),
+]
+OPENMP_COMPLEX = [
+    ("GAPBS", "examples/OpenMP/GAPBS/generic_GAPBS.sh"),
+    ("Mandelbrot", "examples/OpenMP/mandelbrot/generic_mb.sh"),
+    ("MachSuite", "examples/MachSuite/generic_MachSuite_parallel_complete.sh"),
+    ("Parallel_Queries", "examples/parallel_queries/general_bambu_reduction_1DB.sh"),
+]
+OPENMP_TASK = [
+    ("task_arbiter", "examples/OpenMP/task/openmp_task_arb.sh"),
+    ("task_banked", "examples/OpenMP/task/openmp_task_banked.sh"),
+    ("task_arbiter_eval", "examples/OpenMP/task/openmp_task_eval_arb.sh"),
+    ("task_banked_eval", "examples/OpenMP/task/openmp_task_eval_banked.sh"),
+]
+XILINX = ["self-hosted", "long", "xilinx"]
 RAMULATOR_SUITES = ("smoke", "micro", "openmp", "gapbs", "polybench", "machsuite")
 GRS_ARGS = "-c=--simulator=VERILATOR -t150m"
 SDC_ARGS = GRS_ARGS + " -c=--speculative-sdc-scheduling --skip-list 20040705-1,20040705-2,20040629-1"
@@ -96,11 +169,25 @@ def task_list():
                               "runs-on": ["self-hosted", "long"], "script": script,
                               "args": f"-c=--compiler={compiler} {args} {extra}".strip(),
                               "timeout": 600, "submodules": "false"})
-    for compiler in OPENMP_COMPILERS:
-        tasks.append({"id": f"openmp/{short_compiler(compiler)}", "kind": "openmp", "compiler": compiler})
-    tasks.append({"id": "openmp-task", "kind": "openmp-task"})
-    tasks.append({"id": "openmp-complex", "kind": "openmp-complex", "compiler": "I386_CLANG13"})
-    tasks.append({"id": "examples", "kind": "examples", "compiler": "I386_CLANG16"})
+    # Batch tasks run .github/scripts/run-openmp-batch.sh on one device_period configuration.
+    for name, script in OPENMP_BASE:
+        for compiler in OPENMP_COMPILERS:
+            tasks.append({"id": f"openmp/{name}/{short_compiler(compiler)}", "kind": "batch", "runs-on": XILINX,
+                          "script": script, "batch": OPENMP_DEVICE, "compiler": compiler})
+    for name, script in OPENMP_TASK:
+        tasks.append({"id": f"openmp-task/{name}", "kind": "batch", "runs-on": XILINX, "script": script,
+                      "batch": OPENMP_DEVICE, "args": "-c=--simulator=MODELSIM", "post-mortem": "true",
+                      "pre": "priority-encoder" if name == "task_arbiter" else ""})
+    for name, script in OPENMP_COMPLEX:
+        tasks.append({"id": f"openmp-complex/{name}", "kind": "batch", "runs-on": XILINX, "script": script,
+                      "batch": OPENMP_DEVICE, "compiler": "I386_CLANG13"})
+    for vendor, labels, vendor_args, entries in EXAMPLES:
+        for name, script, args, batch, known_issues in entries:
+            for configuration in batch.split(","):
+                tasks.append({"id": f"examples/{vendor}/{name}/{configuration}", "kind": "batch",
+                              "runs-on": labels, "script": script, "batch": configuration,
+                              "compiler": "I386_CLANG16", "args": f"{vendor_args} {args}".strip(),
+                              "known-issues": "true" if known_issues else "false"})
     for suite in RAMULATOR_SUITES:
         tasks.append({"id": f"ramulator/{suite}", "kind": "ramulator", "suite": suite})
     for name, script, extra in GRS_SCRIPTS:
@@ -240,9 +327,13 @@ def cmd_spec(args):
         "script": task.get("script", ""),
         "args": task.get("args", ""),
         "timeout": str(task.get("timeout", 600)),
-        "submodules": task.get("submodules", "false"),
+        "submodules": task.get("submodules", "true" if task["kind"] == "batch" else "false"),
         "compiler": task.get("compiler", ""),
         "suite": task.get("suite", ""),
+        "batch": task.get("batch", ""),
+        "known-issues": task.get("known-issues", "false"),
+        "post-mortem": task.get("post-mortem", "false"),
+        "pre": task.get("pre", ""),
         "outname": task["id"].replace("/", "_"),
         "previous": previous_campaign(sha) if task["kind"] == "build" else "",
     }
@@ -286,8 +377,13 @@ def cmd_finish(args):
             "",
             f"- Run: {run_url()}",
         ]
-        if task.get("script"):
+        if task["kind"] == "script":
             lines.append(f"- Command: `./panda_regressions/hls/{task['script']} {task.get('args', '')}`")
+        elif task["kind"] == "batch":
+            compiler = f" -c=--compiler={task['compiler']}" if task.get("compiler") else ""
+            device, period = task["batch"].split("_", 1)
+            lines.append(f"- Command: `{task['script']} -c=--device-name={device} -c=--clock-period={period}"
+                         f"{compiler} {task.get('args', '')}`")
         names, total = failed_tests(args.reports) if args.reports else ([], 0)
         if names:
             lines += ["", f"Failed tests ({total}):", "", "```", *names, "```"]
