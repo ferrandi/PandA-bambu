@@ -509,6 +509,14 @@ elseif(BUILD_TESTING)
    message(STATUS "Priority encoder regression unavailable: Verilator was not found")
 endif()
 
+if(BUILD_TESTING)
+   # The ORFS synthesis part of this test needs Docker and runs only when
+   # PANDA_TEST_ORFS_IMAGE names a local image.
+   add_test(NAME openroad_module_names
+      COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/panda_regressions/openroad/test_orfs_module_names.py")
+   set_tests_properties(openroad_module_names PROPERTIES LABELS "backend;openroad" TIMEOUT 600)
+endif()
+
 if(BUILD_TESTING AND TARGET clang_plugin_19_opt_openmp_task AND TARGET clang_plugin_19_opt_deduplicate_load_inst)
    add_test(NAME openmp_task_passes
       COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/panda_regressions/clang_plugins/openmp_task/test_task_passes.py"
