@@ -46,6 +46,7 @@ A `.path` file should be added in the runner directory containing standard _PATH
 ## Full regression campaign
 `full-clang.yml` runs the full regression suite as a campaign of tasks on one pinned commit of `dev/panda` (branch `full-ci/campaign`), starting tasks only while no other workflow run is queued or in progress. The task list and the dispatcher are in `.github/scripts/full-clang-campaign.py`.
 
+- Every long suite is split into shards with `mantis.py --shard=K/N` (every N-th benchmark of the sorted list), so that a task should take less than an hour. The shard counts are in `GRS_SHARDS` and `EXAMPLE_SHARDS` of the campaign script.
 - Repository variable `FULL_CLANG_MAX_TASKS` (optional, default 3): how many task runs may be active at once.
 - A failed task opens an issue labelled `full-ci-failure` and stops the campaign. A pull request to `dev/panda` whose description says `Fixes #<issue>` closes it when merged, and a new campaign then starts from the head of `dev/panda`.
 - `gh workflow run full-clang.yml --ref dev/panda -f restart=true` starts a new campaign from the head of `dev/panda` at once.

@@ -76,6 +76,12 @@ def parse_arguments():
                 "Unsupported time unit. Use 's' for seconds, 'm' for minutes, or 'h' for hours."
             )
 
+    def parse_shard(value):
+        match = re.fullmatch(r"(\d+)/(\d+)", value)
+        if not match or not 1 <= int(match.group(1)) <= int(match.group(2)):
+            raise argparse.ArgumentTypeError(f"Invalid shard {value!r}: expected K/N with 1 <= K <= N")
+        return int(match.group(1)), int(match.group(2))
+
     parser = argparse.ArgumentParser(description="Run commands from a list file.")
     parser.add_argument(
         "files",
@@ -159,6 +165,13 @@ def parse_arguments():
         help="A set of arguments used by all configurations",
         nargs="*",
         action="extend",
+    )
+    parser.add_argument(
+        "--shard",
+        help="Run only shard K of N (K/N, 1 <= K <= N): the benchmarks are sorted by command "
+        "and dealt round-robin to the shards",
+        default=None,
+        type=parse_shard,
     )
     parser.add_argument("--tool", help="The tool to be tested", default="bambu")
     parser.add_argument("--junitdir", help="Set the JUnit directory")
@@ -252,6 +265,7 @@ def generate_exec_list(
     outdir: str,
     tool_exe: str = None,
     full_source_name: bool = False,
+    shard=None,
 ):
 
     ### Initialize command list
@@ -283,6 +297,16 @@ def generate_exec_list(
         logging.error(f"No commands were provided.")
         sys.exit(1)
     command_list = parse_commands(command_list, exec_cwd)
+    if shard:
+        ### Keep the benchmarks of one shard, dealt round-robin from the sorted commands
+        index, count = shard
+        keys = sorted(range(len(command_list)), key=lambda i: " ".join(command_list[i][0]))
+        selected = {i for position, i in enumerate(keys) if position % count == index - 1}
+        command_list = [command for i, command in enumerate(command_list) if i in selected]
+        logging.info(f"Shard {index}/{count}: {len(command_list)} benchmarks")
+        if len(command_list) == 0:
+            logging.error(f"Shard {index}/{count} is empty.")
+            sys.exit(1)
 
     ### Parse matrix args
     args_matrix = []
@@ -840,6 +864,7 @@ def main():
             outdir,
             tool_exe,
             args.full_source_name,
+            args.shard,
         )
         with open(exec_list_filename, "w") as file:
             json.dump(exec_list, file, indent="\t")
