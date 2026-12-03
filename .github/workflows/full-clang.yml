@@ -18,8 +18,11 @@ name: Full Regressions Clang
 #   so changes to it on dev/panda apply from the next campaign.
 # - When every task passes, the dispatcher pins the commit on the branch
 #   full-ci/release-<sha12> and opens a pull request from it to main.
+# - Task runs are dispatched on full-ci/campaign-<sha12>, which stays at the
+#   campaign commit while full-ci/campaign may move.
 # - Dispatcher runs share a concurrency group: one works at a time, and the
-#   latest wake-up waits for it instead of being dropped.
+#   latest wake-up waits for it instead of being dropped. Closing the issues
+#   fixed by a push and restarting run outside that group.
 
 run-name: ${{ inputs.task && format('Full Clang task {0} @ {1}', inputs.task, github.sha) || 'Full Clang dispatcher' }}
 
@@ -70,8 +73,33 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: python3 "$campaign" restart
 
+  close-fixed:
+    # Outside the dispatcher's concurrency group, so that a waiting dispatcher
+    # replaced by a later wake-up never drops the issues this push fixes.
+    if: ${{ github.event_name == 'push' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      issues: write
+      pull-requests: read
+    steps:
+      - name: Checkout the campaign scripts of dev/panda
+        uses: actions/checkout@v5
+        with:
+          ref: dev/panda
+          sparse-checkout: .github/scripts
+          persist-credentials: false
+      - name: Close failure issues fixed by this push
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BEFORE: ${{ github.event.before }}
+          AFTER: ${{ github.sha }}
+        run: python3 "$campaign" close-fixed "$BEFORE" "$AFTER"
+
   dispatch:
-    if: ${{ !inputs.task && !inputs.restart }}
+    # After close-fixed, when it runs, so the dispatcher sees the issues it closed.
+    needs: [close-fixed]
+    if: ${{ always() && !inputs.task && !inputs.restart }}
     runs-on: ubuntu-latest
     timeout-minutes: 330
     # One dispatcher at a time; a wake-up that arrives meanwhile waits (the
@@ -92,13 +120,6 @@ jobs:
           ref: dev/panda
           sparse-checkout: .github/scripts
           persist-credentials: false
-      - name: Close failure issues fixed by this push
-        if: ${{ github.event_name == 'push' }}
-        env:
-          GH_TOKEN: ${{ github.token }}
-          BEFORE: ${{ github.event.before }}
-          AFTER: ${{ github.sha }}
-        run: python3 "$campaign" close-fixed "$BEFORE" "$AFTER"
       - name: Start campaign tasks
         env:
           GH_TOKEN: ${{ github.token }}
@@ -138,8 +159,10 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           TASK: ${{ inputs.task }}
+        # No pipe: a failing spec must fail the step (bash -e does not see through tee).
         run: |
-          python3 "$campaign" spec "$TASK" | tee -a "$GITHUB_OUTPUT"
+          python3 "$campaign" spec "$TASK" > "$RUNNER_TEMP/spec"
+          tee -a "$GITHUB_OUTPUT" < "$RUNNER_TEMP/spec"
           python3 "$campaign" start "$TASK"
 
   build:
@@ -339,10 +362,6 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           TASK: ${{ inputs.task }}
-          RESULT: >-
-            ${{ needs.setup.result != 'success' && 'error'
-            || contains(needs.*.result, 'failure') && 'failure'
-            || contains(needs.*.result, 'cancelled') && 'error'
-            || needs.setup.result == 'success' && 'success'
-            || 'error' }}
-        run: python3 "$campaign" finish "$TASK" "$RESULT" --reports reports
+          # The task passes only if setup and the job of the task's kind succeeded.
+          NEEDS: ${{ toJSON(needs) }}
+        run: python3 "$campaign" finish "$TASK" --reports reports
