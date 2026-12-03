@@ -5,6 +5,10 @@
 #   run-ramulator-ci.sh short|long FRESH_RESULTS_DIR
 #   run-ramulator-ci.sh --cleanup short|long
 #
+# The long suite runs every benchmark suite of examples/ramulator-examples, or
+# only the one named by RAMULATOR_LONG_SUITE (smoke, micro, openmp, gapbs,
+# polybench or machsuite).
+#
 # Requires the Docker CLI and daemon access on the runner host. The workspace
 # is copied into an anonymous volume instead of being bind mounted, so files
 # created as root inside the container never reach the runner workspace.
@@ -77,7 +81,7 @@ remove_containers --filter "label=$label" --filter status=exited
 container=$(docker create --init --workdir /work --volume /work --volume "$ccache_volume:/ccache" \
    --label "$label=1" --label "$label.owner=$(container_owner "$suite")" \
    --env CCACHE_DIR=/ccache --env CCACHE_MAXSIZE=5G \
-   --env RAMULATOR_BUILD_JOBS --env RAMULATOR_TEST_JOBS ubuntu:24.04 sleep "$lifetime")
+   --env RAMULATOR_BUILD_JOBS --env RAMULATOR_TEST_JOBS --env RAMULATOR_LONG_SUITE ubuntu:24.04 sleep "$lifetime")
 trap 'docker rm -fv "$container" >/dev/null' EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
@@ -152,7 +156,11 @@ else
    export RAMULATOR2_DIR=/work/ramulator-build/install
 fi
 if [[ "$suite" == long ]]; then
-   ./examples/ramulator-examples/run_tests.sh --all --no-compare --tag full-ci \
+   selection=(--all)
+   if [[ -n "${RAMULATOR_LONG_SUITE:-}" ]]; then
+      selection=(--suite "$RAMULATOR_LONG_SUITE")
+   fi
+   ./examples/ramulator-examples/run_tests.sh "${selection[@]}" --no-compare --tag full-ci \
       2>&1 | tee ramulator-long.log
    exit
 fi
