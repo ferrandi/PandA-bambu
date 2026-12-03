@@ -3786,6 +3786,7 @@ reg [BITSIZE_wstrb-1:0] w_strb_reg[0:C_W-1];
 reg w_last_reg[0:C_W-1], aw_complete_reg[0:C_AW-1];
 reg [255:0] ar_data_valid_reg[0:C_AR-1];
 reg [255:0][31:0] ar_driver_tag_reg[0:C_AR-1];
+reg [255:0][11:0] ar_lane_reg[0:C_AR-1];
 integer ar_issued_reg[0:C_AR-1], aw_committed_reg[0:C_AW-1];
 integer write_offset_reg;
 reg next_read_resp_valid_reg = 0, next_write_resp_valid_reg = 0;
@@ -3848,8 +3849,8 @@ always @(posedge clock)
 begin : ramulator_backend
   automatic logic [4095:0] data;
   automatic integer result, slot, beat, scan, match_count, issue_slot, owner, match_slot, match_beat;
-  automatic integer offset, length, ar_count_next, aw_count_next, w_count_next;
-  automatic ptr_t address;
+  automatic integer offset, length, ar_count_next, aw_count_next, w_count_next, beat_bytes;
+  automatic ptr_t address, beat_start, beat_stop;
   automatic reg write_finished, write_final;
   if(1RESET_VALUE)
   begin
@@ -3915,6 +3916,7 @@ begin : ramulator_backend
             match_count = match_count + 1;
           end
       if(match_count != 1) $fatal(1, &quot;Unknown or duplicate Ramulator AXI tag %0d&quot;, result);
+      data = data &lt;&lt; (8 * ar_lane_reg[match_slot][match_beat]);
       ar_data_reg[match_slot][match_beat] &lt;= data[BITSIZE_data-1:0];
       ar_data_valid_reg[match_slot][match_beat] &lt;= 1;
       ar_return_due_reg[match_slot][match_beat] &lt;= memory_cycle_reg + READ_RETURN;
@@ -3935,12 +3937,19 @@ begin : ramulator_backend
       else if(ar_burst_reg[slot] == 1)
         address = (ar_addr_reg[slot] / (1 &lt;&lt; ar_size_reg[slot]) + beat) * (1 &lt;&lt; ar_size_reg[slot]);
       else $fatal(1, &quot;Unsupported AXI read burst type&quot;);
-      result = m_read_request(index, BITSIZE_data,
-          (address / BYTES_PER_WORD) * BYTES_PER_WORD, AXI_PORT_ID[7:0]);
+      // DRAM sees only the bytes of this beat: a narrow beat on a wide bus is
+      // not a full-width access. The returned bytes keep their AXI lanes.
+      beat_bytes = 1 &lt;&lt; ar_size_reg[slot];
+      if(beat_bytes &gt; BYTES_PER_WORD) $fatal(1, &quot;AXI ARSIZE exceeds the read data width&quot;);
+      beat_start = (address / beat_bytes) * beat_bytes;
+      beat_stop = (address / BYTES_PER_WORD + 1) * BYTES_PER_WORD;
+      if(address + beat_bytes &lt; beat_stop) beat_stop = address + beat_bytes;
+      result = m_read_request(index, 16'(8 * (beat_stop - beat_start)), beat_start, AXI_PORT_ID[7:0]);
       if(result &lt; 0) $fatal(1, &quot;Ramulator AXI read request failed&quot;);
       if(result &gt; 0)
       begin
         ar_driver_tag_reg[slot][beat] &lt;= result;
+        ar_lane_reg[slot][beat] &lt;= 12'(beat_start % BYTES_PER_WORD);
         ar_issued_reg[slot] &lt;= beat + 1;
       end
     end

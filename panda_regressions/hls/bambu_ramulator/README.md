@@ -257,8 +257,9 @@ The four-channel DDR5 preset also guards against duplicate formatted statistic n
 The pinned fork now uses upstream 2.1. The generic preset filenames remain
 supported through the fork's legacy preset expansion. New board templates contain
 native Ramulator YAML; configuration and calibration records use XML. See
-`documentation/ramulator_configuration.md` for the three Bambu options and the
-integer-cycle transport contract (one current accelerator cycle by default).
+[`documentation/ramulator_configuration.md`](../../../documentation/ramulator_configuration.md)
+for the three Bambu options and the integer-cycle transport contract (one
+current accelerator cycle by default).
 
 The real-backend RTL suite additionally exercises the four independent delays,
 reset with pending transactions, pre-READY clock/reset calls, native board
