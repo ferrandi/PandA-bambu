@@ -65,10 +65,16 @@ Behavior notes:
 2. User-supplied simple module names are required matches: if a requested module
    cannot be resolved, Bambu stops with an explicit error.
 3. `SYNTH_KEEP_MODULES` and resolved `SYNTH_RETIME_MODULES` are passed to ORFS
-   as lists of exact elaborated module names. The pinned ORFS revision matches
-   each entry as a glob pattern (Yosys `select` and Tcl `lsearch -glob`), so
-   Bambu escapes the glob metacharacters, including the `\` of
-   `$paramod$<hash>\name`, and each entry still matches exactly one module.
+   as lists of exact elaborated module names. A name resolves to the module
+   itself (`\plain`) or to its parameterized versions, both
+   `$paramod$<hash>\name` and `$paramod\name\P=value`. The pinned ORFS revision
+   matches each entry as a glob pattern (Yosys `select` and Tcl `lsearch -glob`)
+   against the module names as `select -list-mod` prints them, which omit the
+   leading `\` of public identifiers. Bambu therefore drops that leading `\`,
+   then escapes the glob metacharacters, including the `\` inside a
+   `$paramod` name, so each entry still matches exactly one module.
+   `panda_regressions/openroad/test_orfs_module_names.py` checks both forms; with
+   `PANDA_TEST_ORFS_IMAGE` set it also runs the ORFS synthesis of a small design.
 4. The pinned ORFS revision retimes every module of a `SYNTH_RETIME_MODULES`
    list itself. Bambu detects this in the image's `synth.tcl`; with an older
    ORFS revision (for example through `OR_IMAGE`) it falls back to exact names

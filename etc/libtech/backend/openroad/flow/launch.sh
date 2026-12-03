@@ -223,8 +223,12 @@ def resolve_module_names(requested_name: str, *, required: bool) -> list[str]:
    if escaped_name in seen:
       return [escaped_name]
 
+   # Parameterized modules: '$paramod$<sha1>\name' when Yosys hashes long
+   # parameter lists, '$paramod\name\P=value...' otherwise.
    suffix = "\\" + requested_name
-   matches = [module_name for module_name in module_names if module_name.endswith(suffix)]
+   short_prefix = "$paramod\\" + requested_name + "\\"
+   matches = [module_name for module_name in module_names
+              if module_name.endswith(suffix) or module_name.startswith(short_prefix)]
    if matches:
       return matches
    if required:
@@ -251,9 +255,14 @@ for requested_name, required in [(name, False) for name in optional_retime] + [(
 
 def to_orfs_entry(module_name: str) -> str:
    # Newer ORFS synth.tcl matches each entry as a glob pattern (Yosys select
-   # and Tcl lsearch -glob), so escape the glob metacharacters, including the
-   # '\' of '$paramod$<hash>\name', to match exactly this module.
+   # and Tcl lsearch -glob) against names as 'select -list-mod' prints them:
+   # without the leading '\' that RTLIL puts on public identifiers ('\plain'
+   # is listed as 'plain'). Drop that marker, then escape the glob
+   # metacharacters, including the '\' inside '$paramod$<hash>\name', so the
+   # entry matches exactly this module.
    if glob_literal:
+      if module_name.startswith("\\"):
+         module_name = module_name[1:]
       module_name = re.sub(r"([\\*?\[\]])", r"\\\1", module_name)
    # Tcl list parsing in 'foreach module $::env(SYNTH_KEEP_MODULES)' consumes one
    # backslash level, so preserve the backslashes by doubling them.
