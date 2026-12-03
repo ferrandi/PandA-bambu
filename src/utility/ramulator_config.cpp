@@ -12,6 +12,7 @@
 #include <iostream>
 #include <limits>
 #include <map>
+#include <optional>
 #include <set>
 #include <sstream>
 #include <stdexcept>
@@ -186,6 +187,25 @@ std::string canonical(pugi::xml_node node)
    document.save(stream, "", pugi::format_raw | pugi::format_no_declaration);
    return stream.str();
 }
+// Transport delays a record yields: each measured delay plus the HBM switch
+// correction when the switch is enabled. Unset delays default to one cycle.
+std::array<std::optional<Decimal>, 4> effective_delays(pugi::xml_node root)
+{
+   std::array<std::optional<Decimal>, 4> result;
+   const auto delay = root.child("delay_ns");
+   for(size_t i = 0; i < result.size(); ++i)
+      if(const auto attr = delay.attribute(delay_names[i]))
+         result[i] = time_ns(attr.value());
+   const auto switch_node = root.child("hbm_switch");
+   if(std::string(switch_node.attribute("enabled").as_string("false")) == "true")
+   {
+      const char* corrections[] = {"read_correction_ns", "write_correction_ns"};
+      for(size_t i = 0; i < 2; ++i)
+         if(const auto attr = switch_node.attribute(corrections[i]))
+            result[2 + i] = result[2 + i].value_or(Decimal(0)) + time_ns(attr.value());
+   }
+   return result;
+}
 std::string profile_of(pugi::xml_node root)
 {
    const std::string explicit_profile = root.attribute("profile").value();
@@ -284,15 +304,24 @@ void read_record(const fs::path& path, pugi::xml_document& result, bool overlay)
                      root.child("clocks_hz").attribute("axi_frontend") && root.child("clocks_hz").attribute("dram"),
                  "changed controller configuration requires new clocks");
       }
+      const auto previous_delays = effective_delays(result.document_element());
       merge_xml(result.document_element(), root);
-      if(was_calibrated && changed_overrides && status != "calibrated")
+      // Only an explicitly calibrated overlay may qualify new delays. Rewriting
+      // a delay or HBM correction with a numerically equal value changes nothing.
+      const bool changed_delays =
+          status != "calibrated" && previous_delays != effective_delays(result.document_element());
+      if(was_calibrated && ((changed_overrides && status != "calibrated") || changed_delays))
       {
          result.document_element().attribute("status") = "experimental";
          auto provenance = result.document_element().child("provenance");
          if(!provenance)
             provenance = result.document_element().append_child("provenance");
-         provenance.append_child("note").text() =
-             "Simulator overrides changed; retained delays are experimental estimates.";
+         if(changed_overrides && status != "calibrated")
+            provenance.append_child("note").text() =
+                "Simulator overrides changed; retained delays are experimental estimates.";
+         if(changed_delays)
+            provenance.append_child("note").text() =
+                "Imported delays changed without calibration; effective delays are experimental estimates.";
       }
    }
    else

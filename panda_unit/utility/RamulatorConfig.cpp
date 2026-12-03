@@ -341,6 +341,52 @@ int main(int argc, char** argv) try
        R"(<ramulator_configuration schema_version="1"><controller_configuration><policy value="open"/><mode a="1" b="2"/></controller_configuration><delay_ns read_return="31"/></ramulator_configuration>)")};
    CHECK(resolve_ramulator_config(in).cycles[2] == 4);
    ++checks;
+   // An overlay that changes an effective delay without qualifying it keeps
+   // the value only as an estimate. Equal values keep the qualification.
+   const auto report_status = [&]()
+   {
+      pugi::xml_document report;
+      if(!report.load_file((directory / "memory-model/resolved-memory-model.xml").c_str()))
+         throw std::runtime_error("Missing calibration report");
+      return std::string(report.document_element().attribute("status").value()) + "/" +
+             report.document_element().child("resolved").attribute("status").value();
+   };
+   const auto qualified_cycles = std::array<unsigned, 4>{{2, 2, 3, 4}};
+   for(const auto& overlay :
+       {std::make_pair(R"(<delay_ns read_forward="80"/>)", std::array<unsigned, 4>{{8, 2, 3, 4}}),
+        std::make_pair(R"(<delay_ns write_return="40.000001"/>)", std::array<unsigned, 4>{{2, 2, 3, 5}}),
+        std::make_pair(R"(<hbm_switch enabled="true" read_correction_ns="90" write_correction_ns="0"/>)",
+                       std::array<unsigned, 4>{{2, 2, 12, 4}})})
+   {
+      in.imports = {write("unqualified-delay.xml", std::string(R"(<ramulator_configuration schema_version="1">)") +
+                                                       overlay.first + "</ramulator_configuration>")};
+      const auto estimate = resolve_ramulator_config(in);
+      if(estimate.status != "experimental" || estimate.cycles != overlay.second ||
+         report_status() != "experimental/experimental")
+         throw std::runtime_error(std::string("Unqualified delay change kept its calibration: ") + overlay.first);
+      ++checks;
+   }
+   for(const auto* overlay :
+       {R"(<delay_ns read_forward="12.50" read_return="3e1"/>)",
+        R"(<hbm_switch enabled="false" read_correction_ns="90" write_correction_ns="90"/>)",
+        R"(<hbm_switch enabled="true" read_correction_ns="0" write_correction_ns="0.0"/>)"})
+   {
+      in.imports = {write("equal-delay.xml", std::string(R"(<ramulator_configuration schema_version="1">)") +
+                                                 overlay + "</ramulator_configuration>")};
+      const auto equal = resolve_ramulator_config(in);
+      if(equal.status != "calibrated" || equal.cycles != qualified_cycles ||
+         report_status() != "calibrated/calibrated")
+         throw std::runtime_error(std::string("Numerically equal delay lost its calibration: ") + overlay);
+      ++checks;
+   }
+   in.imports = {write("qualified-delay.xml", R"(<ramulator_configuration schema_version="1" status="calibrated">)"
+                                              "<ramulator_model sha256=\"" +
+                                                  baseline_hash +
+                                                  R"("/><delay_ns read_forward="80"/></ramulator_configuration>)")};
+   const auto requalified_delay = resolve_ramulator_config(in);
+   if(requalified_delay.status != "calibrated" || requalified_delay.cycles[0] != 8)
+      throw std::runtime_error("Explicitly calibrated delay overlay was not qualified");
+   ++checks;
    in.imports = {write(
        "changed.xml",
        R"(<ramulator_configuration schema_version="1"><controller_configuration><mode a="2"/></controller_configuration></ramulator_configuration>)")};

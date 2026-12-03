@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MIT
 // Clock-edge contract with production models and real MDPI/Ramulator.
-module tb_transport #(parameter AXI=0, RF=1, WF=1, RR=1, WR=1, RESET_INFLIGHT=0, WIDTH=32);
+// NARROW=1 (AXI only) moves one 4-byte beat to 0x40000024 with ARSIZE=AWSIZE=2:
+// DRAM must see that beat alone, and the data must come back in lanes 36..39.
+module tb_transport #(parameter AXI=0, RF=1, WF=1, RR=1, WR=1, RESET_INFLIGHT=0, WIDTH=32, NARROW=0);
   import "DPI-C" function int unsigned m_next(input int unsigned state);
   reg clock=0;
   always #5 clock=!clock;
@@ -8,6 +10,11 @@ module tb_transport #(parameter AXI=0, RF=1, WF=1, RR=1, WR=1, RESET_INFLIGHT=0,
   wire read_ready, write_ready, read_valid, write_valid;
   localparam SIZE_BITS=$clog2(WIDTH+1);
   localparam [WIDTH-1:0] PAYLOAD={WIDTH/32{32'h12345678}};
+  localparam [63:0] ADDRESS=NARROW ? 64'h40000024 : 64'h40000000;
+  localparam integer BEAT_BYTES=NARROW ? 4 : WIDTH/8;
+  localparam integer LANE=ADDRESS % (WIDTH/8);
+  localparam [WIDTH/8-1:0] STROBE=NARROW ? {{WIDTH/8-4{1'b0}}, 4'hf} << LANE : {WIDTH/8{1'b1}};
+  localparam [WIDTH-1:0] EXPECTED=NARROW ? PAYLOAD & ({{WIDTH-32{1'b0}}, 32'hffffffff} << (8*LANE)) : PAYLOAD;
   wire [WIDTH-1:0] read_data;
   wire [63:0] model_cycle;
   wire submitted_write, submitted_read, completed_read;
@@ -19,14 +26,14 @@ module tb_transport #(parameter AXI=0, RF=1, WF=1, RR=1, WR=1, RESET_INFLIGHT=0,
       .BITSIZE_rid(8),.BITSIZE_bid(8),.BITSIZE_arlen(8),.BITSIZE_awlen(8),
       .BITSIZE_arsize(3),.BITSIZE_awsize(3),.BITSIZE_arburst(2),.BITSIZE_awburst(2),
       .BITSIZE_rdata(WIDTH),.BITSIZE_wdata(WIDTH),.BITSIZE_wstrb(WIDTH/8),.BITSIZE_rresp(2),.BITSIZE_bresp(2)) dut(
-      .clock(clock),.reset(reset),.arvalid(read_request),.arready(arready),.araddr(64'h40000000),
-      .arid(8'd1),.arlen(8'd0),.arsize(3'($clog2(WIDTH/8))),.arburst(2'd1),.arlock(1'b0),.arcache(1'b0),
+      .clock(clock),.reset(reset),.arvalid(read_request),.arready(arready),.araddr(ADDRESS),
+      .arid(8'd1),.arlen(8'd0),.arsize(3'($clog2(BEAT_BYTES))),.arburst(2'd1),.arlock(1'b0),.arcache(1'b0),
       .arprot(1'b0),.arqos(1'b0),.arregion(1'b0),.aruser(1'b0),
       .rready(response_ready),.rvalid(rvalid),.rdata(read_data),.rid(),.rresp(),.rlast(),.ruser(),
-      .awvalid(write_request),.awready(awready),.awaddr(64'h40000000),.awid(8'd2),.awlen(8'd0),
-      .awsize(3'($clog2(WIDTH/8))),.awburst(2'd1),.awlock(1'b0),.awcache(1'b0),.awprot(1'b0),.awqos(1'b0),
+      .awvalid(write_request),.awready(awready),.awaddr(ADDRESS),.awid(8'd2),.awlen(8'd0),
+      .awsize(3'($clog2(BEAT_BYTES))),.awburst(2'd1),.awlock(1'b0),.awcache(1'b0),.awprot(1'b0),.awqos(1'b0),
       .awregion(1'b0),.awuser(1'b0),.wvalid(write_request),.wready(wready),.wdata(PAYLOAD),
-      .wstrb({WIDTH/8{1'b1}}),.wlast(1'b1),.wuser(1'b0),.bready(response_ready),.bvalid(bvalid),.bid(),.bresp(),.buser());
+      .wstrb(STROBE),.wlast(1'b1),.wuser(1'b0),.bready(response_ready),.bvalid(bvalid),.bid(),.bresp(),.buser());
     assign read_ready=arready;
     assign write_ready=awready && wready;
     assign read_valid=rvalid;
@@ -36,6 +43,7 @@ module tb_transport #(parameter AXI=0, RF=1, WF=1, RR=1, WR=1, RESET_INFLIGHT=0,
     assign submitted_read=dut.ar_issued_reg[0]!=0;
     assign completed_read=dut.ar_data_valid_reg[0][0];
   end else begin : minimal
+    if(NARROW) $fatal(1,"NARROW needs the AXI model");
     wire ready,bp;
     TestbenchMEMRamulatorIntegrated #(.index(0),.QUEUE_SIZE(2),.base_addr(64'h40000000),
       .READ_FORWARD(RF),.WRITE_FORWARD(WF),.READ_RETURN(RR),.WRITE_RETURN(WR),
@@ -80,7 +88,7 @@ module tb_transport #(parameter AXI=0, RF=1, WF=1, RR=1, WR=1, RESET_INFLIGHT=0,
     @(negedge clock); write_request=0;
     while(!submitted_write) @(negedge clock);
     submitted=model_cycle-1;
-    if(WIDTH == 32 ? submitted != accepted + (AXI && WF==0 ? 1 : WF) :
+    if(BEAT_BYTES == 4 ? submitted != accepted + (AXI && WF==0 ? 1 : WF) :
                      submitted < accepted + (AXI && WF==0 ? 1 : WF))
       $fatal(1,"write ingress: accepted=%0d submitted=%0d WF=%0d",accepted,submitted,WF);
     response_ready=1;
@@ -96,7 +104,7 @@ module tb_transport #(parameter AXI=0, RF=1, WF=1, RR=1, WR=1, RESET_INFLIGHT=0,
     @(negedge clock); read_request=0;
     while(!submitted_read) @(negedge clock);
     submitted=model_cycle-1;
-    if(WIDTH == 32 ? submitted != accepted + (AXI && RF==0 ? 1 : RF) :
+    if(BEAT_BYTES == 4 ? submitted != accepted + (AXI && RF==0 ? 1 : RF) :
                      submitted < accepted + (AXI && RF==0 ? 1 : RF))
       $fatal(1,"read ingress: accepted=%0d submitted=%0d RF=%0d",accepted,submitted,RF);
     while(!completed_read) @(negedge clock);
@@ -105,7 +113,7 @@ module tb_transport #(parameter AXI=0, RF=1, WF=1, RR=1, WR=1, RESET_INFLIGHT=0,
     do begin @(posedge clock); observed=model_cycle; end while(!read_valid);
     if(observed != completed + (RR>0 ? RR : 1))
       $fatal(1,"read return: completed=%0d observed=%0d RR=%0d",completed,observed,RR);
-    if(read_data !== PAYLOAD) $fatal(1,"functional write/read mismatch");
+    if(read_data !== EXPECTED) $fatal(1,"functional write/read mismatch: %h",read_data);
     @(negedge clock);
     $display("PASS posedge transport AXI=%0d RF=%0d WF=%0d RR=%0d WR=%0d",AXI,RF,WF,RR,WR);
     $finish;
