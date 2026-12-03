@@ -5,14 +5,18 @@
 # Usage: find-shipped-ramulator.sh BAMBU_PREFIX
 #
 # The prefix is <libdir>/panda/ramulator, where <libdir> is lib, lib64 or a
-# multiarch directory such as lib/x86_64-linux-gnu. Keep in sync with
-# shipped_ramulator() in the Python regression drivers.
+# multiarch directory such as lib/x86_64-linux-gnu. When several exist, the
+# choice matches the installed MDPI Makefile (etc/libmdpi/Makefile.mk) and
+# shipped_ramulator() in the Python regression drivers: lib* before lib/*,
+# each sorted byte-wise, first one with include/ramulator/base/config.h.
 set -euo pipefail
 shopt -s nullglob
+export LC_ALL=C
 
 (( $# == 1 )) || { echo "Usage: $0 BAMBU_PREFIX" >&2; exit 2; }
-for library in "$1"/lib*/panda/ramulator/lib/libramulator.so "$1"/lib/*/panda/ramulator/lib/libramulator.so; do
-   prefix=$(cd -- "${library%/lib/libramulator.so}" && pwd -P)
+for config in "$1"/lib*/panda/ramulator/include/ramulator/base/config.h \
+   "$1"/lib/*/panda/ramulator/include/ramulator/base/config.h; do
+   prefix=$(cd -- "${config%/include/ramulator/base/config.h}" && pwd -P)
    printf '%s\n' "$prefix"
    exit 0
 done

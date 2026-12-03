@@ -185,7 +185,10 @@ def validate(directory, expected_axi, banked, cycle_limit, banks=4, hbm=False):
 def shipped_ramulator(bambu_prefix):
     """Return the Ramulator 2 prefix installed with Bambu (PANDA_BUILD_RAMULATOR), if any."""
     prefix = Path(bambu_prefix)
-    candidates = sorted([*prefix.glob("lib*/panda/ramulator"), *prefix.glob("lib/*/panda/ramulator")])
+    # Same order as the MDPI Makefile and find-shipped-ramulator.sh: each pattern
+    # sorted on its own, byte-wise.
+    candidates = [*sorted(prefix.glob("lib*/panda/ramulator"), key=str),
+                  *sorted(prefix.glob("lib/*/panda/ramulator"), key=str)]
     return next((path.resolve() for path in candidates
                  if (path / "include/ramulator/base/config.h").is_file()), None)
 

@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Guard against false-green results in the integration runner."""
+import os
 from pathlib import Path
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -8,7 +10,9 @@ import xml.etree.ElementTree as ET
 
 from run_tests import hbm_input, memory_isolation, parallelism, shipped_ramulator, validate
 
-FIND_SHIPPED = Path(__file__).resolve().parents[3] / '.github/scripts/find-shipped-ramulator.sh'
+ROOT = Path(__file__).resolve().parents[3]
+FIND_SHIPPED = ROOT / '.github/scripts/find-shipped-ramulator.sh'
+MDPI_MAKEFILE = ROOT / 'etc/libmdpi/Makefile.mk'
 
 
 class EvidenceChecks(unittest.TestCase):
@@ -123,22 +127,46 @@ b0000 B
 
 
 class ShippedRamulator(unittest.TestCase):
-    def test_ci_and_drivers_select_the_same_shipped_prefix(self):
-        for libdir in (None, 'lib', 'lib64', 'lib/x86_64-linux-gnu'):
-            with self.subTest(libdir=libdir), tempfile.TemporaryDirectory() as temporary:
+    LAYOUTS = (
+        ((), None),
+        (('lib',), 'lib'),
+        (('lib64',), 'lib64'),
+        (('lib/x86_64-linux-gnu',), 'lib/x86_64-linux-gnu'),
+        # With several copies the CI script, the drivers and MDPI must agree.
+        (('lib64', 'lib/x86_64-linux-gnu'), 'lib64'),
+        (('lib/x86_64-linux-gnu', 'lib64', 'lib'), 'lib'),
+    )
+
+    def test_ci_drivers_and_mdpi_select_the_same_shipped_prefix(self):
+        for libdirs, chosen in self.LAYOUTS:
+            with self.subTest(libdirs=libdirs), tempfile.TemporaryDirectory() as temporary:
                 dist = Path(temporary).resolve()
-                expected = None
-                if libdir:
-                    expected = dist / libdir / 'panda/ramulator'
-                    (expected / 'lib').mkdir(parents=True)
-                    (expected / 'lib/libramulator.so').touch()
-                    (expected / 'include/ramulator/base').mkdir(parents=True)
-                    (expected / 'include/ramulator/base/config.h').touch()
+                for libdir in libdirs:
+                    prefix = dist / libdir / 'panda/ramulator'
+                    (prefix / 'lib').mkdir(parents=True)
+                    (prefix / 'lib/libramulator.so').touch()
+                    (prefix / 'include/ramulator/base').mkdir(parents=True)
+                    (prefix / 'include/ramulator/base/config.h').touch()
+                expected = dist / chosen / 'panda/ramulator' if chosen else None
                 found = subprocess.run(['bash', str(FIND_SHIPPED), str(dist)], capture_output=True, text=True)
                 self.assertEqual(found.returncode, 0 if expected else 1, found.stderr)
                 self.assertEqual(Path(found.stdout.strip()) if expected else None, expected)
                 self.assertEqual(shipped_ramulator(dist), expected)
+                if expected and shutil.which('make'):
+                    self.assertEqual(mdpi_ramulator(dist), expected)
 
+
+def mdpi_ramulator(dist):
+    """Return the RAMULATOR2_DIR the installed MDPI Makefile selects by default."""
+    libmdpi = dist / 'share/panda/libmdpi'
+    libmdpi.mkdir(parents=True)
+    shutil.copy(MDPI_MAKEFILE, libmdpi)
+    env = {key: value for key, value in os.environ.items() if key not in ('RAMULATOR2_DIR', 'BAMBU_HLS')}
+    selected = subprocess.run(['make', '-s', '-f', str(libmdpi / 'Makefile.mk'), '--eval',
+                               'print-ramulator: ; @echo $(RAMULATOR2_DIR)', 'print-ramulator',
+                               'TOP_FNAME=top', 'MTOP_FNAME=__m_top', f'SIM_DIR={dist}', f'BEH_DIR={dist}'],
+                              capture_output=True, text=True, check=True, env=env)
+    return Path(selected.stdout.strip())
 
 if __name__ == '__main__':
     unittest.main()

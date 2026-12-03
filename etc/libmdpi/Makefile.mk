@@ -80,7 +80,10 @@ DRIVER_CFLAGS += $(MDPI_CFLAGS) -std=c++14 -fno-exceptions
 # PANDA_BUILD_RAMULATOR ships one under <libdir>/panda/ramulator (this file is
 # <prefix>/share/panda/libmdpi/Makefile.mk); source checkouts fall back to the
 # in-tree submodule's local installation.
-ramulator_prefixes := $(abspath $(wildcard $(libmdpi_root)/../../../lib*/panda/ramulator $(libmdpi_root)/../../../lib/*/panda/ramulator))
+# Each pattern is sorted on its own (GNU make < 4.3 does not sort wildcard), in the
+# order find-shipped-ramulator.sh and the regression drivers use.
+ramulator_prefixes := $(abspath $(sort $(wildcard $(libmdpi_root)/../../../lib*/panda/ramulator)) \
+                                $(sort $(wildcard $(libmdpi_root)/../../../lib/*/panda/ramulator)))
 ramulator_prefixes += $(abspath $(libmdpi_root)/../../ext/ramulator2-no-spdlog/install)
 ifneq (,$(BAMBU_HLS))
 ramulator_prefixes += $(abspath $(BAMBU_HLS)/../ext/ramulator2-no-spdlog/install)
