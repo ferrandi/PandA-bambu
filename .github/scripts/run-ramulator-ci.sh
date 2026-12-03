@@ -13,6 +13,11 @@
 # safeguards bound such leaks: the container stops by itself after
 # RAMULATOR_CONTAINER_LIFETIME seconds (default: the job timeout), and the
 # workflow runs the --cleanup mode in an always() step.
+#
+# Compiler outputs (the Ramulator build and the Verilator models) are cached
+# with ccache in the named Docker volume RAMULATOR_CCACHE_VOLUME (default:
+# ramulator-ccache), which persists across jobs on the same host and is never
+# part of the runner workspace.
 set -euo pipefail
 
 label=org.panda-bambu.ramulator-ci
@@ -59,13 +64,18 @@ case "$suite" in
 esac
 lifetime=${RAMULATOR_CONTAINER_LIFETIME:-$default_lifetime}
 [[ $lifetime =~ ^[1-9][0-9]*$ ]] || { echo "Invalid container lifetime: $lifetime" >&2; exit 2; }
+ccache_volume=${RAMULATOR_CCACHE_VOLUME:-ramulator-ccache}
+# A path here would turn the volume into a bind mount of the host.
+[[ $ccache_volume =~ ^[A-Za-z0-9][A-Za-z0-9_.-]*$ ]] ||
+   { echo "Invalid ccache volume name: $ccache_volume" >&2; exit 2; }
 mkdir -- "$results_dir"
 
 # Containers of killed jobs stop when their lifetime expires; drop their volumes.
 remove_containers --filter "label=$label" --filter status=exited
 
-container=$(docker create --init --workdir /work --volume /work \
+container=$(docker create --init --workdir /work --volume /work --volume "$ccache_volume:/ccache" \
    --label "$label=1" --label "$label.owner=$(container_owner "$suite")" \
+   --env CCACHE_DIR=/ccache --env CCACHE_MAXSIZE=5G \
    --env RAMULATOR_BUILD_JOBS --env RAMULATOR_TEST_JOBS ubuntu:24.04 sleep "$lifetime")
 trap 'docker rm -fv "$container" >/dev/null' EXIT
 trap 'exit 130' INT
@@ -80,7 +90,7 @@ IFS= read -r -d '' benchmark_script <<'BENCHMARK' || true
 exec </dev/null
 export DEBIAN_FRONTEND=noninteractive
 suite=$1
-tools=(ca-certificates git curl wget xz-utils build-essential cmake python3 verilator gettext-base)
+tools=(ca-certificates git curl wget xz-utils build-essential cmake python3 verilator gettext-base ccache)
 if [[ "$suite" == long ]]; then
    tools+=(clang binutils bc)
 fi
@@ -115,6 +125,13 @@ SOURCES
 printf 'Acquire::Retries "3";\nAcquire::http::Timeout "10";\n' >/etc/apt/apt.conf.d/80-ci-network
 apt-get update
 apt-get install --no-install-recommends -y "${tools[@]}"
+# Verilator's makefiles and CMake both find the compiler through PATH. No CMake
+# launcher on top: ccache would then hash the /usr/lib/ccache wrapper instead of
+# the real compiler and could reuse objects built by an older GCC. The stats log
+# reports this job only, as concurrent jobs share the cache.
+export PATH=/usr/lib/ccache:$PATH
+export CCACHE_STATSLOG=/tmp/ccache-stats.log
+trap 'ccache --show-log-stats || true' EXIT
 if [[ "$suite" == short ]]; then
    python3 -B -m unittest discover -s panda_regressions/hls/bambu_ramulator -p test_runner.py -v
 fi
