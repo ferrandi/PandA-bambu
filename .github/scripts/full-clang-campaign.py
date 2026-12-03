@@ -147,6 +147,27 @@ OPENMP_TASK = [
 ]
 XILINX = ["self-hosted", "long", "xilinx"]
 RAMULATOR_SUITES = ("smoke", "micro", "openmp", "gapbs", "polybench", "machsuite")
+# Shards per long suite: mantis.py --shard=K/N runs every N-th benchmark of the
+# sorted list, so that each task takes well under an hour. The counts come from
+# the job times of the last complete full run (September 2026), aiming at about
+# 45 minutes per shard; suites not listed run in one task.
+GRS_SHARDS = {
+    ("grs", "bambu"): 4, ("grs", "eg"): 4, ("grs", "eg_ext_pipelined"): 4,
+    ("grs-sdc", "bambu"): 5, ("grs-sdc", "eg"): 5, ("grs-sdc", "eg_ext_pipelined"): 4,
+    ("grs-sdc", "pretty_print"): 2,
+    ("grs-vhdl", "bambu"): 3, ("grs-vhdl", "eg"): 3, ("grs-vhdl", "eg_ext_pipelined"): 3,
+    ("grs-vhdl", "libm"): 2,
+}
+# Examples: shards of every device_period configuration. The Altera batches never
+# finished in 24 hours, so they are split down to two benchmarks per shard.
+EXAMPLE_SHARDS = {
+    ("xilinx", "CHStone_O3"): 2, ("xilinx", "MachSuite"): 4,
+    ("altera", "softfloat"): 3, ("altera", "truefloat"): 7, ("altera", "libm"): 7,
+    ("altera", "CHStone_O2"): 7, ("altera", "CHStone_O3"): 7, ("altera", "hls_study"): 6,
+}
+# Task timeout in minutes: twice the target, so that a shard that hangs fails
+# the task instead of holding its runner.
+SHARD_TIMEOUT = 120
 GRS_ARGS = "-c=--simulator=VERILATOR -t150m"
 SDC_ARGS = GRS_ARGS + " -c=--speculative-sdc-scheduling --skip-list 20040705-1,20040705-2,20040629-1"
 VHDL_ARGS = "-c=--simulator=MODELSIM -c=-wH"
@@ -156,19 +177,29 @@ def short_compiler(compiler):
     return compiler.replace("I386_", "").lower()
 
 
+def shards(task_id, args, count):
+    """(id, args) of every shard of a task; a single shard keeps the task as it is."""
+    args = " ".join(args.split())
+    if count <= 1:
+        return [(task_id, args)]
+    return [(f"{task_id}/{k}of{count}", f"{args} --shard={k}/{count}".lstrip()) for k in range(1, count + 1)]
+
+
 def task_list():
     tasks = [{"id": "build", "kind": "build"}]
     for name, script, extra in SIMULATE:
         tasks.append({"id": f"simulate/{name}", "kind": "script", "runs-on": ["self-hosted", "long", "mentor"],
                       "script": script, "args": f"-c=--simulator=MODELSIM -c=--assert-debug {extra}".strip(),
-                      "timeout": 600, "submodules": "true"})
+                      "timeout": SHARD_TIMEOUT, "submodules": "true"})
     for group, args in (("grs", GRS_ARGS), ("grs-sdc", SDC_ARGS)):
         for name, script, extra in GRS_SCRIPTS:
             for compiler in GRS_COMPILERS:
-                tasks.append({"id": f"{group}/{name}/{short_compiler(compiler)}", "kind": "script",
-                              "runs-on": ["self-hosted", "long"], "script": script,
-                              "args": f"-c=--compiler={compiler} {args} {extra}".strip(),
-                              "timeout": 600, "submodules": "false"})
+                for task_id, task_args in shards(f"{group}/{name}/{short_compiler(compiler)}",
+                                                 f"-c=--compiler={compiler} {args} {extra}",
+                                                 GRS_SHARDS.get((group, name), 1)):
+                    tasks.append({"id": task_id, "kind": "script", "runs-on": ["self-hosted", "long"],
+                                  "script": script, "args": task_args, "timeout": SHARD_TIMEOUT,
+                                  "submodules": "false"})
     # Batch tasks run .github/scripts/run-openmp-batch.sh on one device_period configuration.
     for name, script in OPENMP_BASE:
         for compiler in OPENMP_COMPILERS:
@@ -184,18 +215,22 @@ def task_list():
     for vendor, labels, vendor_args, entries in EXAMPLES:
         for name, script, args, batch, known_issues in entries:
             for configuration in batch.split(","):
-                tasks.append({"id": f"examples/{vendor}/{name}/{configuration}", "kind": "batch",
-                              "runs-on": labels, "script": script, "batch": configuration,
-                              "compiler": "I386_CLANG16", "args": f"{vendor_args} {args}".strip(),
-                              "known-issues": "true" if known_issues else "false"})
+                for task_id, task_args in shards(f"examples/{vendor}/{name}/{configuration}",
+                                                 f"{vendor_args} {args}", EXAMPLE_SHARDS.get((vendor, name), 1)):
+                    tasks.append({"id": task_id, "kind": "batch", "runs-on": labels, "script": script,
+                                  "batch": configuration, "compiler": "I386_CLANG16", "args": task_args,
+                                  "timeout": SHARD_TIMEOUT if vendor != "altera" else 180,
+                                  "known-issues": "true" if known_issues else "false"})
     for suite in RAMULATOR_SUITES:
         tasks.append({"id": f"ramulator/{suite}", "kind": "ramulator", "suite": suite})
     for name, script, extra in GRS_SCRIPTS:
         for compiler in GRS_COMPILERS:
-            tasks.append({"id": f"grs-vhdl/{name}/{short_compiler(compiler)}", "kind": "script",
-                          "runs-on": ["self-hosted", "long", "xilinx"], "script": script,
-                          "args": f"-c=--compiler={compiler} {VHDL_ARGS} {extra}".strip(),
-                          "timeout": 2880, "submodules": "false"})
+            for task_id, task_args in shards(f"grs-vhdl/{name}/{short_compiler(compiler)}",
+                                             f"-c=--compiler={compiler} {VHDL_ARGS} {extra}",
+                                             GRS_SHARDS.get(("grs-vhdl", name), 1)):
+                tasks.append({"id": task_id, "kind": "script", "runs-on": ["self-hosted", "long", "xilinx"],
+                              "script": script, "args": task_args, "timeout": SHARD_TIMEOUT,
+                              "submodules": "false"})
     return tasks
 
 
@@ -263,13 +298,23 @@ def run_url(run_id=None):
 
 
 def statuses(sha):
-    """Return {context: [statuses, newest first]} for the campaign contexts of sha."""
-    result = {}
-    for status in api_list(repo_path(f"commits/{sha}/statuses")):
-        context = status["context"]
-        if context == CONTEXT or context.startswith(CONTEXT + "/"):
-            result.setdefault(context, []).append(status)
-    return result
+    """Return {context: latest status} for the campaign contexts of sha."""
+    result, page = {}, 1
+    while True:
+        chunk = api(repo_path(f"commits/{sha}/status?per_page=100&page={page}"))["statuses"]
+        for status in chunk:
+            context = status["context"]
+            if context == CONTEXT or context.startswith(CONTEXT + "/"):
+                result[context] = status
+        if len(chunk) < 100:
+            return result
+        page += 1
+
+
+def attempts(status):
+    """The attempt recorded in a task status: start counts it up after a cancelled or lost run."""
+    match = re.search(r"attempt (\d+)", (status or {}).get("description") or "")
+    return int(match.group(1)) if match else 0
 
 
 def post_status(sha, context, state, description, url):
@@ -310,7 +355,9 @@ def open_failure_issues():
 
 def previous_campaign(sha):
     """The previous campaign commit, recorded when this campaign started."""
-    for status in reversed(statuses(sha).get(CONTEXT, [])):
+    # Recorded by start_campaign in the first summary status, so read the whole history.
+    history = [s for s in api_list(repo_path(f"commits/{sha}/statuses"), limit=100000) if s["context"] == CONTEXT]
+    for status in reversed(history):
         match = re.search(r"previous ([0-9a-f]{12})", status["description"] or "")
         if match:
             return match.group(1)
@@ -326,7 +373,7 @@ def cmd_spec(args):
         "runs-on": json.dumps(task.get("runs-on", ["self-hosted"])),
         "script": task.get("script", ""),
         "args": task.get("args", ""),
-        "timeout": str(task.get("timeout", 600)),
+        "timeout": str(task.get("timeout", SHARD_TIMEOUT)),
         "submodules": task.get("submodules", "true" if task["kind"] == "batch" else "false"),
         "compiler": task.get("compiler", ""),
         "suite": task.get("suite", ""),
@@ -343,7 +390,11 @@ def cmd_spec(args):
 
 def cmd_start(args):
     find_task(args.task)
-    post_status(os.environ["GITHUB_SHA"], f"{CONTEXT}/{args.task}", "pending", "Running", run_url())
+    sha = os.environ["GITHUB_SHA"]
+    context = f"{CONTEXT}/{args.task}"
+    previous = statuses(sha).get(context)
+    attempt = attempts(previous) + 1 if previous and previous["state"] in ("error", "pending") else 1
+    post_status(sha, context, "pending", f"Running (attempt {attempt})", run_url())
 
 
 def failed_tests(reports_dir, limit=60):
@@ -365,8 +416,13 @@ def cmd_finish(args):
     task = find_task(args.task)
     sha = os.environ["GITHUB_SHA"]
     state = {"success": "success", "failure": "failure"}.get(args.result, "error")
-    text = {"success": "Passed", "failure": "Failed", "error": "Cancelled; the dispatcher retries it"}[state]
-    post_status(sha, f"{CONTEXT}/{task['id']}", state, text, run_url())
+    context = f"{CONTEXT}/{task['id']}"
+    if state == "error":
+        attempt = max(attempts(statuses(sha).get(context)), 1)
+        text = f"Cancelled (attempt {attempt} of {MAX_ERRORS})"
+    else:
+        text = {"success": "Passed", "failure": "Failed"}[state]
+    post_status(sha, context, state, text, run_url())
     title = issue_title(task["id"], sha)
     existing = [i for i in open_failure_issues() if i["title"] == title]
     if state == "failure" and not existing:
@@ -415,7 +471,7 @@ def log(message):
 
 
 def summary(sha, current, state, description):
-    latest = current.get(CONTEXT, [None])[0]
+    latest = current.get(CONTEXT)
     if latest and latest["state"] == state and latest["description"] == description:
         return
     post_status(sha, CONTEXT, state, description, run_url())
@@ -480,12 +536,11 @@ def step(args, own_workflow, exclude):
     current = statuses(campaign)
     state = {}
     for task_id in TASK_IDS:
-        history = current.get(f"{CONTEXT}/{task_id}", [])
-        latest = history[0]["state"] if history else None
-        errors = sum(1 for s in history if s["state"] == "error")
+        status = current.get(f"{CONTEXT}/{task_id}")
+        latest = status["state"] if status else None
         if latest in ("success", "failure"):
             state[task_id] = latest
-        elif latest == "error" and errors >= MAX_ERRORS:
+        elif latest == "error" and attempts(status) >= MAX_ERRORS:
             state[task_id] = "failure"
         elif task_id in in_flight:
             state[task_id] = "running"
