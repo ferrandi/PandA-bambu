@@ -125,9 +125,11 @@ SOURCES
 printf 'Acquire::Retries "3";\nAcquire::http::Timeout "10";\n' >/etc/apt/apt.conf.d/80-ci-network
 apt-get update
 apt-get install --no-install-recommends -y "${tools[@]}"
-# Verilator's makefiles call g++ through PATH; CMake needs the launcher. The
-# stats log reports this job only, as concurrent jobs share the cache.
-export PATH=/usr/lib/ccache:$PATH CMAKE_C_COMPILER_LAUNCHER=ccache CMAKE_CXX_COMPILER_LAUNCHER=ccache
+# Verilator's makefiles and CMake both find the compiler through PATH. No CMake
+# launcher on top: ccache would then hash the /usr/lib/ccache wrapper instead of
+# the real compiler and could reuse objects built by an older GCC. The stats log
+# reports this job only, as concurrent jobs share the cache.
+export PATH=/usr/lib/ccache:$PATH
 export CCACHE_STATSLOG=/tmp/ccache-stats.log
 trap 'ccache --show-log-stats || true' EXIT
 if [[ "$suite" == short ]]; then
