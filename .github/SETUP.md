@@ -44,9 +44,11 @@ Note that Github Runners are launched as systemd services, thus `~/.bashrc` or `
 A `.path` file should be added in the runner directory containing standard _PATH_ variable prepended with PyEnv shims and bin paths.
 
 ## Full regression campaign
-`full-clang.yml` runs the full regression suite as a campaign of tasks on one pinned commit of `dev/panda` (branch `full-ci/campaign`), starting tasks only while no other workflow run is queued or in progress. The task list and the dispatcher are in `.github/scripts/full-clang-campaign.py`.
+`full-clang.yml` runs the full regression suite as a campaign of tasks on one pinned commit of `dev/panda` (branch `full-ci/campaign`), starting tasks only while no other workflow run is queued or in progress. The task list and the dispatcher are in `.github/scripts/full-clang-campaign.py`; a campaign runs the task list of that script at its own commit.
 
 - Every long suite is split into shards with `mantis.py --shard=K/N` (every N-th benchmark of the sorted list), so that a task should take less than an hour. The shard counts are in `GRS_SHARDS` and `EXAMPLE_SHARDS` of the campaign script.
-- Repository variable `FULL_CLANG_MAX_TASKS` (optional, default 3): how many task runs may be active at once.
+- Repository variable `FULL_CLANG_MAX_TASKS` (optional, default 3): how many task runs may be active at once. `0` pauses the campaign.
 - A failed task opens an issue labelled `full-ci-failure` and stops the campaign. A pull request to `dev/panda` whose description says `Fixes #<issue>` closes it when merged, and a new campaign then starts from the head of `dev/panda`.
+- A task cancelled or lost 3 times opens the same kind of issue, for a CI problem. Once the cause is fixed, `gh workflow run full-clang.yml --ref full-ci/campaign -f task=<task>` runs it again on the same commit; when it passes, the issue is closed and the campaign resumes.
+- When every task passes, the dispatcher opens a release pull request to `main` from `full-ci/release-<sha12>`, a branch that stays at the tested commit.
 - `gh workflow run full-clang.yml --ref dev/panda -f restart=true` starts a new campaign from the head of `dev/panda` at once.
