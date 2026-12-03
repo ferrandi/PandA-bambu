@@ -576,7 +576,7 @@ jobs:
         run: ./.github/scripts/cleanup-post-mortem-workdirs.sh "${{env.dist-dir}}"
 
   gcc_regression_simple:
-    needs: [build, specific-test]
+    needs: [build]
     runs-on: [self-hosted, mentor]
     strategy:
       fail-fast: false
@@ -640,7 +640,7 @@ jobs:
         run: ./.github/scripts/cleanup-post-mortem-workdirs.sh "${{env.dist-dir}}"
 
   gcc_regression_simple-pretty_print:
-    needs: [build, specific-test]
+    needs: [build]
     runs-on: [self-hosted]
     env:
       setup: clang-16
@@ -696,7 +696,7 @@ jobs:
         run: ./.github/scripts/cleanup-post-mortem-workdirs.sh "${{env.dist-dir}}"
 
   gcc_regression_simple-vhdl:
-    needs: [build, specific-test]
+    needs: [build]
     runs-on: [self-hosted, mentor]
     env:
       setup: clang-16
@@ -752,7 +752,7 @@ jobs:
         run: ./.github/scripts/cleanup-post-mortem-workdirs.sh "${{env.dist-dir}}"
 
   discrepancy-test:
-    needs: [build, specific-test]
+    needs: [build]
     runs-on: [self-hosted]
     env:
       setup: clang-16
