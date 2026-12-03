@@ -43,8 +43,8 @@ jobs:
           password: ${{ secrets.CI_STORAGE_TOKEN }}
       - name: Checkout pinned Ramulator when the package does not ship it
         run: |
-          if compgen -G 'panda_dist/lib*/panda/ramulator/lib/libramulator.so' > /dev/null; then
-            echo "panda_dist ships Ramulator; skipping the source checkout"
+          if prefix=$(bash .github/scripts/find-shipped-ramulator.sh panda_dist); then
+            echo "panda_dist ships Ramulator in $prefix; skipping the source checkout"
           else
             git submodule update --init -- ext/ramulator2-no-spdlog
           fi

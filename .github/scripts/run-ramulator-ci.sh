@@ -138,12 +138,11 @@ fi
 source panda_dist/settings.sh
 # Packages built with PANDA_BUILD_RAMULATOR ship the pinned Ramulator, which the
 # installed MDPI Makefile uses by default; older packages need a local build.
-shipped_ramulator=$(compgen -G "$PWD/panda_dist/lib*/panda/ramulator/lib/libramulator.so" | head -n1 || true)
-if [[ -n "$shipped_ramulator" ]]; then
-   echo "Using the Ramulator shipped with Bambu: ${shipped_ramulator%/lib/libramulator.so}"
+if shipped_ramulator=$(bash .github/scripts/find-shipped-ramulator.sh "$PWD/panda_dist"); then
+   echo "Using the Ramulator shipped with Bambu: $shipped_ramulator"
    # The benchmark collection requires an explicit installation prefix.
    if [[ "$suite" == long ]]; then
-      export RAMULATOR2_DIR=${shipped_ramulator%/lib/libramulator.so}
+      export RAMULATOR2_DIR=$shipped_ramulator
    fi
 else
    bash panda_regressions/hls/bambu_ramulator/prepare_ramulator.sh /work/ramulator-build

@@ -1,11 +1,14 @@
 # SPDX-License-Identifier: Apache-2.0
 """Guard against false-green results in the integration runner."""
 from pathlib import Path
+import subprocess
 import tempfile
 import unittest
 import xml.etree.ElementTree as ET
 
-from run_tests import hbm_input, memory_isolation, parallelism, validate
+from run_tests import hbm_input, memory_isolation, parallelism, shipped_ramulator, validate
+
+FIND_SHIPPED = Path(__file__).resolve().parents[3] / '.github/scripts/find-shipped-ramulator.sh'
 
 
 class EvidenceChecks(unittest.TestCase):
@@ -117,6 +120,24 @@ b0000 B
             evidence = parallelism(path)
             self.assertEqual(evidence['peak_parallel_requests'], 2)
             self.assertEqual(evidence['active_banks'], [0, 1])
+
+
+class ShippedRamulator(unittest.TestCase):
+    def test_ci_and_drivers_select_the_same_shipped_prefix(self):
+        for libdir in (None, 'lib', 'lib64', 'lib/x86_64-linux-gnu'):
+            with self.subTest(libdir=libdir), tempfile.TemporaryDirectory() as temporary:
+                dist = Path(temporary).resolve()
+                expected = None
+                if libdir:
+                    expected = dist / libdir / 'panda/ramulator'
+                    (expected / 'lib').mkdir(parents=True)
+                    (expected / 'lib/libramulator.so').touch()
+                    (expected / 'include/ramulator/base').mkdir(parents=True)
+                    (expected / 'include/ramulator/base/config.h').touch()
+                found = subprocess.run(['bash', str(FIND_SHIPPED), str(dist)], capture_output=True, text=True)
+                self.assertEqual(found.returncode, 0 if expected else 1, found.stderr)
+                self.assertEqual(Path(found.stdout.strip()) if expected else None, expected)
+                self.assertEqual(shipped_ramulator(dist), expected)
 
 
 if __name__ == '__main__':
