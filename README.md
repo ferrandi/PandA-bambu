@@ -159,7 +159,7 @@ its source and license are maintained independently of Bambu.
 
 The Bambu build compiles this revision and installs it under
 `<prefix>/lib/panda/ramulator` (`-DPANDA_BUILD_RAMULATOR=ON`, the default when the
-submodule is checked out; the Ramulator build downloads yaml-cpp and argparse).
+submodule is checked out; the Ramulator build downloads yaml-cpp and fmt).
 The installed MDPI driver uses it automatically, so no extra step is needed.
 The shipped library requires the GCC 13 (or newer) C++ runtime on the simulation host.
 
@@ -168,7 +168,7 @@ prefix through `RAMULATOR2_DIR`, which overrides the shipped copy:
 
 ```bash
 git submodule update --init --recursive
-cmake -S ext/ramulator2-no-spdlog -B ext/ramulator2-no-spdlog/build -DCMAKE_BUILD_TYPE=Release -DCMAKE_POLICY_VERSION_MINIMUM=3.5
+cmake -S ext/ramulator2-no-spdlog -B ext/ramulator2-no-spdlog/build -DCMAKE_BUILD_TYPE=Release
 cmake --build ext/ramulator2-no-spdlog/build -j
 cmake --install ext/ramulator2-no-spdlog/build --prefix "$PWD/ext/ramulator2-no-spdlog/install"
 export RAMULATOR2_DIR="$PWD/ext/ramulator2-no-spdlog/install"

@@ -107,9 +107,6 @@ if(PANDA_BUILD_RAMULATOR)
          "-DCMAKE_INSTALL_INCLUDEDIR:PATH=include"
          "-DCMAKE_INSTALL_DATADIR:PATH=share"
          "-DCMAKE_INSTALL_MESSAGE:STRING=NEVER"
-         # The fetched yaml-cpp 0.7.0 declares cmake_minimum_required < 3.5,
-         # which CMake >= 4 rejects unless this floor is given.
-         "-DCMAKE_POLICY_VERSION_MINIMUM:STRING=3.5"
          # Library only: no Python bindings or dependency tests (Ramulator >= 2.1).
          "-DRAMULATOR_PYTHON_BINDINGS:BOOL=OFF"
          "-DYAML_CPP_BUILD_TESTS:BOOL=OFF"

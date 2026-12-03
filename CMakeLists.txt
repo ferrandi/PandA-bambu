@@ -46,7 +46,7 @@ option(PANDA_ENABLE_WERROR "Enable warnings-as-errors set" ON)
 option(PANDA_ENABLE_DEBUG "Enable debug symbols" OFF)
 option(PANDA_SYNC_PARAMETER_METADATA "Rewrite documentation/bambu_parameters_metadata.json during registry generation" OFF)
 # Ramulator 2 (ext/ramulator2-no-spdlog) is installed under <libdir>/panda/ramulator
-# for --enable-ramulator co-simulation. Its build fetches yaml-cpp and argparse.
+# for --enable-ramulator co-simulation. Its build fetches yaml-cpp and fmt.
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/ext/ramulator2-no-spdlog/CMakeLists.txt"
    AND "cxx_std_20" IN_LIST CMAKE_CXX_COMPILE_FEATURES)
    set(_panda_build_ramulator_default ON)
