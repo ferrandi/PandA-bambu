@@ -42,3 +42,10 @@ pip install -r /path/to/repo/etc/scripts/requirements.txt
 
 Note that Github Runners are launched as systemd services, thus `~/.bashrc` or `~/.profile` are not loaded.
 A `.path` file should be added in the runner directory containing standard _PATH_ variable prepended with PyEnv shims and bin paths.
+
+## Full regression campaign
+`full-clang.yml` runs the full regression suite as a campaign of tasks on one pinned commit of `dev/panda` (branch `full-ci/campaign`), starting tasks only while no other workflow run is queued or in progress. The task list and the dispatcher are in `.github/scripts/full-clang-campaign.py`.
+
+- Repository variable `FULL_CLANG_MAX_TASKS` (optional, default 3): how many task runs may be active at once.
+- A failed task opens an issue labelled `full-ci-failure` and stops the campaign. A pull request to `dev/panda` whose description says `Fixes #<issue>` closes it when merged, and a new campaign then starts from the head of `dev/panda`.
+- `gh workflow run full-clang.yml --ref dev/panda -f restart=true` starts a new campaign from the head of `dev/panda` at once.
