@@ -2,19 +2,23 @@
 """Bookkeeping for the Full Regressions Clang campaign (.github/workflows/full-clang.yml).
 
 A campaign tests one commit of dev/panda, pinned by the branch full-ci/campaign,
-through a fixed list of tasks. Each task is one workflow_dispatch run of
-full-clang.yml on that branch, and most tasks are a single job on one runner.
-The dispatcher starts at most --max-tasks tasks at a time, and only while no
-other workflow run of the repository is queued or in progress.
+through the list of tasks that this script defines at that commit. Each task is
+one workflow_dispatch run of full-clang.yml on that branch, and most tasks are
+a single job on one runner. The dispatcher starts at most --max-tasks tasks at a
+time, and only while no other workflow run of the repository is queued or in
+progress. Dispatcher runs share a concurrency group, so only one of them works
+at a time and a wake-up that arrives meanwhile waits for it.
 
 State lives on the tested commit as commit statuses:
   full-clang/<task>  state of one task (pending, success, failure, error)
   full-clang         summary of the campaign
 A failed task opens an issue labelled full-ci-failure, and the dispatcher then
-starts no new task. Once every such issue is closed (a pull request merged into
-dev/panda with "Fixes #N" closes it), a new campaign starts from the head of
-dev/panda. When every task passes, the dispatcher opens a release pull request
-from full-ci/campaign to main.
+starts no new task. So does a task whose run is cancelled or lost MAX_ERRORS
+times, which points at the CI rather than at the code. Once every such issue is
+closed (a pull request merged into dev/panda with "Fixes #N" closes it), a new
+campaign starts from the head of dev/panda. When every task passes, the
+dispatcher pins the commit on a branch full-ci/release-<sha12>, which nothing
+moves afterwards, and opens a release pull request from it to main.
 
 Commands:
   tasks                       print the task list
@@ -22,6 +26,7 @@ Commands:
   start TASK                  post the pending status of TASK on GITHUB_SHA
   finish TASK RESULT          post the result, open or close the issue, wake the dispatcher
   dispatch                    advance the campaign
+  restart                     start a new campaign from the head of dev/panda
   close-fixed BEFORE AFTER    close failure issues fixed by the pull requests of a push
 
 Writes are printed instead of performed with --dry-run.
@@ -41,6 +46,8 @@ REPO = os.environ.get("GITHUB_REPOSITORY", "ferrandi/PandA-bambu")
 SERVER = os.environ.get("GITHUB_SERVER_URL", "https://github.com")
 DEV_BRANCH = "dev/panda"
 CAMPAIGN_BRANCH = "full-ci/campaign"
+RELEASE_PREFIX = "full-ci/release-"
+SCRIPT = ".github/scripts/full-clang-campaign.py"
 RELEASE_BASE = "main"
 WORKFLOW = "full-clang.yml"
 CONTEXT = "full-clang"
@@ -49,7 +56,8 @@ PACKAGE_PREFIX = "bambu-clang-full-"
 DISPATCHER_TITLE = "Full Clang dispatcher"
 TASK_TITLE = re.compile(r"^Full Clang task (\S+) @ ([0-9a-f]{40})")
 ACTIVE_STATES = ("queued", "in_progress", "waiting", "pending", "requested")
-# A task whose run ends cancelled (error) this many times counts as failed.
+# A task whose run ends cancelled (error), or is lost with its status left
+# pending, this many times counts as failed and opens an issue.
 MAX_ERRORS = 3
 DRY_RUN = False
 
@@ -235,7 +243,6 @@ def task_list():
 
 
 TASKS = task_list()
-TASK_IDS = [t["id"] for t in TASKS]
 
 
 def find_task(task_id):
@@ -293,8 +300,13 @@ def branch_sha(branch):
     return ref["object"]["sha"]
 
 
-def run_url(run_id=None):
-    return f"{SERVER}/{REPO}/actions/runs/{run_id or os.environ.get('GITHUB_RUN_ID', '')}"
+def run_url(run_id=None, attempt=None):
+    """The URL of a run attempt; by default the one this script runs in."""
+    if run_id is None:
+        run_id = os.environ.get("GITHUB_RUN_ID", "")
+        attempt = os.environ.get("GITHUB_RUN_ATTEMPT")
+    url = f"{SERVER}/{REPO}/actions/runs/{run_id}"
+    return f"{url}/attempts/{attempt}" if attempt else url
 
 
 def statuses(sha):
@@ -345,9 +357,44 @@ def issue_title(task_id, sha):
     return f"Full regressions: {task_id} failed at {sha[:12]}"
 
 
-def open_failure_issues():
-    return [i for i in api_list(repo_path(f"issues?state=open&labels={LABEL}"))
+def failure_issues(state="open"):
+    return [i for i in api_list(repo_path(f"issues?state={state}&labels={LABEL}"), limit=100000)
             if "pull_request" not in i]
+
+
+def open_failure_issues():
+    return failure_issues("open")
+
+
+def open_issue(task_id, sha, lines):
+    gh("label", "create", LABEL, "--repo", REPO, "--force", "--color", "B60205",
+       "--description", "A task of the full regression campaign failed", write=True, check=False)
+    title = issue_title(task_id, sha)
+    return api(repo_path("issues"), "POST", {"title": title, "body": "\n".join(lines), "labels": [LABEL]}) \
+        or {"title": title}
+
+
+def ci_problem_issue(task_id, sha, attempt, what, url):
+    """Open the issue of a task that did not complete MAX_ERRORS times."""
+    return open_issue(task_id, sha, [
+        f"Task `{task_id}` of the full regression campaign did not complete on {sha} ({DEV_BRANCH}):",
+        f"its run was {what} {attempt} times. This points at a problem of the CI (a runner offline or",
+        "lost, a job timeout, the storage server, the GitHub API) rather than at a regression.",
+        "",
+        f"- Last run: {url}",
+        "",
+        f"The campaign starts no new task while an issue labelled `{LABEL}` is open.",
+        "Once the cause is fixed, run the task again on the same commit:",
+        "",
+        "```",
+        f"gh workflow run {WORKFLOW} --ref {CAMPAIGN_BRANCH} -f task={task_id}",
+        "```",
+        "",
+        "When it passes, this issue is closed and the campaign resumes. If the fix needs a change in",
+        f"`{DEV_BRANCH}` (the CI scripts, or a timeout or shard count in the campaign script), make it in",
+        f"a pull request to `{DEV_BRANCH}` whose description says `Fixes #<this issue>`: when it is merged,",
+        f"a new campaign starts from the head of `{DEV_BRANCH}`.",
+    ])
 
 
 # ---------------------------------------------------------------------------
@@ -417,8 +464,8 @@ def cmd_finish(args):
     sha = os.environ["GITHUB_SHA"]
     state = {"success": "success", "failure": "failure"}.get(args.result, "error")
     context = f"{CONTEXT}/{task['id']}"
+    attempt = max(attempts(statuses(sha).get(context)), 1)
     if state == "error":
-        attempt = max(attempts(statuses(sha).get(context)), 1)
         text = f"Cancelled (attempt {attempt} of {MAX_ERRORS})"
     else:
         text = {"success": "Passed", "failure": "Failed"}[state]
@@ -426,8 +473,6 @@ def cmd_finish(args):
     title = issue_title(task["id"], sha)
     existing = [i for i in open_failure_issues() if i["title"] == title]
     if state == "failure" and not existing:
-        gh("label", "create", LABEL, "--repo", REPO, "--force", "--color", "B60205",
-           "--description", "A task of the full regression campaign failed", write=True, check=False)
         lines = [
             f"Task `{task['id']}` of the full regression campaign failed on {sha} ({DEV_BRANCH}).",
             "",
@@ -453,14 +498,16 @@ def cmd_finish(args):
             f"`{DEV_BRANCH}`. If the failure was not a regression, re-run the failed jobs of the run above:",
             "when they pass, this issue is closed and the campaign resumes.",
         ]
-        api(repo_path("issues"), "POST", {"title": title, "body": "\n".join(lines), "labels": [LABEL]})
+        open_issue(task["id"], sha, lines)
+    elif state == "error" and attempt >= MAX_ERRORS and not existing:
+        ci_problem_issue(task["id"], sha, attempt, "cancelled", run_url())
     elif state == "success":
         for issue in existing:
             api(repo_path(f"issues/{issue['number']}/comments"), "POST",
                 {"body": f"The task passed on a re-run: {run_url()}"})
             api(repo_path(f"issues/{issue['number']}"), "PATCH", {"state": "closed"})
     # Wake the dispatcher so the next task starts without waiting for the cron.
-    dispatch_workflow(DEV_BRANCH, **{"after-run": os.environ.get("GITHUB_RUN_ID", "")})
+    dispatch_workflow(DEV_BRANCH)
 
 
 # ---------------------------------------------------------------------------
@@ -488,43 +535,76 @@ def start_campaign(sha, old_sha):
 
 
 def release(sha, dev_head):
-    """Campaign passed: open the release pull request, or start the next campaign once it is closed."""
+    """Campaign passed: open the release pull request, or start the next campaign once it is closed.
+
+    The pull request comes from full-ci/release-<sha12>, created at sha and never moved, so
+    restarting the campaign cannot change what an open release pull request contains."""
     owner = REPO.split("/")[0]
-    prs = api_list(repo_path(f"pulls?state=all&base={RELEASE_BASE}&head={owner}:{CAMPAIGN_BRANCH}"), limit=100)
+    branch = RELEASE_PREFIX + sha[:12]
+    prs = api_list(repo_path(f"pulls?state=all&base={RELEASE_BASE}&head={owner}:{branch}"), limit=100)
     if any(p["state"] == "open" for p in prs):
-        log("Campaign passed; the release pull request is open")
+        log(f"Campaign passed; release pull request #{prs[0]['number']} is open")
         return "release-open"
-    if any(p["head"]["sha"] == sha for p in prs):
+    if prs:
         if dev_head != sha:
             start_campaign(dev_head, sha)
             return "restart"
         log("Campaign passed and released; dev/panda has not moved")
         return "idle"
+    pending = [p for p in api_list(repo_path(f"pulls?state=open&base={RELEASE_BASE}"), limit=1000)
+               if p["head"]["ref"].startswith(RELEASE_PREFIX)]
+    if pending:
+        log(f"Campaign passed; waiting for the earlier release pull request #{pending[0]['number']}")
+        return "idle"
+    if branch_sha(branch) is None:
+        api(repo_path("git/refs"), "POST", {"ref": f"refs/heads/{branch}", "sha": sha})
+    elif branch_sha(branch) != sha:
+        sys.exit(f"Branch {branch} exists and is not at {sha}")
     body = (f"Every task of the full regression campaign passed on {sha} ({DEV_BRANCH}).\n\n"
             f"Opened by the Full Regressions Clang dispatcher: {run_url()}")
-    api(repo_path("pulls"), "POST", {"title": f"Release {sha[:12]} of {DEV_BRANCH}", "head": CAMPAIGN_BRANCH,
+    api(repo_path("pulls"), "POST", {"title": f"Release {sha[:12]} of {DEV_BRANCH}", "head": branch,
                                      "base": RELEASE_BASE, "body": body})
-    log("Campaign passed; opened the release pull request")
+    log(f"Campaign passed; opened the release pull request from {branch}")
     return "release-opened"
 
 
-def step(args, own_workflow, exclude):
+def campaign_task_ids(sha):
+    """The task list of this script as committed at sha: the campaign runs that catalog."""
+    source = gh("api", "-H", "Accept: application/vnd.github.raw", repo_path(f"contents/{SCRIPT}?ref={sha}"))
+    proc = subprocess.run([sys.executable, "-I", "-", "tasks"], input=source, capture_output=True, text=True)
+    ids = proc.stdout.split()
+    if proc.returncode != 0 or "build" not in ids:
+        sys.exit(f"Cannot read the task list of {SCRIPT} at {sha}: {proc.stderr.strip()}")
+    return ids
+
+
+def report_exhausted(sha, task_id, status, known_titles):
+    """Open the issue of a failed task that has none yet: its run died before finish opened it."""
+    if issue_title(task_id, sha) in known_titles:
+        return False
+    log(f"Opening the missing issue of {task_id}")
+    attempt = attempts(status)
+    if status["state"] == "error":
+        what = "lost" if status["description"].startswith("Lost") else "cancelled"
+        ci_problem_issue(task_id, sha, attempt, what, status["target_url"])
+    else:
+        open_issue(task_id, sha, [
+            f"Task `{task_id}` of the full regression campaign failed on {sha} ({DEV_BRANCH}).",
+            "",
+            f"- Run: {status['target_url']}",
+            "",
+            f"The campaign starts no new task while an issue labelled `{LABEL}` is open.",
+            f"Fix this in a pull request to `{DEV_BRANCH}` whose description says `Fixes #<this issue>`.",
+        ])
+    return True
+
+
+def step(args, own_workflow):
     """One pass over the campaign. Returns 'busy' when tasks wait for idle runners."""
     dev_head = branch_sha(DEV_BRANCH)
     campaign = branch_sha(CAMPAIGN_BRANCH)
     runs = active_runs()
-    # Task runs of any campaign occupy runners; only those of this campaign hold a task.
-    task_runs = []
-    for run in runs:
-        match = TASK_TITLE.match(run.get("display_title") or "")
-        if run["workflow_id"] == own_workflow and match and run["id"] != exclude:
-            task_runs.append((match.group(1), match.group(2)))
     issues = open_failure_issues()
-
-    if args.restart and campaign != dev_head:
-        start_campaign(dev_head, campaign)
-        args.restart = False
-        campaign = dev_head
     if campaign is None:
         if issues:
             log(f"No campaign; waiting for {len(issues)} open {LABEL} issue(s)")
@@ -532,10 +612,30 @@ def step(args, own_workflow, exclude):
         start_campaign(dev_head, None)
         campaign = dev_head
 
-    in_flight = {task_id for task_id, sha in task_runs if sha == campaign}
+    # Task runs of any campaign occupy runners, except those whose finish job has
+    # already posted their result: they are only about to end.
     current = statuses(campaign)
+    by_sha = {campaign: current}
+    task_runs, alive = [], set()
+    for run in runs:
+        match = TASK_TITLE.match(run.get("display_title") or "")
+        if run["workflow_id"] != own_workflow or not match:
+            continue
+        task_id, sha = match.groups()
+        if sha == campaign:
+            alive.add(task_id)
+        if sha not in by_sha:
+            by_sha[sha] = statuses(sha)
+        status = by_sha[sha].get(f"{CONTEXT}/{task_id}")
+        if status and status["state"] != "pending" and \
+                status["target_url"] == run_url(run["id"], run.get("run_attempt")):
+            continue
+        task_runs.append((task_id, sha))
+    in_flight = {task_id for task_id, sha in task_runs if sha == campaign}
+
+    task_ids = campaign_task_ids(campaign)
     state = {}
-    for task_id in TASK_IDS:
+    for task_id in task_ids:
         status = current.get(f"{CONTEXT}/{task_id}")
         latest = status["state"] if status else None
         if latest in ("success", "failure"):
@@ -544,17 +644,32 @@ def step(args, own_workflow, exclude):
             state[task_id] = "failure"
         elif task_id in in_flight:
             state[task_id] = "running"
+        elif latest == "pending" and attempts(status) >= MAX_ERRORS:
+            # The run that posted this status ended without posting a result.
+            log(f"Task {task_id} lost {attempts(status)} times")
+            status = {**status, "state": "error",
+                      "description": f"Lost (attempt {attempts(status)} of {MAX_ERRORS})"}
+            post_status(campaign, f"{CONTEXT}/{task_id}", "error", status["description"], status["target_url"])
+            current[f"{CONTEXT}/{task_id}"] = status
+            state[task_id] = "failure"
         else:
+            # A pending status here is a lost run below MAX_ERRORS: start counts it as an attempt.
             state[task_id] = "todo"
     passed = sum(1 for s in state.values() if s == "success")
     failed = [t for t, s in state.items() if s == "failure"]
-    log(f"Campaign {campaign[:12]}: {passed}/{len(TASK_IDS)} passed, {len(in_flight)} running, "
+    log(f"Campaign {campaign[:12]}: {passed}/{len(task_ids)} passed, {len(in_flight)} running, "
         f"{len(failed)} failed; dev/panda at {dev_head[:12]}")
     if len(task_runs) > len(in_flight):
         log(f"{len(task_runs) - len(in_flight)} task run(s) of an older campaign still active")
 
     if failed:
-        summary(campaign, current, "failure", f"Stopped: {failed[0]} failed ({passed}/{len(TASK_IDS)} passed)")
+        summary(campaign, current, "failure", f"Stopped: {failed[0]} failed ({passed}/{len(task_ids)} passed)")
+        unreported = [t for t in failed if t not in alive]
+        if unreported:
+            titles = {i["title"] for i in failure_issues("all")}
+            for task_id in unreported:
+                if report_exhausted(campaign, task_id, current[f"{CONTEXT}/{task_id}"], titles):
+                    issues.append({"title": issue_title(task_id, campaign)})
         if task_runs:
             log("Stopped by a failure; waiting for the running tasks to end")
             return "idle"
@@ -566,12 +681,12 @@ def step(args, own_workflow, exclude):
             return "idle"
         start_campaign(dev_head, campaign)
         return "restart"
-    if passed == len(TASK_IDS):
+    if passed == len(task_ids):
         summary(campaign, current, "success", f"All {passed} tasks passed")
         return release(campaign, dev_head)
 
-    summary(campaign, current, "pending", f"{passed}/{len(TASK_IDS)} tasks passed")
-    todo = [t for t in TASK_IDS if state[t] == "todo"]
+    summary(campaign, current, "pending", f"{passed}/{len(task_ids)} tasks passed")
+    todo = [t for t in task_ids if state[t] == "todo"]
     if state["build"] != "success":
         todo = [t for t in todo if t == "build"]
     slots = args.max_tasks - len(task_runs)
@@ -586,7 +701,7 @@ def step(args, own_workflow, exclude):
     for task_id in todo[:slots]:
         log(f"Starting task {task_id}")
         dispatch_workflow(CAMPAIGN_BRANCH, task=task_id)
-    # Let the new runs show up before another dispatcher looks at the campaign.
+    # Let the new runs show up before the next dispatcher looks at the campaign.
     for _ in range(12):
         if DRY_RUN:
             break
@@ -597,32 +712,49 @@ def step(args, own_workflow, exclude):
     return "started"
 
 
-def cmd_dispatch(args):
+def waiting_dispatchers(own_workflow):
     own_run = int(os.environ.get("GITHUB_RUN_ID") or 0)
+    return [r for r in active_runs() if r["workflow_id"] == own_workflow and r["id"] != own_run
+            and r.get("display_title") == DISPATCHER_TITLE]
+
+
+def cmd_dispatch(args):
+    # The workflow runs the dispatcher in a concurrency group: no other dispatcher
+    # works at the same time, and the latest wake-up waits for this run to end.
     own_workflow = workflow_id()
-    others = [r for r in active_runs() if r["workflow_id"] == own_workflow and r["id"] != own_run
-              and r.get("display_title") == DISPATCHER_TITLE]
-    if args.restart:
-        for run in others:
-            log(f"Cancelling dispatcher run {run['id']}")
-            gh("run", "cancel", str(run["id"]), "--repo", REPO, write=True, check=False)
-    elif any(r["id"] < own_run for r in others):
-        log("An older dispatcher run is active; leaving the campaign to it")
-        return
-    exclude = int(args.exclude_run) if args.exclude_run else None
     deadline = time.time() + 60 * args.wait_minutes
     while True:
-        outcome = step(args, own_workflow, exclude)
+        outcome = step(args, own_workflow)
         while outcome == "restart" and not DRY_RUN:
-            outcome = step(args, own_workflow, exclude)
+            outcome = step(args, own_workflow)
         if outcome != "busy" or DRY_RUN:
+            return
+        if waiting_dispatchers(own_workflow):
+            log("CI is busy; leaving the campaign to the waiting dispatcher run")
             return
         if time.time() >= deadline:
             log("CI still busy; handing over to a new dispatcher run")
             dispatch_workflow(DEV_BRANCH)
             return
         time.sleep(600)
-        exclude = None
+        if waiting_dispatchers(own_workflow):
+            log("Leaving the campaign to the waiting dispatcher run")
+            return
+
+
+def cmd_restart(args):
+    """Move the campaign to the head of dev/panda now, then wake the dispatcher.
+
+    It runs outside the dispatcher's concurrency group, so a restart is never dropped
+    as a superseded wake-up. A task that a dispatcher starts at the same moment runs
+    on the new campaign commit, because tasks are dispatched on the campaign branch."""
+    dev_head = branch_sha(DEV_BRANCH)
+    campaign = branch_sha(CAMPAIGN_BRANCH)
+    if campaign == dev_head:
+        log(f"The campaign is already at the head of {DEV_BRANCH}")
+    else:
+        start_campaign(dev_head, campaign)
+    dispatch_workflow(DEV_BRANCH)
 
 
 # ---------------------------------------------------------------------------
@@ -668,8 +800,7 @@ def main():
     dispatch = sub.add_parser("dispatch")
     dispatch.add_argument("--max-tasks", type=int, default=3)
     dispatch.add_argument("--wait-minutes", type=int, default=300)
-    dispatch.add_argument("--restart", action="store_true")
-    dispatch.add_argument("--exclude-run", default="")
+    sub.add_parser("restart")
     close = sub.add_parser("close-fixed")
     close.add_argument("before")
     close.add_argument("after")
@@ -686,6 +817,8 @@ def main():
         cmd_finish(args)
     elif args.command == "dispatch":
         cmd_dispatch(args)
+    elif args.command == "restart":
+        cmd_restart(args)
     else:
         cmd_close_fixed(args)
 

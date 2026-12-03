@@ -14,8 +14,12 @@ name: Full Regressions Clang
 #   labelled full-ci-failure and stops the campaign; merging a pull request
 #   into dev/panda that says "Fixes #<issue>" closes it, and a new campaign
 #   then starts from the head of dev/panda.
-# - When every task passes, the dispatcher opens a pull request from
-#   full-ci/campaign to main.
+# - The task list is the one of the campaign script at the campaign commit,
+#   so changes to it on dev/panda apply from the next campaign.
+# - When every task passes, the dispatcher pins the commit on the branch
+#   full-ci/release-<sha12> and opens a pull request from it to main.
+# - Dispatcher runs share a concurrency group: one works at a time, and the
+#   latest wake-up waits for it instead of being dropped.
 
 run-name: ${{ inputs.task && format('Full Clang task {0} @ {1}', inputs.task, github.sha) || 'Full Clang dispatcher' }}
 
@@ -39,11 +43,6 @@ on:
         required: false
         type: boolean
         default: false
-      after-run:
-        description: "Dispatcher: id of the task run that woke it, still finishing"
-        required: false
-        type: string
-        default: ""
 
 permissions:
   contents: read
@@ -52,10 +51,34 @@ env:
   campaign: .github/scripts/full-clang-campaign.py
 
 jobs:
+  restart:
+    if: ${{ !inputs.task && inputs.restart }}
+    runs-on: ubuntu-latest
+    permissions:
+      actions: write
+      contents: write
+      statuses: write
+    steps:
+      - name: Checkout the campaign scripts of dev/panda
+        uses: actions/checkout@v5
+        with:
+          ref: dev/panda
+          sparse-checkout: .github/scripts
+          persist-credentials: false
+      - name: Move the campaign to the head of dev/panda
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 "$campaign" restart
+
   dispatch:
-    if: ${{ !inputs.task }}
+    if: ${{ !inputs.task && !inputs.restart }}
     runs-on: ubuntu-latest
     timeout-minutes: 330
+    # One dispatcher at a time; a wake-up that arrives meanwhile waits (the
+    # newest one replaces an older waiting one, which would do the same).
+    concurrency:
+      group: full-clang-dispatcher
+      cancel-in-progress: false
     permissions:
       actions: write
       contents: write
@@ -80,9 +103,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           MAX_TASKS: ${{ vars.FULL_CLANG_MAX_TASKS || '3' }}
-          RESTART: ${{ inputs.restart && '--restart' || '' }}
-          AFTER_RUN: ${{ inputs.after-run }}
-        run: python3 "$campaign" dispatch --max-tasks "$MAX_TASKS" --wait-minutes 300 --exclude-run "$AFTER_RUN" $RESTART
+        run: python3 "$campaign" dispatch --max-tasks "$MAX_TASKS" --wait-minutes 300
 
   setup:
     if: ${{ inputs.task }}
