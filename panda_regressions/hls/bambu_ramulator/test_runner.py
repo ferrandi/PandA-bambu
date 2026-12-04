@@ -127,24 +127,32 @@ b0000 B
 
 
 class ShippedRamulator(unittest.TestCase):
+    # Each layout maps a Bambu <libdir> to the directory of libramulator.so in
+    # its panda/ramulator prefix, or to None when the prefix has only headers.
     LAYOUTS = (
-        ((), None),
-        (('lib',), 'lib'),
-        (('lib64',), 'lib64'),
-        (('lib/x86_64-linux-gnu',), 'lib/x86_64-linux-gnu'),
+        ({}, None),
+        ({'lib': 'lib'}, 'lib'),
+        ({'lib64': 'lib'}, 'lib64'),
+        ({'lib/x86_64-linux-gnu': 'lib'}, 'lib/x86_64-linux-gnu'),
+        ({'lib': 'lib64'}, 'lib'),
+        ({'lib': 'lib/x86_64-linux-gnu'}, 'lib'),
         # With several copies the CI script, the drivers and MDPI must agree.
-        (('lib64', 'lib/x86_64-linux-gnu'), 'lib64'),
-        (('lib/x86_64-linux-gnu', 'lib64', 'lib'), 'lib'),
+        ({'lib64': 'lib', 'lib/x86_64-linux-gnu': 'lib'}, 'lib64'),
+        ({'lib/x86_64-linux-gnu': 'lib', 'lib64': 'lib', 'lib': 'lib'}, 'lib'),
+        # Headers alone do not make a usable prefix, nor hide a complete one.
+        ({'lib': None}, None),
+        ({'lib64': None, 'lib/x86_64-linux-gnu': 'lib'}, 'lib/x86_64-linux-gnu'),
     )
 
     def test_ci_drivers_and_mdpi_select_the_same_shipped_prefix(self):
-        for libdirs, chosen in self.LAYOUTS:
-            with self.subTest(libdirs=libdirs), tempfile.TemporaryDirectory() as temporary:
+        for layout, chosen in self.LAYOUTS:
+            with self.subTest(layout=layout), tempfile.TemporaryDirectory() as temporary:
                 dist = Path(temporary).resolve()
-                for libdir in libdirs:
+                for libdir, library in layout.items():
                     prefix = dist / libdir / 'panda/ramulator'
-                    (prefix / 'lib').mkdir(parents=True)
-                    (prefix / 'lib/libramulator.so').touch()
+                    if library:
+                        (prefix / library).mkdir(parents=True)
+                        (prefix / library / 'libramulator.so').touch()
                     (prefix / 'include/ramulator/base').mkdir(parents=True)
                     (prefix / 'include/ramulator/base/config.h').touch()
                 expected = dist / chosen / 'panda/ramulator' if chosen else None
@@ -152,21 +160,24 @@ class ShippedRamulator(unittest.TestCase):
                 self.assertEqual(found.returncode, 0 if expected else 1, found.stderr)
                 self.assertEqual(Path(found.stdout.strip()) if expected else None, expected)
                 self.assertEqual(shipped_ramulator(dist), expected)
-                if expected and shutil.which('make'):
-                    self.assertEqual(mdpi_ramulator(dist), expected)
+                if shutil.which('make'):
+                    selected, libdir = mdpi_ramulator(dist)
+                    self.assertEqual(selected, expected)
+                    self.assertEqual(libdir, expected / layout[chosen] if expected else None)
 
 
 def mdpi_ramulator(dist):
-    """Return the RAMULATOR2_DIR the installed MDPI Makefile selects by default."""
+    """Return the RAMULATOR2_DIR and RAMULATOR2_LIBDIR the installed MDPI Makefile selects by default."""
     libmdpi = dist / 'share/panda/libmdpi'
     libmdpi.mkdir(parents=True)
     shutil.copy(MDPI_MAKEFILE, libmdpi)
     env = {key: value for key, value in os.environ.items() if key not in ('RAMULATOR2_DIR', 'BAMBU_HLS')}
     selected = subprocess.run(['make', '-s', '-f', str(libmdpi / 'Makefile.mk'), '--eval',
-                               'print-ramulator: ; @echo $(RAMULATOR2_DIR)', 'print-ramulator',
+                               'print-ramulator: ; @echo "$(RAMULATOR2_DIR)|$(RAMULATOR2_LIBDIR)"', 'print-ramulator',
                                'TOP_FNAME=top', 'MTOP_FNAME=__m_top', f'SIM_DIR={dist}', f'BEH_DIR={dist}'],
                               capture_output=True, text=True, check=True, env=env)
-    return Path(selected.stdout.strip())
+    prefix, libdir = selected.stdout.strip().split('|')
+    return (Path(prefix) if prefix else None), (Path(libdir) if libdir else None)
 
 if __name__ == '__main__':
     unittest.main()

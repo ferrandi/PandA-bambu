@@ -3939,11 +3939,13 @@ begin : ramulator_backend
       else $fatal(1, &quot;Unsupported AXI read burst type&quot;);
       // DRAM sees only the bytes of this beat: a narrow beat on a wide bus is
       // not a full-width access. The returned bytes keep their AXI lanes.
+      // An unaligned beat (the first of an INCR burst, every one of a FIXED
+      // burst) holds only the bytes from its address to the next beat-size
+      // boundary, which never crosses the bus word.
       beat_bytes = 1 &lt;&lt; ar_size_reg[slot];
       if(beat_bytes &gt; BYTES_PER_WORD) $fatal(1, &quot;AXI ARSIZE exceeds the read data width&quot;);
-      beat_start = (address / beat_bytes) * beat_bytes;
-      beat_stop = (address / BYTES_PER_WORD + 1) * BYTES_PER_WORD;
-      if(address + beat_bytes &lt; beat_stop) beat_stop = address + beat_bytes;
+      beat_start = address;
+      beat_stop = (address / beat_bytes + 1) * beat_bytes;
       result = m_read_request(index, 16'(8 * (beat_stop - beat_start)), beat_start, AXI_PORT_ID[7:0]);
       if(result &lt; 0) $fatal(1, &quot;Ramulator AXI read request failed&quot;);
       if(result &gt; 0)
