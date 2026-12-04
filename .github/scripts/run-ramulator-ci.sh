@@ -14,10 +14,11 @@
 # RAMULATOR_CONTAINER_LIFETIME seconds (default: the job timeout), and the
 # workflow runs the --cleanup mode in an always() step.
 #
-# Compiler outputs (the Ramulator build and the Verilator models) are cached
-# with ccache in the named Docker volume RAMULATOR_CCACHE_VOLUME (default:
-# ramulator-ccache), which persists across jobs on the same host and is never
-# part of the runner workspace.
+# Compiler outputs (the Verilator models, and the Ramulator build for packages
+# that do not ship Ramulator) are cached with ccache in the named Docker volume
+# RAMULATOR_CCACHE_VOLUME (default: ramulator-ccache). The volume persists
+# across jobs on the same Docker host only, so the first job on another host
+# starts with an empty cache; it is never part of the runner workspace.
 set -euo pipefail
 
 label=org.panda-bambu.ramulator-ci
@@ -125,11 +126,13 @@ SOURCES
 printf 'Acquire::Retries "3";\nAcquire::http::Timeout "10";\n' >/etc/apt/apt.conf.d/80-ci-network
 apt-get update
 apt-get install --no-install-recommends -y "${tools[@]}"
-# Verilator's makefiles and CMake both find the compiler through PATH. No CMake
-# launcher on top: ccache would then hash the /usr/lib/ccache wrapper instead of
-# the real compiler and could reuse objects built by an older GCC. The stats log
-# reports this job only, as concurrent jobs share the cache.
-export PATH=/usr/lib/ccache:$PATH
+# Compilers are found through PATH, where /usr/lib/ccache provides gcc and g++
+# but not cc or c++, CMake's defaults: CC and CXX make CMake pick the wrappers
+# too. No CMake launcher on top: ccache would then hash the /usr/lib/ccache
+# wrapper instead of the real compiler and could reuse objects built by an
+# older GCC. The stats log reports this job only, as concurrent jobs share the
+# cache.
+export PATH=/usr/lib/ccache:$PATH CC=gcc CXX=g++
 export CCACHE_STATSLOG=/tmp/ccache-stats.log
 trap 'ccache --show-log-stats || true' EXIT
 if [[ "$suite" == short ]]; then
