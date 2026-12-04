@@ -17,14 +17,28 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[2]
 
 
+def shipped_ramulator(bambu_prefix):
+    """Return the Ramulator 2 prefix installed with Bambu (PANDA_BUILD_RAMULATOR), if any."""
+    prefix = Path(bambu_prefix)
+    # Same order as the MDPI Makefile and find-shipped-ramulator.sh: each pattern
+    # sorted on its own, byte-wise.
+    candidates = [*sorted(prefix.glob('lib*/panda/ramulator'), key=str),
+                  *sorted(prefix.glob('lib/*/panda/ramulator'), key=str)]
+    return next((path.resolve() for path in candidates
+                 if (path / 'include/ramulator/base/config.h').is_file()), None)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--bambu', required=True, type=Path)
     parser.add_argument('--out', required=True, type=Path)
     parser.add_argument('--jobs', type=int, default=2)
     args = parser.parse_args()
-    if args.jobs < 1 or not os.environ.get('BAMBU_HLS') or not os.environ.get('RAMULATOR2_DIR'):
-        parser.error('source settings.sh, set RAMULATOR2_DIR and use positive --jobs')
+    if args.jobs < 1 or not os.environ.get('BAMBU_HLS'):
+        parser.error('source settings.sh and use positive --jobs')
+    # Without RAMULATOR2_DIR the installed MDPI Makefile selects the shipped prefix itself.
+    if not os.environ.get('RAMULATOR2_DIR') and not shipped_ramulator(os.environ['BAMBU_HLS']):
+        parser.error('set RAMULATOR2_DIR or use a Bambu installation that ships Ramulator')
     out = args.out.resolve()
     out.mkdir(parents=True, exist_ok=False)
     bambu = args.bambu.resolve()

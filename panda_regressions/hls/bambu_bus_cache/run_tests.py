@@ -18,6 +18,17 @@ HERE = Path(__file__).resolve().parent
 DIAGNOSTIC = "Non-banked bus caches do not support MEM_ACC_NN"
 
 
+def shipped_ramulator(bambu_prefix):
+    """Return the Ramulator 2 prefix installed with Bambu (PANDA_BUILD_RAMULATOR), if any."""
+    prefix = Path(bambu_prefix)
+    # Same order as the MDPI Makefile and find-shipped-ramulator.sh: each pattern
+    # sorted on its own, byte-wise.
+    candidates = [*sorted(prefix.glob("lib*/panda/ramulator"), key=str),
+                  *sorted(prefix.glob("lib/*/panda/ramulator"), key=str)]
+    return next((path.resolve() for path in candidates
+                 if (path / "include/ramulator/base/config.h").is_file()), None)
+
+
 def cases():
     for pipelined in (False, True):
         suffix = "pipelined" if pipelined else "ordinary"
@@ -41,9 +52,9 @@ def main():
     args = parser.parse_args()
     if not args.bambu or args.jobs < 1:
         parser.error("bambu must be installed and --jobs must be positive")
-    if args.ramulator and not os.environ.get("RAMULATOR2_DIR"):
-        parser.error("--ramulator requires RAMULATOR2_DIR")
     bambu = str(Path(args.bambu).resolve())
+    if args.ramulator and not os.environ.get("RAMULATOR2_DIR") and not shipped_ramulator(Path(bambu).parents[1]):
+        parser.error("--ramulator requires RAMULATOR2_DIR or a Bambu installation that ships Ramulator")
     out = args.out.resolve()
     out.mkdir(parents=True, exist_ok=True)
 
