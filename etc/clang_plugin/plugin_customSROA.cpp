@@ -35,6 +35,19 @@
  * that infers from the type of the pointer, but with opaque pointers this is not
  * the right way. I think we should convert the implementation to an analysis
  * that does this particular thing.
+ *
+ * ATTENTION: PointerIVToIndex and GEPChainFold run inside exec, AFTER diffuseArrPartConfigs and
+ * BEFORE applyArrayPartition. Diffusion and the call rewriter (pushBankOperands) both decide
+ * whether a call operand is a whole array with getWholeArrayBase, which requires every GEP index
+ * on the way to the memory to be the constant 0. GEPChainFold can change that answer in between:
+ * `gep (gep [N x T], A, 0, 1), -1` (not a whole array, so diffusion links nothing) is folded into
+ * `gep [N x T], A, 0, 0` (a whole array), and the rewriter then stops with "whole partitioned array
+ * passed to a parameter with no partitioned version". This is very difficult to trigger: LLVM merges
+ * an all-constant chain of constant GEPs as soon as it is created, InstCombine merges chains of GEP
+ * instructions with constant indices before CSROA, and when GEPChainFold folds a variable index the
+ * result is never a whole array. No test reproduces it. Not fixed: the fix is to define a whole
+ * array as "the memory plus a constant offset of 0" in getWholeArrayBase and pushCalleeArgs, which
+ * no GEP folding can change (reviews/csroa-pointer-iv-inside-csroa-plan.md, Problem 1).
  */
 #ifndef NDEBUG
 #define NDEBUG
@@ -1234,6 +1247,17 @@ namespace
                                  "indices to select a partition");
       }
 
+      // Only the root's indices select the bank, and a GEP chained on the root would be moved onto the bank
+      // pointer unchanged: GEPChainFold flattens chains beforehand, so one left here is reported.
+      for(User* user : rootGep->users())
+      {
+         if(isa<GEPOperator>(user))
+         {
+            reportUnsupportedAccess(rootGep->getPointerOperand(), user,
+                                    "a GEP chained on an access to a partitioned object cannot be redirected to a bank");
+         }
+      }
+
       auto* partTy = getPartitionTypeFromGep(rootGep, partInfo.getPartitionedDims());
 
       const std::vector<uint64_t>* banks = nullptr;
@@ -1624,16 +1648,6 @@ namespace
                           [](const ArgPartInfo& argPartInfo) { return hasAnyPartitionedDim(argPartInfo.scheme); });
    }
 
-   Value* getUnderlyingObjectCompat(Value* v, const DataLayout& DL)
-   {
-#if LLVM_VERSION_MAJOR >= 12
-      (void)DL;
-      return getUnderlyingObject(v);
-#else
-      return GetUnderlyingObject(v, DL);
-#endif
-   }
-
    // ==================================================================================
    // Call operands
    //
@@ -1736,14 +1750,6 @@ namespace
       return false;
    }
 
-   /// Is this value one of the partitioned objects of the function being processed?
-   /// The former two overloads of this - one keyed on a `"partitioned_"` name prefix, one
-   /// on the FnPartInfo - could answer differently for the same call, so a call selected by
-   /// the first could reach the rewriter and match none of its cases.
-   bool isValuePartitioned(Value* v, ArrPartCtx& arrPartCtx, FnPartInfo& fnPartInfo)
-   {
-      return withPartInfoOfBase(v, arrPartCtx, fnPartInfo, [](auto&) {});
-   }
 
    void getCallInstsToUpdate(ArrPartCtx& arrPartCtx, Function* fn, FnPartInfo& callerFnPartInfo,
                              std::set<CallInst*>& callInstsToUpdate)
@@ -1760,7 +1766,7 @@ namespace
             }
             for(auto* argIt = callInst->arg_begin(); argIt != callInst->arg_end(); argIt++)
             {
-               if(isValuePartitioned(getUnderlyingObjectCompat(*argIt, DL), arrPartCtx, callerFnPartInfo))
+               if(isPartitionedMemory(getUnderlyingObjectCompat(*argIt, DL), arrPartCtx, &callerFnPartInfo))
                {
                   callInstsToUpdate.insert(callInst);
                   break;
@@ -2414,8 +2420,9 @@ namespace
       }
    }
 
-   void applyArrayPartition(Module& M, ArrPartCtx& arrPartCtx, std::vector<std::string>& invTopSortFns)
+   void applyArrayPartition(Module& M, ArrPartCtx& arrPartCtx)
    {
+      const auto& invTopSortFns = arrPartCtx.invTopSortFns;
       LLVM_DEBUG({
          dbgs() << "[CSROA] Processing function order\n";
          for(size_t i = 0; i < invTopSortFns.size(); i++)
@@ -2547,8 +2554,9 @@ namespace
       builtinArrPartFun->eraseFromParent();
    }
 
-   void cleanIR(Module& M, ArrPartCtx& arrPartCtx, const std::vector<std::string>& invTopSortFns)
+   void cleanIR(Module& M, ArrPartCtx& arrPartCtx)
    {
+      const auto& invTopSortFns = arrPartCtx.invTopSortFns;
       LLVM_DEBUG(llvm::dbgs() << "[CSROA] Cleaning up the IR\n");
 
       for(auto revIt = invTopSortFns.rbegin(); revIt != invTopSortFns.rend(); ++revIt)
@@ -2609,7 +2617,6 @@ namespace llvm
       CustomSROA() : ModulePass(ID)
       {
          initializeCallGraphWrapperPassPass(*PassRegistry::getPassRegistry());
-         initializeLoopInfoWrapperPassPass(*PassRegistry::getPassRegistry());
       }
 
 #if LLVM_VERSION_MAJOR >= 13
@@ -2659,8 +2666,6 @@ namespace llvm
 
          populateArrPartCtx(M, arrPartCtx);
 
-         std::vector<std::string> invTopSortFns;
-         inverseTopologicalSort(arrPartCtx.topFn, invTopSortFns);
          LLVM_DEBUG({
             dbgs() << "\n=====================================================================\n";
             dbgs() << "[CSROA] Initial array partition requests\n";
@@ -2668,7 +2673,7 @@ namespace llvm
             dbgs() << "=====================================================================\n";
          });
 
-         diffuseArrPartConfigs(arrPartCtx, invTopSortFns);
+         diffuseArrPartConfigs(arrPartCtx);
 
          // Deliberately not under LLVM_DEBUG, unlike the "initial" dump above: the scheme the
          // diffusion settled on is what the user has to see to make sense of the memories bambu
@@ -2680,12 +2685,27 @@ namespace llvm
 
          checkAllPartitionFactors(arrPartCtx);
 
+         // The rewrites need the final partition schemes, and CSROA needs the rewritten accesses.
+         // No fnTable early-out: a function without an entry can still use a partitioned global directly.
+         for(const auto& fnName : arrPartCtx.invTopSortFns)
+         {
+            Function* F = M.getFunction(fnName);
+            if(F == nullptr || F->isDeclaration())
+            {
+               continue;
+            }
+            DominatorTree DT(*F);
+            LoopInfo LI(DT);
+            runPointerIVToIndex(*F, LI, arrPartCtx);
+            runGEPChainFold(*F, arrPartCtx);
+         }
+
          deleteAllUsersOfArrPartFunction(M);
-         applyArrayPartition(M, arrPartCtx, invTopSortFns);
+         applyArrayPartition(M, arrPartCtx);
 
          modifyXMLModule(arrPartCtx, pandaTempPath);
 
-         cleanIR(M, arrPartCtx, invTopSortFns);
+         cleanIR(M, arrPartCtx);
 
          if(llvm::verifyModule(M, &llvm::errs()))
          {
@@ -2704,18 +2724,7 @@ namespace llvm
          {
             REPORT_FATAL_ERROR_WITH_REPORT("not able to retrieve the call graph");
          }
-         // The legacy counterpart of the FPM_IV pipeline the new pass manager runs before CSROA.
-         bool changed = false;
-         for(Function& F : M)
-         {
-            if(F.isDeclaration())
-            {
-               continue;
-            }
-            changed |= runPointerIVToIndex(F, getAnalysis<LoopInfoWrapperPass>(F).getLoopInfo());
-            changed |= runGEPChainFold(F);
-         }
-         return exec(M) || changed;
+         return exec(M);
 #else
          REPORT_FATAL_ERROR_WITH_REPORT("Call to runOnModule not expected with current LLVM version");
          return false;
@@ -2731,7 +2740,6 @@ namespace llvm
       {
          AU.addRequired<CallGraphWrapperPass>();
          // AU.addRequired<AAResultsWrapperPass>();
-         AU.addRequired<LoopInfoWrapperPass>();
       }
 
 #if LLVM_VERSION_MAJOR >= 13
@@ -2901,12 +2909,6 @@ llvm::PassPluginLibraryInfo getCustomSROAInfo()
                  // for the same nocapture/readonly facts CSROA needs.
                  MPM.addPass(llvm::ReversePostOrderFunctionAttrsPass());
 
-                 {
-                    FunctionPassManager FPM_IV;
-                    FPM_IV.addPass(llvm::PointerIVToIndexPass());
-                    FPM_IV.addPass(llvm::GEPChainFoldPass());
-                    MPM.addPass(llvm::createModuleToFunctionPassAdaptor(std::move(FPM_IV)));
-                 }
                  static auto BeforeOS = createOutputStream("before_CSROA.ll");
                  if(BeforeOS)
                     MPM.addPass(llvm::PrintModulePass(*BeforeOS));
@@ -2992,7 +2994,7 @@ static void loadPass(const llvm::PassManagerBuilder&, llvm::legacy::PassManagerB
 #else
    PM.add(llvm::createInstructionCombiningPass(true));
 #endif
-   // CustomSROA runs PointerIVToIndex first, which only rewrites loops that have a preheader
+   // CustomSROA runs PointerIVToIndex inside exec, which only rewrites loops that have a preheader
    PM.add(llvm::createLoopSimplifyPass());
    PM.add(new llvm::CustomSROA());
    // PM.add(new llvm::ScalarizeSingletonArrayPass());

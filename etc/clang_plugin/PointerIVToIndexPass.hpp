@@ -22,7 +22,8 @@
 #define BAMBU_POINTER_IV_TO_INDEX_PASS_HPP
 
 #include "llvm/IR/Function.h"
-#include "llvm/IR/PassManager.h"
+
+struct ArrPartCtx;
 
 namespace llvm
 {
@@ -33,16 +34,11 @@ namespace llvm
    /// index of the DataLayout index type, the way Vitis' "Eliminate pointer selection" does.
    /// CSROA can only partition accesses expressed as GEPs from the object itself: `p` is
    /// replaced by `gep T, start, idx`, and the GEPs chained on it are flattened by GEPChainFoldPass.
+   /// Only pointers rooted at a partitioned memory (isPartitionedMemory) are rewritten.
    /// Returns whether F changed.
    ///
-   /// It runs just before CSROA: through PointerIVToIndexPass with the new pass manager
-   /// (LLVM >= 13), called by CustomSROA::runOnModule with the legacy one.
-   bool runPointerIVToIndex(Function& F, LoopInfo& LI);
-
-   struct PointerIVToIndexPass : public PassInfoMixin<PointerIVToIndexPass>
-   {
-      PreservedAnalyses run(Function& F, FunctionAnalysisManager& FAM);
-   };
+   /// It is called by CustomSROA::exec once the partition schemes are diffused, so it needs their context.
+   bool runPointerIVToIndex(Function& F, LoopInfo& LI, ArrPartCtx& arrPartCtx);
 } // namespace llvm
 
 #endif // BAMBU_POINTER_IV_TO_INDEX_PASS_HPP

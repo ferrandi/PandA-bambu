@@ -20,7 +20,7 @@
  */
 /**
  * @file PointerIVToIndexPass.cpp
- * @brief Rewrite pointer induction variables as an index from their base, ahead of CSROA.
+ * @brief Rewrite pointer induction variables as an index from their base, inside CSROA.
  *
  * @author Tommaso Fellegara <tommaso.fellegara@polimi.it>
  *
@@ -34,6 +34,7 @@
 #define NDEBUG
 #endif
 
+#include "ArrPart.hpp"
 #include "PointerIVToIndexPass.hpp"
 #include "llvm/Config/llvm-config.h"
 #include "llvm/IR/Module.h"
@@ -67,7 +68,7 @@ void processPhi(Loop* L, BasicBlock* pre, BasicBlock* latch, PHINode* phi, GetEl
    idx->addIncoming(idxNext, latch);
 
    // If start is itself a GEP, the new GEP is chained on it, as are the GEPs using it:
-   // GEPChainFoldPass, which runs after this pass, flattens them onto the object.
+   // GEPChainFold, which CSROA runs right after this pass, flattens them onto the object.
    IRBuilder<> bh(&*L->getHeader()->getFirstInsertionPt());
    phi->replaceAllUsesWith(bh.CreateGEP(T, start, idx, phi->getName()));
    phi->eraseFromParent();
@@ -76,11 +77,14 @@ void processPhi(Loop* L, BasicBlock* pre, BasicBlock* latch, PHINode* phi, GetEl
       next->eraseFromParent();
    }
 }
+
 } // namespace
 
-bool llvm::runPointerIVToIndex(Function& F, LoopInfo& LI)
+bool llvm::runPointerIVToIndex(Function& F, LoopInfo& LI, ArrPartCtx& arrPartCtx)
 {
    bool changed = false;
+   const DataLayout& DL = F.getParent()->getDataLayout();
+
    for(Loop* L : LI.getLoopsInPreorder())
    {
       BasicBlock* pre = L->getLoopPreheader();
@@ -91,10 +95,14 @@ bool llvm::runPointerIVToIndex(Function& F, LoopInfo& LI)
       }
 
       SmallVector<PHINode*, 4> phis;
-      // Get pointer types phis of the header loop
+      // Pointer phis of the header walking a partitioned memory
       for(PHINode& phi : L->getHeader()->phis())
       {
-         if(phi.getType()->isPointerTy() && phi.getNumIncomingValues() == 2)
+         if(!phi.getType()->isPointerTy() || phi.getNumIncomingValues() != 2)
+         {
+            continue;
+         }
+         if(isPartitionedMemory(getUnderlyingObjectCompat(phi.getIncomingValueForBlock(pre), DL), arrPartCtx, F))
          {
             phis.push_back(&phi);
          }
@@ -115,10 +123,4 @@ bool llvm::runPointerIVToIndex(Function& F, LoopInfo& LI)
       }
    }
    return changed;
-}
-
-PreservedAnalyses PointerIVToIndexPass::run(Function& F, FunctionAnalysisManager& FAM)
-{
-   return runPointerIVToIndex(F, FAM.getResult<LoopAnalysis>(F)) ? PreservedAnalyses::none()
-                                                                  : PreservedAnalyses::all();
 }

@@ -20,19 +20,22 @@
  */
 /**
  * @file GEPChainFoldPass.cpp
- * @brief Flatten GEP chains into GEPs rooted at the object, ahead of CSROA.
+ * @brief Flatten GEP chains into GEPs rooted at the object, inside CSROA.
  *
  * @author Tommaso Fellegara <tommaso.fellegara@polimi.it>
  *
  * CSROA reads the indices of a GEP rooted at a partitioned object as per-dimension coordinates
  * and ignores any GEP chained on it.
- * This pass aims to flatten nested GEP instructions.
+ * This pass flattens a GEP instruction into the GEP it is chained on. That root can be an instruction
+ * or a constant expression: a partitioned global reaches here as `gep i32, (gep [N x i32] @g, 0, 0), %i`.
  */
 #ifndef NDEBUG
 #define NDEBUG
 #endif
 
+#include "ArrPart.hpp"
 #include "GEPChainFoldPass.hpp"
+#include <llvm/IR/DataLayout.h>
 #include "llvm/Config/llvm-config.h"
 #include "llvm/IR/Module.h"
 #include "llvm/IR/Instructions.h"
@@ -48,7 +51,7 @@ using namespace llvm;
 namespace
 {
 
-void createConcatenateGEPs(const DataLayout& DL, GetElementPtrInst* rootGep, GetElementPtrInst* nextGep)
+void createConcatenateGEPs(const DataLayout& DL, GEPOperator* rootGep, GetElementPtrInst* nextGep)
 {
    IRBuilder<> B(nextGep);
    Value* firstIdx = nextGep->indices().begin()->get();
@@ -86,7 +89,7 @@ void createConcatenateGEPs(const DataLayout& DL, GetElementPtrInst* rootGep, Get
    LLVM_DEBUG(nextGep->print(dbgs()));
 }
 
-bool lastIndexCountsElements(GetElementPtrInst* gep)
+bool lastIndexCountsElements(GEPOperator* gep)
 {
    if(gep->getNumIndices() == 1)
    {
@@ -96,39 +99,44 @@ bool lastIndexCountsElements(GetElementPtrInst* gep)
    return isa<ArrayType>(GetElementPtrInst::getIndexedType(gep->getSourceElementType(), prefix));
 }
 
-bool processGEP(const DataLayout& DL, GetElementPtrInst* rootGep, SmallVector<WeakTrackingVH, 8>& possibleDeadInsts)
+/// The type `gep` points to. Computed from the indices: GEPOperator has no getResultElementType on every
+/// supported LLVM version.
+Type* resultElementType(GEPOperator* gep)
 {
-   bool changed = false;
+   SmallVector<Value*, 4> indices(gep->idx_begin(), gep->idx_end());
+   return GetElementPtrInst::getIndexedType(gep->getSourceElementType(), indices);
+}
 
-   if (!lastIndexCountsElements(rootGep))
-      return changed;
+/// Fold nextGep into the GEP it is chained on, when that GEP addresses a partitioned memory. Driven by the
+/// chained GEP, which is always an instruction of F, rather than by the root, whose users can span the module
+/// when it is a constant expression.
+bool processGEP(const DataLayout& DL, GetElementPtrInst* nextGep, ArrPartCtx& arrPartCtx,
+                SmallVector<WeakTrackingVH, 8>& possibleDeadInsts)
+{
+   auto* rootGep = dyn_cast<GEPOperator>(nextGep->getPointerOperand());
+   if (!rootGep || !lastIndexCountsElements(rootGep) || resultElementType(rootGep) != nextGep->getSourceElementType())
+      return false;
+   if (!isPartitionedMemory(getUnderlyingObjectCompat(rootGep->getPointerOperand(), DL), arrPartCtx,
+                            *nextGep->getFunction()))
+      return false;
 
-   for (auto* user : rootGep->users())
-   {
-      auto* nextGep = dyn_cast<GetElementPtrInst>(user);
-      if (!(nextGep && rootGep->getResultElementType() == nextGep->getSourceElementType()))
-         continue;
-
-      LLVM_DEBUG({
-         dbgs() << " The following GEP can be concatenated\n";
-         dbgs() << "  ";
-         rootGep->print(dbgs());
-         dbgs() << "  ";
-         nextGep->print(dbgs());
-         dbgs() << "  =>  ";
-      });
-      createConcatenateGEPs(DL, rootGep, nextGep);
-      LLVM_DEBUG(dbgs() << "\n");
-      possibleDeadInsts.push_back(nextGep);
-      changed = true;
-   }
-
-   return changed;
+   LLVM_DEBUG({
+      dbgs() << " The following GEP can be concatenated\n";
+      dbgs() << "  ";
+      rootGep->print(dbgs());
+      dbgs() << "  ";
+      nextGep->print(dbgs());
+      dbgs() << "  =>  ";
+   });
+   createConcatenateGEPs(DL, rootGep, nextGep);
+   LLVM_DEBUG(dbgs() << "\n");
+   possibleDeadInsts.push_back(nextGep);
+   return true;
 }
 
 }
 
-bool llvm::runGEPChainFold(Function& F)
+bool llvm::runGEPChainFold(Function& F, ArrPartCtx& arrPartCtx)
 {
    LLVM_DEBUG(dbgs() << "Started Pass: GEP Chain Fold\n");
    bool changed = false;
@@ -143,7 +151,7 @@ bool llvm::runGEPChainFold(Function& F)
          auto* gep = dyn_cast<GetElementPtrInst>(&I);
          if (gep)
          {
-            changed |= processGEP(DL, gep, possibleDeadInsts);
+            changed |= processGEP(DL, gep, arrPartCtx, possibleDeadInsts);
          }
       }
    }
@@ -163,9 +171,4 @@ bool llvm::runGEPChainFold(Function& F)
 #endif
    LLVM_DEBUG(dbgs() << "Ended Pass: GEP Chain Fold\n");
    return changed;
-}
-
-PreservedAnalyses GEPChainFoldPass::run(Function& F, FunctionAnalysisManager&)
-{
-   return runGEPChainFold(F) ? PreservedAnalyses::none() : PreservedAnalyses::all();
 }

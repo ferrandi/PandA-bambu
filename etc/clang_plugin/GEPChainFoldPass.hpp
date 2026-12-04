@@ -22,7 +22,8 @@
 #define BAMBU_GEP_CHAIN_FOLD_PASS_HPP
 
 #include "llvm/IR/Function.h"
-#include "llvm/IR/PassManager.h"
+
+struct ArrPartCtx;
 
 namespace llvm
 {
@@ -30,14 +31,10 @@ namespace llvm
    /// only sees accesses expressed as GEPs from the object itself. LLVM >= 16 InstCombine no
    /// longer merges a chain when that needs a new add. Returns whether F changed.
    ///
-   /// It runs just before CSROA: through GEPChainFoldPass with the new pass manager
-   /// (LLVM >= 13), called by CustomSROA::runOnModule with the legacy one.
-   bool runGEPChainFold(Function& F);
-
-   struct GEPChainFoldPass : public PassInfoMixin<GEPChainFoldPass>
-   {
-      PreservedAnalyses run(Function& F, FunctionAnalysisManager& FAM);
-   };
+   /// Only chains rooted at a partitioned memory (isPartitionedMemory) are flattened.
+   ///
+   /// It is called by CustomSROA::exec once the partition schemes are diffused, so it needs their context.
+   bool runGEPChainFold(Function& F, ArrPartCtx& arrPartCtx);
 } // namespace llvm
 
 #endif // BAMBU_GEP_CHAIN_FOLD_PASS_HPP
