@@ -1029,6 +1029,8 @@ jobs:
       args: -c=--evaluation
       datapoints: CYCLES,PERIOD,AREA,REGISTERS,DSPS,BRAMS
     steps:
+      - name: Checkout repository
+        uses: actions/checkout@v5
       - name: Setup repository + distribution
         uses: ./.github/actions/panda-setup
         with:
@@ -1107,6 +1109,8 @@ jobs:
       args: -c=--evaluation
       datapoints: CYCLES,PERIOD,AREA,REGISTERS,DSPS,BRAMS
     steps:
+      - name: Checkout repository
+        uses: actions/checkout@v5
       - name: Setup repository + distribution
         uses: ./.github/actions/panda-setup
         with:
