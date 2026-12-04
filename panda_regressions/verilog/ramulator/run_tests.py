@@ -22,12 +22,15 @@ ROOT = HERE.parents[2]
 def shipped_ramulator(bambu_prefix):
     """Return the Ramulator 2 prefix installed with Bambu (PANDA_BUILD_RAMULATOR), if any."""
     prefix = Path(bambu_prefix)
-    # Same order as the MDPI Makefile and find-shipped-ramulator.sh: each pattern
-    # sorted on its own, byte-wise.
+    # Same order and rule as the MDPI Makefile and find-shipped-ramulator.sh: each
+    # pattern sorted on its own, byte-wise; the first prefix with both the headers
+    # and the library.
     candidates = [*sorted(prefix.glob("lib*/panda/ramulator"), key=str),
                   *sorted(prefix.glob("lib/*/panda/ramulator"), key=str)]
     return next((path.resolve() for path in candidates
-                 if (path / "include/ramulator/base/config.h").is_file()), None)
+                 if (path / "include/ramulator/base/config.h").is_file() and
+                 ((path / "lib/libramulator.so").is_file() or (path / "lib64/libramulator.so").is_file() or
+                  any(path.glob("lib/*/libramulator.so")))), None)
 
 
 def execute(command, directory, env=None, timeout=180):
@@ -354,9 +357,10 @@ def main():
                 results.append((name, time.monotonic()-start, error, case_dir))
     if not args.contract_only and (directory / 'mdpi.o').exists():
         # A narrow AXI beat (4 bytes, ARSIZE=2) on the same 512-bit bus touches
-        # one 32-byte HBM transaction; a full-width request would take two.
-        for axi, narrow in ((0, 0), (1, 0), (1, 1)):
-            name = f'wide-transport-{axi}' + ('-narrow' if narrow else '')
+        # one 32-byte HBM transaction; a full-width request would take two. The
+        # unaligned case starts one byte before a 32-byte boundary.
+        for axi, narrow in ((0, 0), (1, 0), (1, 1), (1, 2)):
+            name = f'wide-transport-{axi}' + ('', '-narrow', '-unaligned')[narrow]
             native = '[MDPI-NATIVE] ID=0,READS=1,WRITES=1' if narrow else '[MDPI-NATIVE] ID=0,READS=2,WRITES=2'
             case_dir = directory / name
             case_dir.mkdir()

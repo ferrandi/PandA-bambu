@@ -104,6 +104,10 @@ The resolver lowers the status, and keeps the given delays as estimates, when:
   correction counts as a change. Rewriting a value with a numerically equal one
   (`12.5` and `12.50`, or a correction on a disabled switch) keeps the status.
 
+The last two rules lower only a status the overlay leaves `calibrated`: a probe
+that declares its own lower status (`not_validated`, `experimental` or `draft`)
+keeps it.
+
 ### Overlay rules
 
 A probe XML is merged into the selected record: attributes replace the record's,
@@ -141,7 +145,9 @@ femtosecond phase accumulator, so no `clock_ratio` pairing is needed.
 Requests reach Ramulator in native transactions of the memory's transaction
 size (for example 32 bytes for HBM2 on the U55C); a request that crosses a
 native boundary is split. The AXI model sends only the bytes each beat carries:
-a read beat requests `2^ARSIZE` bytes at its address (aligned down to that size)
-and returns them in their AXI byte lanes; a write beat sends each contiguous
-run of `WSTRB` bytes. A 4-byte beat on a 512-bit bus therefore costs one native
-transaction, not a full-width access.
+a read beat requests the bytes from its address to the next `2^ARSIZE`
+boundary (all `2^ARSIZE` bytes when the address is aligned, fewer for an
+unaligned first beat) and returns them in their AXI byte lanes; a write beat
+sends each contiguous run of `WSTRB` bytes. A 4-byte beat on a 512-bit bus
+therefore costs one native transaction, not a full-width access, and an
+unaligned beat never reads bytes outside its own lanes.

@@ -310,7 +310,11 @@ void read_record(const fs::path& path, pugi::xml_document& result, bool overlay)
       // a delay or HBM correction with a numerically equal value changes nothing.
       const bool changed_delays =
           status != "calibrated" && previous_delays != effective_delays(result.document_element());
-      if(was_calibrated && ((changed_overrides && status != "calibrated") || changed_delays))
+      // Lower only a status the overlay left calibrated: an explicit lower
+      // status from the probe (not_validated, experimental, draft) stands.
+      const bool still_calibrated =
+          std::string(result.document_element().attribute("status").value()) == "calibrated";
+      if(was_calibrated && still_calibrated && ((changed_overrides && status != "calibrated") || changed_delays))
       {
          result.document_element().attribute("status") = "experimental";
          auto provenance = result.document_element().child("provenance");

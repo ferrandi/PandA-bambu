@@ -20,12 +20,15 @@ ROOT = HERE.parents[2]
 def shipped_ramulator(bambu_prefix):
     """Return the Ramulator 2 prefix installed with Bambu (PANDA_BUILD_RAMULATOR), if any."""
     prefix = Path(bambu_prefix)
-    # Same order as the MDPI Makefile and find-shipped-ramulator.sh: each pattern
-    # sorted on its own, byte-wise.
+    # Same order and rule as the MDPI Makefile and find-shipped-ramulator.sh: each
+    # pattern sorted on its own, byte-wise; the first prefix with both the headers
+    # and the library.
     candidates = [*sorted(prefix.glob('lib*/panda/ramulator'), key=str),
                   *sorted(prefix.glob('lib/*/panda/ramulator'), key=str)]
     return next((path.resolve() for path in candidates
-                 if (path / 'include/ramulator/base/config.h').is_file()), None)
+                 if (path / 'include/ramulator/base/config.h').is_file() and
+                 ((path / 'lib/libramulator.so').is_file() or (path / 'lib64/libramulator.so').is_file() or
+                  any(path.glob('lib/*/libramulator.so')))), None)
 
 
 def main():

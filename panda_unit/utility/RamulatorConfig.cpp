@@ -379,6 +379,17 @@ int main(int argc, char** argv) try
          throw std::runtime_error(std::string("Numerically equal delay lost its calibration: ") + overlay);
       ++checks;
    }
+   // A probe that lowers the status itself keeps it: the delay change must not
+   // turn not_validated into experimental.
+   in.imports = {write("not-validated-delay.xml",
+                       R"(<ramulator_configuration schema_version="1" status="not_validated">)"
+                       R"(<delay_ns read_forward="80"/></ramulator_configuration>)")};
+   const auto not_validated_delay = resolve_ramulator_config(in);
+   if(not_validated_delay.status != "not_validated" || not_validated_delay.cycles[0] != 8 ||
+      report_status() != "not_validated/not_validated")
+      throw std::runtime_error("Delay overlay replaced an explicit not_validated status: " +
+                               not_validated_delay.status + " " + report_status());
+   ++checks;
    in.imports = {write("qualified-delay.xml", R"(<ramulator_configuration schema_version="1" status="calibrated">)"
                                               "<ramulator_model sha256=\"" +
                                                   baseline_hash +
