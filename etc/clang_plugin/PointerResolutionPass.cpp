@@ -22,10 +22,9 @@
  * @author Tommaso Fellegara <tommaso.fellegara@polimi.it>
  *
  */
-// #ifndef NDEBUG
-// #define NDEBUG
-// #endif
-// #undef NDEBUG
+#ifndef NDEBUG
+#define NDEBUG
+#endif
 #include "PointerResolutionPass.hpp"
 #include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/SmallVector.h"
@@ -589,15 +588,14 @@ namespace llvm
    bool PointerResolutionPass::exec(Module& M, llvm::function_ref<llvm::AAResults&(llvm::Function&)> GetAA)
    {
       LLVM_DEBUG(dbgs() << "Started Pass: POINTER RESOLUTION\n");
-      printModuleOnFile(M, outdirNameCmd + "/before_pointer_resolution.ll");
-      // M.print(dbgs(), nullptr);
+      LLVM_DEBUG(printModuleOnFile(M, outdirNameCmd + "/before_pointer_resolution.ll"));
       bool changed = false;
 
       changed |= runOnSelectPointers(M, GetAA);
       LLVM_DEBUG(dbgs() << "[PTR_RES] Ending run on select\n");
       changed |= runOnSwitchPointers(M);
 
-      printModuleOnFile(M, outdirNameCmd + "/after_pointer_resolution.ll");
+      LLVM_DEBUG(printModuleOnFile(M, outdirNameCmd + "/after_pointer_resolution.ll"));
       assert(!llvm::verifyModule(M, &llvm::errs()));
       LLVM_DEBUG(dbgs() << "Ended Pass: POINTER RESOLUTION\n");
       return changed;
