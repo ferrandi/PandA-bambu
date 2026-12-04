@@ -169,6 +169,8 @@ namespace llvm
          Function* F;
          std::map<std::string, BundleInfo> bundle_count;
          std::vector<pugi::xml_node> parameters;
+         // Why the architecture.xml entry does not match the IR signature, empty when it does.
+         std::string mismatch;
       };
 
       // Same roots as topfname: every dataflow top or module, but the top functions themselves.
@@ -181,7 +183,7 @@ namespace llvm
          if(is_dataflow && F && !F->isDeclaration() && !isTop(*F) &&
             !llvm::any_of(dataflow_functions, [&](const FunctionInfo& info) { return info.F == F; }))
          {
-            FunctionInfo f_info = {F, std::map<std::string, BundleInfo>(), std::vector<pugi::xml_node>()};
+            FunctionInfo f_info = {F, std::map<std::string, BundleInfo>(), std::vector<pugi::xml_node>(), ""};
 
             for(auto bundle : f.child("bundles").children("bundle"))
             {
@@ -191,9 +193,11 @@ namespace llvm
             const auto xml_params = f.child("parameters").children("parameter");
             const auto n_params = static_cast<unsigned>(std::distance(xml_params.begin(), xml_params.end()));
 
+            // Checked only if the module loses an argument: the IR signature can legitimately differ from the
+            // source one (a struct passed by value), and that is diagnosed later by the frontend.
             if(n_params != F->arg_size())
-               REPORT_FATAL_ERROR_WITH_REPORT(Twine(F->getName()) +
-                                              ": architecture.xml does not match the IR signature");
+               f_info.mismatch = "it lists " + std::to_string(n_params) + " parameters, the function has " +
+                                 std::to_string(F->arg_size()) + " arguments in the IR";
 
             f_info.parameters.resize(n_params);
 
@@ -202,8 +206,12 @@ namespace llvm
                const auto index = param.attribute("index").as_uint(n_params);
 
                if(index >= n_params || !f_info.parameters[index].empty())
-                  REPORT_FATAL_ERROR_WITH_REPORT(Twine(F->getName()) +
-                                                 ": invalid parameter index in architecture.xml");
+               {
+                  if(f_info.mismatch.empty())
+                     f_info.mismatch = "parameter index '" + std::string(param.attribute("index").value()) +
+                                       "' is missing, out of range or repeated";
+                  break;
+               }
 
                f_info.bundle_count[param.attribute("bundle").value()].usage_count++;
                f_info.parameters[index] = param;
@@ -245,6 +253,7 @@ namespace llvm
 
             SmallVector<Type*, 8> params;
             SmallVector<unsigned, 8> removed_args;
+            SmallVector<Constant*, 8> removed_values;
 
             for(auto& arg : F->args())
             {
@@ -262,11 +271,29 @@ namespace llvm
                   params.push_back(arg.getType());
                   continue;
                }
+
+               removed_args.push_back(arg_i);
+               removed_values.push_back(C);
+            }
+
+            if(removed_args.empty())
+               continue;
+
+            // A wrong architecture.xml is a user error, so no crash report.
+            if(!f_info.mismatch.empty())
+               report_fatal_error(Twine("cannot remove the constant arguments of dataflow module '") +
+                                      getDemangled(F->getName().str()) + "': its entry in architecture.xml does not " +
+                                      "match the function, " + f_info.mismatch,
+                                  false);
+
+            for(unsigned j = 0; j < removed_args.size(); ++j)
+            {
+               const auto arg_i = removed_args[j];
+               auto* C = removed_values[j];
                LLVM_DEBUG(dbgs() << "[DFConstArgProp] Argument " << arg_i << " of dataflow module " << F->getName()
                                  << " propagated: " << *C << "\n");
 
-               arg.replaceAllUsesWith(C);
-               removed_args.push_back(arg_i);
+               F->getArg(arg_i)->replaceAllUsesWith(C);
 
                auto param_node = f_info.parameters[arg_i];
                const std::string bundle_name = param_node.attribute("bundle").value();
@@ -284,19 +311,17 @@ namespace llvm
                   LLVM_DEBUG(dbgs() << "[DFConstArgProp] Bundle " << bundle_name << " of dataflow module "
                                     << F->getName() << " removed: no parameter uses it\n");
                }
-
-               changed_any = true;
             }
 
-            if(removed_args.empty())
-            {
-               continue;
-            }
+            changed_any = true;
 
             // New function without the propagated arguments. Until F is erased the name is taken, so LLVM gives
             // NewF a temporary unique name; NewF takes the name of F below.
             FunctionType* FTy = FunctionType::get(F->getReturnType(), params, F->isVarArg());
-            Function* NewF = Function::Create(FTy, F->getLinkage(), F->getName(), M);
+            Function* NewF = Function::Create(FTy, F->getLinkage(), F->getAddressSpace(), F->getName());
+
+            // Right before F, as DeadArgumentElimination does, so the order of the functions does not change.
+            M.getFunctionList().insert(F->getIterator(), NewF);
 
             // Every argument of F must be in VMap: the kept ones go to the new arguments, the removed ones (which
             // no longer have uses) to poison.
@@ -373,6 +398,7 @@ namespace llvm
                    AttributeList::get(M.getContext(), PAL.getFnAttributes(), PAL.getRetAttributes(), arg_attrs));
 #endif
                NewCB->setDebugLoc(CB->getDebugLoc());
+               NewCB->copyMetadata(*CB, {LLVMContext::MD_prof, LLVMContext::MD_dbg});
                NewCB->takeName(CB);
                CB->replaceAllUsesWith(NewCB);
                CB->eraseFromParent();

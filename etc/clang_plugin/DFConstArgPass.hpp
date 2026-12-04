@@ -52,8 +52,9 @@ namespace llvm
    /// The entry of the module in architecture.xml is updated in the same pass, so that it matches the new signature
    /// whatever the order of the plugins: the parameters of the removed arguments are dropped, with their bundles
    /// once no parameter uses them (global bundles are kept), the others are renumbered, and the kept arguments get
-   /// bambu.orig_index (and bambu.orig_name when missing) for the new positions. An entry that does not match the
-   /// LLVM signature (parameter count or indices) is a fatal error.
+   /// bambu.orig_index (and bambu.orig_name when missing) for the new positions. A module that loses an argument
+   /// must have an entry matching its LLVM signature (parameter count and indices), otherwise it is a fatal error.
+   /// The modules that keep all their arguments are not checked.
    struct DFConstArgPass : public PassInfoMixin<DFConstArgPass>
    {
       /// topFnNames: comma separated top functions, which are never rewritten.
