@@ -16,7 +16,11 @@ inputs:
     required: false
     default: ""
   ccache:
-    description: Compile Verilator testbenches through ccache when the runner has it
+    description: >-
+      Set OBJCACHE=ccache for Verilator testbench builds when the runner has ccache.
+      "false" only skips this setting: a cache that the runner already applies
+      (Verilator's own OBJCACHE default or a ccache wrapper in PATH) stays active,
+      so it does not give uncached build times.
     required: false
     default: "true"
 runs:
@@ -58,7 +62,6 @@ runs:
           {
             echo "OBJCACHE=ccache"
             echo "CCACHE_BASEDIR=${GITHUB_WORKSPACE}"
-            echo "CCACHE_NOHASHDIR=1"
           } >> "$GITHUB_ENV"
           echo "Verilator builds use $(ccache --version | head -n 1); host cache statistics so far:"
           ccache -s || true
