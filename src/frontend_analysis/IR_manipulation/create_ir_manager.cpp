@@ -217,6 +217,21 @@ DesignFlowStep_Status create_ir_manager::Exec()
                           debug_level);
    }
 
+   /// The frontend may rewrite the architecture file (e.g., after array partitioning): the copy in the temporary
+   /// directory is always the one to use, never the user-supplied original
+   const auto arch_filename =
+       parameters->getOption<std::filesystem::path>(OPT_output_temporary_directory) / "architecture.xml";
+   if(parameters->isOption(OPT_architecture_xml))
+   {
+      std::error_code ec;
+      std::filesystem::copy_file(parameters->getOption<std::filesystem::path>(OPT_architecture_xml), arch_filename, ec);
+      // This should NEVER be true since output_temporary_directory is deleted at the beginning of each run
+      if(ec)
+      {
+         THROW_ERROR("architecture.xml is already present in " + arch_filename.string());
+      }
+   }
+
    if(parameters->getOption<Parameters_FileFormat>(OPT_input_format) == Parameters_FileFormat::FF_RAW)
    {
       if(output_level >= OUTPUT_LEVEL_MINIMUM)
@@ -259,21 +274,6 @@ DesignFlowStep_Status create_ir_manager::Exec()
       CompilerWrapper compiler_wrapper(parameters,
                                        parameters->getOption<CompilerWrapper_CompilerTarget>(OPT_default_compiler));
       const auto cost_table = createCostTable();
-      if(parameters->isOption(OPT_architecture_xml))
-      {
-         const auto arch_file = parameters->getOption<std::filesystem::path>(OPT_architecture_xml);
-         const auto dest_arch_file =
-             parameters->getOption<std::filesystem::path>(OPT_output_temporary_directory) / "architecture.xml";
-
-         std::error_code ec;
-         std::filesystem::copy_file(arch_file, dest_arch_file, ec);
-         // This should NEVER be true since output_temporary_directory is deleted at the beginning of each run
-         if(ec)
-         {
-            THROW_ERROR("architecture.xml is already present in " + dest_arch_file.string());
-         }
-      }
-
       compiler_wrapper.FillIRManager(TM, AppM->input_files, cost_table);
 
       if(debug_level >= DEBUG_LEVEL_PEDANTIC)
@@ -289,11 +289,7 @@ DesignFlowStep_Status create_ir_manager::Exec()
 
    const auto HLSMgr = GetPointer<HLS_manager>(AppM);
    THROW_ASSERT(HLSMgr, "");
-   const auto arch_filename =
-       parameters->isOption(OPT_architecture_xml) ?
-           parameters->getOption<std::string>(OPT_architecture_xml) :
-           (parameters->getOption<std::string>(OPT_output_temporary_directory) + "/architecture.xml");
-   HLSMgr->module_arch = refcount<ModuleArchitecture>(new ModuleArchitecture(arch_filename));
+   HLSMgr->module_arch = refcount<ModuleArchitecture>(new ModuleArchitecture(arch_filename.string()));
 
    for(auto& [symbol, arch] : *HLSMgr->module_arch)
    {
