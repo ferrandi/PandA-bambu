@@ -240,6 +240,14 @@ namespace llvm
          if(is_dataflow && F && !F->isDeclaration() && !isTop(*F) &&
             !llvm::any_of(dataflow_functions, [&](const FunctionInfo& info) { return info.F == F; }))
          {
+            // In a file compiled on its own and linked afterwards, the calls of the other files are not visible:
+            // they would keep the old signature. Only a module with local linkage has all its calls here.
+            if(partialModule && !F->hasLocalLinkage())
+            {
+               LLVM_DEBUG(dbgs() << "[DFConstArgProp] Dataflow module " << F->getName()
+                                 << " skipped: it can be called from the other files linked with this one\n");
+               continue;
+            }
             FunctionInfo f_info = {F, std::map<std::string, BundleInfo>(), std::vector<pugi::xml_node>(), ""};
 
             for(auto bundle : f.child("bundles").children("bundle"))

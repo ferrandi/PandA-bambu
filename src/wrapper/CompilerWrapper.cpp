@@ -196,6 +196,7 @@ enum CompilerMode : int64_t
    CM_OPT_OPENMP = 1LL << 12,             // Enable OpenMP plugin
    CM_OPT_ALL = 31LL << 7,                // Enable backend HLS optimization plugins
    CM_LTO_FLAG = 1LL << 16,               // Enable LTO optimization flags
+   CM_PARTIAL_MODULE = 1LL << 17,         // The file is linked with other files after its compilation
    CM_COMPILER_STD = 1LL << 24,           // Use default compiler
    CM_COMPILER_OPT = 1LL << 25,           // Use compiler optimizer
    CM_COMPILER_LTO = 1LL << 26,           // Use compiler linker
@@ -703,6 +704,10 @@ void CompilerWrapper::CompileFile(std::string& input_filename, const std::string
       {
          append_arg("-panda-lock-csroa");
       }
+      if(cm & CM_PARTIAL_MODULE)
+      {
+         append_arg("-panda-csroa-partial-module");
+      }
       load_and_run_plugin(COMPILER_CUSTOMSROA_PLUGIN);
    }
    if(cm & CM_OPT_EXPANDMEMOPS)
@@ -877,7 +882,11 @@ void CompilerWrapper::FillIRManager(const ir_managerRef TM, std::vector<std::str
       {
          flags |= CM_LTO_FLAG;
       }
-      else
+      if(multi_source)
+      {
+         flags |= CM_PARTIAL_MODULE;
+      }
+      if(!enable_LTO)
       {
          flags |= CM_OPT_ALL;
       }
