@@ -27,3 +27,6 @@ csroa_decayed_2d_call.cpp -DNP=2 --benchmark-name=csroa_decayed_2d_call_np2 --to
 csroa_mixed_params_call.cpp --benchmark-name=csroa_mixed_params_call --top-fname=top --generate-tb=BENCHMARKS_ROOT/csroa_mixed_params_call_tb.cpp
 csroa_pointer_iv_callee.cpp --benchmark-name=csroa_pointer_iv_callee --top-fname=top --generate-tb=BENCHMARKS_ROOT/csroa_pointer_iv_callee_tb.cpp
 csroa_pointer_iv_mixed.cpp --benchmark-name=csroa_pointer_iv_mixed --top-fname=top --generate-tb=BENCHMARKS_ROOT/csroa_pointer_iv_mixed_tb.cpp
+csroa_bank_param_alias.cpp --benchmark-name=csroa_bank_param_alias --top-fname=top --generate-tb=BENCHMARKS_ROOT/csroa_bank_param_alias_tb.cpp
+csroa_elem_ptr_block.cpp --benchmark-name=csroa_elem_ptr_block --top-fname=top --generate-tb=BENCHMARKS_ROOT/csroa_elem_ptr_block_tb.cpp
+csroa_elem_ptr_row.cpp --benchmark-name=csroa_elem_ptr_row --top-fname=top --generate-tb=BENCHMARKS_ROOT/csroa_elem_ptr_row_tb.cpp

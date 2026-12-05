@@ -9,7 +9,7 @@
 #ifndef __SYNTHESIS__
 model_default_t b2[1];
 #else
-model_default_t b2[1] = {0.0000000000};
+model_default_t b2[1] = {0.3125000000};
 
 #endif
 
