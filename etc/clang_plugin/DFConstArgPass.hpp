@@ -55,6 +55,8 @@ namespace llvm
    /// bambu.orig_index (and bambu.orig_name when missing) for the new positions. A module that loses an argument
    /// must have an entry matching its LLVM signature (parameter count and indices), otherwise it is a fatal error.
    /// The modules that keep all their arguments are not checked.
+   /// The signature is kept when it cannot change safely: a module called recursively, or a musttail call to the
+   /// module or inside it.
    struct DFConstArgPass : public PassInfoMixin<DFConstArgPass>
    {
       /// topFnNames: comma separated top functions, which are never rewritten.
