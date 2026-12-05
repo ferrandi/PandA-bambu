@@ -158,8 +158,9 @@ function(_panda_collect_clang_flags ver out_cxx out_ld out_libdir out_defs out_l
    set(${out_llvmconfig} "${_llvmconfig_exe}" PARENT_SCOPE)
 endfunction()
 
-# Explicit target for CI and developers; controls do not add LLVM executables to ALL.
+# Explicit targets for CI and developers; controls do not add LLVM executables to ALL.
 add_custom_target(ac_channel_tests)
+add_custom_target(frontend_pass_tests)
 
 function(_panda_add_clang_plugins ver)
    if(NOT PANDA_CLANG${ver}_FOUND)
@@ -329,6 +330,33 @@ function(_panda_add_clang_plugins ver)
                COMMAND ${_ac_channel_control}_clang${ver}_test ${_ac_channel_test_args})
             set_tests_properties(${_ac_channel_control}_clang${ver} PROPERTIES
                LABELS "frontend;ac_channel;clang-${ver}")
+         endforeach()
+
+         # Drivers that run one plugin pass on IR they carry and check the verifier accepts the
+         # result: the pass source is compiled into the driver. Source: test_<name>.cpp.
+         set(_frontend_pass_controls
+            unreachable_default_to_last_case:${_unreachable_default_src}
+         )
+         foreach(_control_spec IN LISTS _frontend_pass_controls)
+            string(REPLACE ":" ";" _control_spec "${_control_spec}")
+            list(GET _control_spec 0 _control)
+            list(GET _control_spec 1 _control_pass_src)
+            set(_control_tgt ${_control}_clang${ver}_test)
+            add_executable(${_control_tgt} EXCLUDE_FROM_ALL "${_src_base}/test_${_control}.cpp" "${_control_pass_src}")
+            add_dependencies(frontend_pass_tests ${_control_tgt})
+            set_target_properties(${_control_tgt} PROPERTIES
+               CXX_STANDARD 17
+               CXX_STANDARD_REQUIRED ON)
+            target_include_directories(${_control_tgt} PRIVATE
+               ${_panda_plugin_common_includes}
+               ${_panda_plugin_buddy_includes})
+            target_compile_options(${_control_tgt} PRIVATE
+               ${_clang_cxxflags} ${_plugin_std_override} ${_clang_defs})
+            target_link_options(${_control_tgt} PRIVATE ${_clang_ldflags})
+            target_link_libraries(${_control_tgt} PRIVATE ${_channel_seam_test_libs})
+            add_test(NAME ${_control}_clang${ver} COMMAND ${_control_tgt})
+            set_tests_properties(${_control}_clang${ver} PROPERTIES
+               LABELS "frontend;frontend_passes;clang-${ver}")
          endforeach()
       else()
          message(STATUS "clang-${ver}: LLVM test libraries unavailable; skipping ac_channel controls")
