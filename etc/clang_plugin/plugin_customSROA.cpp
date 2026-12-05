@@ -113,6 +113,7 @@
 #include <llvm/IR/DataLayout.h>
 #include <llvm/IR/Dominators.h>
 #include <llvm/IR/GetElementPtrTypeIterator.h>
+#include <llvm/IR/IntrinsicInst.h>
 #include <map>
 #include <memory>
 #include <numeric>
@@ -1918,7 +1919,7 @@ namespace
                   return false;
                }
             }
-            else if(isa<BitCastOperator>(user) || isa<AddrSpaceCastOperator>(user))
+            else if(isa<BitCastOperator>(user) || Operator::getOpcode(user) == Instruction::AddrSpaceCast)
             {
                if(!walk(user, offset, SE, out))
                {
