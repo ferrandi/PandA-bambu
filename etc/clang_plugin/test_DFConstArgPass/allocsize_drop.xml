@@ -1,0 +1,13 @@
+<?xml version="1.0"?>
+<module>
+  <function symbol="stage" dataflow_module="1">
+    <bundles>
+      <bundle name="n" mode="default"/>
+      <bundle name="x" mode="default"/>
+    </bundles>
+    <parameters>
+      <parameter index="0" port="n" name="n" bundle="n"/>
+      <parameter index="1" port="x" name="x" bundle="x"/>
+    </parameters>
+  </function>
+</module>

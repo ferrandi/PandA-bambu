@@ -2960,6 +2960,12 @@ llvm::PassPluginLibraryInfo getCustomSROAInfo()
                     MPM.addPass(llvm::ScalarizeSingletonBanksPass());
                     return true;
                  }
+                 // DFConstArgPass alone, for the IR cases in etc/clang_plugin/test_DFConstArgPass.
+                 if(Name == "dfConstArg")
+                 {
+                    MPM.addPass(llvm::DFConstArgPass(topFunctionName_CSROA, pandaTempPath));
+                    return true;
+                 }
                  return false;
               });
               PB.registerPipelineEarlySimplificationEPCallback([&](llvm::ModulePassManager& MPM,

@@ -526,6 +526,23 @@ if(BUILD_TESTING AND TARGET clang_plugin_19_opt_openmp AND PANDA_CLANG19_EXE AND
    set_tests_properties(openmp_parallel_passes PROPERTIES LABELS "frontend;openmp" TIMEOUT 180)
 endif()
 
+# DFConstArgPass run alone on small IR cases, one test per case and LLVM version (the pass needs LLVM >= 13).
+file(GLOB _dfconstarg_cases CONFIGURE_DEPENDS "${CMAKE_SOURCE_DIR}/etc/clang_plugin/test_DFConstArgPass/*.ll")
+foreach(_ver RANGE 13 30)
+   if(BUILD_TESTING AND TARGET clang_plugin_${_ver}_opt_customsroa AND PANDA_CLANG${_ver}_LLVMOPT)
+      foreach(_case IN LISTS _dfconstarg_cases)
+         get_filename_component(_case_name "${_case}" NAME_WE)
+         add_test(NAME dfconstarg_${_case_name}_clang${_ver}
+            COMMAND "${CMAKE_COMMAND}" "-DOPT=${PANDA_CLANG${_ver}_LLVMOPT}"
+                    "-DPLUGIN=$<TARGET_FILE:clang_plugin_${_ver}_opt_customsroa>" "-DCASE=${_case}"
+                    "-DWORK=${CMAKE_BINARY_DIR}/dfconstarg_tests/clang${_ver}/${_case_name}"
+                    -P "${CMAKE_SOURCE_DIR}/etc/clang_plugin/test_DFConstArgPass/run_case.cmake")
+         set_tests_properties(dfconstarg_${_case_name}_clang${_ver} PROPERTIES
+            LABELS "frontend;dfconstarg;clang-${_ver}" TIMEOUT 60)
+      endforeach()
+   endif()
+endforeach()
+
 if(BUILD_TESTING AND TARGET clang_plugin_16_opt_openmp AND PANDA_CLANG16_EXE AND PANDA_CLANG16_CLANGPP
    AND PANDA_CLANG16_LLVMLINK AND PANDA_CLANG16_LLVMOPT)
    add_test(NAME openmp_reduction_16
