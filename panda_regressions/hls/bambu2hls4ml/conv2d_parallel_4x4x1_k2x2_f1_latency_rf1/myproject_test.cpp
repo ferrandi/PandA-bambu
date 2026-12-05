@@ -28,9 +28,14 @@ size_t trace_type_size = sizeof(double);
 int main(int argc, char **argv) {
 
     // load input data from text file
-    std::ifstream fin("tb_data/tb_input_features.dat");
+    // bambu's --file-input-data copies the files next to the testbench, without tb_data/
+    std::ifstream fin("tb_input_features.dat");
+    if (!fin.is_open())
+        fin.open("tb_data/tb_input_features.dat");
     // load predictions from text file
-    std::ifstream fpr("tb_data/tb_output_predictions.dat");
+    std::ifstream fpr("tb_output_predictions.dat");
+    if (!fpr.is_open())
+        fpr.open("tb_data/tb_output_predictions.dat");
 
 #ifdef RTL_SIM
     std::string RESULTS_LOG = "tb_data/rtl_cosim_results.log";
@@ -94,27 +99,9 @@ int main(int argc, char **argv) {
         fin.close();
         fpr.close();
     } else {
-        std::cout << "INFO: Unable to open input/predictions file, using default input." << std::endl;
-        const unsigned NUM_TEST_SAMPLES = 5;
-        for (unsigned i = 0; i < NUM_TEST_SAMPLES; i++) {
-            // hls-fpga-machine-learning insert zero
-            input_t input_1[4*4*1];
-            nnet::fill_zero<input_t, 4*4*1>(input_1);
-            result_t layer2_out[3*3*1];
-
-            // hls-fpga-machine-learning insert top-level-function
-#ifdef  __BAMBU__
-            m_param_alloc(0, sizeof(input_1));
-            m_param_alloc(1, sizeof(layer2_out));
-#endif
-            myproject(input_1,layer2_out);
-
-            // hls-fpga-machine-learning insert output
-            nnet::print_result<result_t, 3*3*1>(layer2_out, std::cout, true);
-
-            // hls-fpga-machine-learning insert tb-output
-            nnet::print_result<result_t, 3*3*1>(layer2_out, fout);
-        }
+        // all-zero images would hide any pixel or output swap: the data files are required
+        std::cout << "ERROR: Unable to open input/predictions file." << std::endl;
+        return 1;
     }
 
     fout.close();

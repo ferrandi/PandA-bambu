@@ -103,13 +103,19 @@
 #include "llvm/IR/IRBuilder.h"
 #include "llvm/IR/Instructions.h"
 #include "llvm/IR/Verifier.h"
+#include <limits>
 #include <llvm/Analysis/AssumptionCache.h>
 #include <llvm/Analysis/LoopInfo.h>
 #include <llvm/Analysis/ScalarEvolution.h>
 #include <llvm/Analysis/ScalarEvolutionExpressions.h>
 #include <llvm/Analysis/TargetLibraryInfo.h>
+#include <llvm/IR/ConstantRange.h>
+#include <llvm/IR/DataLayout.h>
 #include <llvm/IR/Dominators.h>
+#include <llvm/IR/GetElementPtrTypeIterator.h>
+#include <llvm/IR/IntrinsicInst.h>
 #include <map>
+#include <memory>
 #include <numeric>
 #include <optional>
 #include <set>
@@ -1146,9 +1152,8 @@ namespace
          }
       }
 
-    private:
-      /// Everything scalar evolution needs, owned so it dies with this object. The declaration
-      /// order is the construction order the constructors below require.
+      /// Everything scalar evolution needs (ParamReach builds these too), owned so it dies with this object. The
+      /// declaration order is the construction order the constructors below require.
       struct FunctionAnalyses
       {
          DominatorTree DT;
@@ -1163,6 +1168,7 @@ namespace
          }
       };
 
+    private:
       template <typename PartInfoT>
       const std::vector<uint64_t>* analyseOne(GEPOperator* rootGep, PartInfoT& partInfo, ScalarEvolution& SE)
       {
@@ -1801,6 +1807,352 @@ namespace
       return ptr;
    }
 
+   // --- element operands narrowed to one bank -------------------------------------------------
+   //
+   // A parameter that is not partitioned receives a pointer into one bank: the bank holding the
+   // element the operand addresses. Through it the callee sees the bank's layout, not the object's:
+   // e[1] is the next cell of the bank, which under a cyclic scheme is not the next element of the
+   // object. The narrowing is kept only when every byte the callee reaches through the parameter is
+   // laid out alike in the object and in that bank, and reported otherwise.
+
+   /// Byte offsets [lo, hi) relative to a pointer; empty when lo >= hi.
+   struct ByteRange
+   {
+      int64_t lo = std::numeric_limits<int64_t>::max();
+      int64_t hi = std::numeric_limits<int64_t>::min();
+
+      bool empty() const
+      {
+         return lo >= hi;
+      }
+
+      void add(int64_t l, int64_t h)
+      {
+         lo = std::min(lo, l);
+         hi = std::max(hi, h);
+      }
+   };
+
+   /// The bytes a function reaches through a pointer parameter, following the pointer through GEPs,
+   /// casts and direct calls. GEP indices are bounded with scalar evolution, so a loop walking the
+   /// pointer has a finite range once its trip count is known. Anything else the pointer meets (a
+   /// phi, a select, a store of the pointer itself, a return, an indirect call, a function whose
+   /// body is not in the module) makes the reach unknown.
+   class ParamReach
+   {
+      static constexpr unsigned maxCallDepth = 16;
+
+      const DataLayout& DL;
+      std::map<Function*, std::unique_ptr<BankOracle::FunctionAnalyses>> analyses;
+      SmallVector<const Argument*, 8> active;
+
+      ScalarEvolution& scevOf(Function& f)
+      {
+         auto& slot = analyses[&f];
+         if(!slot)
+         {
+            slot = std::make_unique<BankOracle::FunctionAnalyses>(f);
+         }
+         return slot->SE;
+      }
+
+      static bool bounded(const ConstantRange& r)
+      {
+         return !r.isFullSet() && !r.isEmptySet() && !r.isSignWrappedSet();
+      }
+
+      static void addAccess(const ConstantRange& offset, uint64_t size, ByteRange& out)
+      {
+         out.add(offset.getSignedMin().getSExtValue(),
+                 offset.getSignedMax().getSExtValue() + static_cast<int64_t>(size));
+      }
+
+      /// `offset` plus what `gep` adds to its pointer operand.
+      bool addGepOffset(GEPOperator* gep, ScalarEvolution& SE, ConstantRange& offset)
+      {
+         for(auto it = gep_type_begin(gep), end = gep_type_end(gep); it != end; ++it)
+         {
+            Value* idx = it.getOperand();
+            if(StructType* st = it.getStructTypeOrNull())
+            {
+               const auto field = static_cast<unsigned>(cast<ConstantInt>(idx)->getZExtValue());
+               const auto fieldOffset = static_cast<uint64_t>(DL.getStructLayout(st)->getElementOffset(field));
+               offset = offset.add(ConstantRange(APInt(64, fieldOffset)));
+               continue;
+            }
+            ConstantRange idxRange(64, true);
+            if(auto* constIdx = dyn_cast<ConstantInt>(idx))
+            {
+               idxRange = ConstantRange(constIdx->getValue().sextOrTrunc(64));
+            }
+            else if(SE.isSCEVable(idx->getType()))
+            {
+               idxRange = SE.getSignedRange(SE.getSCEV(idx)).sextOrTrunc(64);
+            }
+            if(!bounded(idxRange))
+            {
+               return false;
+            }
+            const auto stride = static_cast<uint64_t>(DL.getTypeAllocSize(it.getIndexedType()));
+            offset = offset.add(idxRange.multiply(ConstantRange(APInt(64, stride))));
+            if(!bounded(offset))
+            {
+               return false;
+            }
+         }
+         return true;
+      }
+
+      bool walk(Value* ptr, const ConstantRange& offset, ScalarEvolution& SE, ByteRange& out)
+      {
+         for(Use& use : ptr->uses())
+         {
+            User* user = use.getUser();
+            if(auto* gep = dyn_cast<GEPOperator>(user))
+            {
+               ConstantRange next = offset;
+               if(use.getOperandNo() != 0 || !addGepOffset(gep, SE, next) || !walk(gep, next, SE, out))
+               {
+                  return false;
+               }
+            }
+            else if(isa<BitCastOperator>(user) || Operator::getOpcode(user) == Instruction::AddrSpaceCast)
+            {
+               if(!walk(user, offset, SE, out))
+               {
+                  return false;
+               }
+            }
+            else if(auto* load = dyn_cast<LoadInst>(user))
+            {
+               addAccess(offset, static_cast<uint64_t>(DL.getTypeStoreSize(load->getType())), out);
+            }
+            else if(auto* store = dyn_cast<StoreInst>(user))
+            {
+               if(use.getOperandNo() != StoreInst::getPointerOperandIndex())
+               {
+                  return false;
+               }
+               addAccess(offset, static_cast<uint64_t>(DL.getTypeStoreSize(store->getValueOperand()->getType())), out);
+            }
+            else if(auto* call = dyn_cast<CallInst>(user))
+            {
+               if(isa<DbgInfoIntrinsic>(call) || isCallToLifetimeStartOrEnd(call))
+               {
+                  continue;
+               }
+               Function* fn = call->getCalledFunction();
+               const unsigned argNo = use.getOperandNo();
+               if(fn == nullptr || fn->isIntrinsic() || argNo >= CALL_INST_ARG_SIZE(call) || argNo >= fn->arg_size() ||
+                  !reach(GET_ARG_PT(fn, argNo), offset, out))
+               {
+                  return false;
+               }
+            }
+            else
+            {
+               return false;
+            }
+         }
+         return true;
+      }
+
+    public:
+      explicit ParamReach(const DataLayout& dataLayout) : DL(dataLayout)
+      {
+      }
+
+      /// Adds to `out` the bytes reached through `param`, which points `offset` bytes past the
+      /// pointer the range is relative to. False when they cannot be bounded.
+      bool reach(Argument* param, const ConstantRange& offset, ByteRange& out)
+      {
+         Function* fn = param->getParent();
+         // A library function or builtin (strlen, sincos, ...) may walk any number of elements.
+         if(fn->isDeclaration() || llvm::is_contained(active, param) || active.size() >= maxCallDepth)
+         {
+            return false;
+         }
+         active.push_back(param);
+         const bool ok = walk(param, offset, scevOf(*fn), out);
+         active.pop_back();
+         return ok;
+      }
+   };
+
+   /// Stops on the call unless what `callee` reaches through parameter `paramNo`, around the element
+   /// the operand addresses, is laid out alike in the object and in the bank holding that element.
+   ///
+   /// The object is split into cells: the dimensions up to the last partitioned one select a cell,
+   /// the ones after it are not partitioned and lay a cell out the same way in the object and in
+   /// every bank. With constant indices the cells reached are compared one by one, so a block
+   /// scheme may still be walked across its cells; with run-time indices the callee has to stay in
+   /// the cell of the element.
+   template <typename PartInfoT>
+   void checkElementOperandFitsBank(const OperandChain& chain, const PartInfoT& partInfo,
+                                    const std::vector<Value*>& indices, CallInst* call, Function* callee,
+                                    unsigned paramNo)
+   {
+      const DataLayout& DL = call->getModule()->getDataLayout();
+      const auto reject = [&](const char* what) { reportUnsupportedAccess(chain.base, call, what); };
+      if(paramNo >= callee->arg_size())
+      {
+         reject("an element of a partitioned object passed as a variadic argument cannot be kept in its bank");
+      }
+
+      const std::vector<size_t> dims = partInfo.getOrigTypeDims();
+      const auto& scheme = partInfo.scheme;
+      size_t lastPartitioned = 0;
+      for(size_t d = 0; d < scheme.size(); ++d)
+      {
+         if(scheme[d].format != PartInfoFormat::NONE)
+         {
+            lastPartitioned = d;
+         }
+      }
+      Type* baseTy = getArrayBaseType(chain.rootGep->getSourceElementType());
+      const auto elemSize = static_cast<uint64_t>(DL.getTypeAllocSize(baseTy));
+      std::vector<uint64_t> strides(dims.size() + 1, elemSize);
+      for(size_t d = dims.size(); d-- > 0;)
+      {
+         strides[d] = strides[d + 1] * dims[d];
+      }
+      const uint64_t cellSize = strides[lastPartitioned + 1];
+
+      ParamReach paramReach(DL);
+      ByteRange reach;
+      if(!paramReach.reach(GET_ARG_PT(callee, paramNo), ConstantRange(APInt(64, 0)), reach))
+      {
+         reject("the callee uses an element pointer of a partitioned object in a way whose reach cannot be bounded "
+                "(the pointer escapes or is merged with another one, an index is unbounded, a call is indirect or "
+                "reaches a function whose body is not available, such as a library function)");
+      }
+      if(reach.empty())
+      {
+         return;
+      }
+
+      // The offset of the operand inside its cell: the indices after the last partitioned
+      // dimension, the fields inside the base element, the GEPs chained after the root.
+      ConstantRange inCell(APInt(64, 0));
+      for(size_t d = lastPartitioned + 1; d < dims.size(); ++d)
+      {
+         if(auto* constIdx = dyn_cast<ConstantInt>(indices[d]))
+         {
+            inCell = inCell.add(ConstantRange(APInt(64, constIdx->getZExtValue() * strides[d + 1])));
+         }
+         else
+         {
+            // An in-bounds index of this dimension.
+            inCell = inCell.add(ConstantRange(APInt(64, 0), APInt(64, (dims[d] - 1) * strides[d + 1] + 1)));
+         }
+      }
+      if(indices.size() > dims.size())
+      {
+         SmallVector<Value*, 4> fieldIdxs{ConstantInt::get(Type::getInt64Ty(call->getContext()), 0)};
+         fieldIdxs.append(indices.begin() + static_cast<std::ptrdiff_t>(dims.size()), indices.end());
+         if(!allConstantIndices(std::vector<Value*>(fieldIdxs.begin(), fieldIdxs.end())))
+         {
+            reject("an element pointer of a partitioned object indexed inside its element at run time cannot be "
+                   "kept in its bank");
+         }
+         inCell =
+             inCell.add(ConstantRange(APInt(64, static_cast<uint64_t>(DL.getIndexedOffsetInType(baseTy, fieldIdxs)))));
+      }
+      bool pastRoot = false;
+      for(User* link : chain.links)
+      {
+         if(!pastRoot)
+         {
+            pastRoot = link == chain.rootGep;
+            continue;
+         }
+         if(auto* gep = dyn_cast<GEPOperator>(link))
+         {
+            APInt delta(DL.getPointerSizeInBits(gep->getPointerAddressSpace()), 0);
+            if(!gep->accumulateConstantOffset(DL, delta))
+            {
+               reject("a GEP with run-time indices chained on an element of a partitioned object cannot be kept in "
+                      "its bank");
+            }
+            inCell = inCell.add(ConstantRange(delta.sextOrTrunc(64)));
+         }
+      }
+
+      const bool constantCell =
+          std::all_of(indices.begin(), indices.begin() + static_cast<std::ptrdiff_t>(lastPartitioned + 1),
+                      [](Value* v) { return isa<ConstantInt>(v); });
+      const auto cellSizeS = static_cast<int64_t>(cellSize);
+      if(!constantCell || !inCell.isSingleElement())
+      {
+         if(inCell.getSignedMin().getSExtValue() + reach.lo < 0 ||
+            inCell.getSignedMax().getSExtValue() + reach.hi > cellSizeS)
+         {
+            reject("the callee reaches, through an element pointer of a partitioned object selected at run time, "
+                   "bytes outside the cell of that element, which the bank holding it does not lay out as the "
+                   "object does");
+         }
+         return;
+      }
+
+      // Constant element: compare, cell by cell, where the object and the bank put the bytes reached.
+      const auto partitionedDims = partInfo.getPartitionedDims();
+      const auto cellsBefore = [&](size_t d) { return strides[d] / cellSize; }; // cells per index of dim d-1
+      const auto place = [&](uint64_t cell, uint64_t& bank, uint64_t& local) {
+         std::vector<uint64_t> multi(dims.size(), 0);
+         for(size_t d = 0; d <= lastPartitioned; ++d)
+         {
+            multi[d] = (cell / cellsBefore(d + 1)) % dims[d];
+         }
+         bank = computeIndexMemory(multi, dims, scheme);
+         local = 0;
+         for(size_t d = 0; d <= lastPartitioned; ++d)
+         {
+            uint64_t idx = multi[d];
+            switch(scheme[d].format)
+            {
+               case COMPLETE:
+                  idx = 0;
+                  break;
+               case BLOCK:
+                  idx %= partitionedDims[d];
+                  break;
+               case CYCLIC:
+                  idx /= scheme[d].factor;
+                  break;
+               default:
+                  break;
+            }
+            local = local * partitionedDims[d] + idx;
+         }
+      };
+      uint64_t cell0 = 0;
+      for(size_t d = 0; d <= lastPartitioned; ++d)
+      {
+         cell0 += cast<ConstantInt>(indices[d])->getZExtValue() * cellsBefore(d + 1);
+      }
+      const auto start = static_cast<int64_t>(cell0) * cellSizeS + inCell.getSingleElement()->getSExtValue();
+      const int64_t first = start + reach.lo;
+      const int64_t last = start + reach.hi - 1;
+      if(first < 0 || last >= static_cast<int64_t>(strides[0]))
+      {
+         reject("the callee reaches, through an element pointer of a partitioned object, bytes outside the object");
+      }
+      uint64_t bank0 = 0;
+      uint64_t local0 = 0;
+      place(cell0, bank0, local0);
+      for(auto cell = static_cast<uint64_t>(first / cellSizeS); cell <= static_cast<uint64_t>(last / cellSizeS); ++cell)
+      {
+         uint64_t bank = 0;
+         uint64_t local = 0;
+         place(cell, bank, local);
+         if(bank != bank0 || local - local0 != cell - cell0)
+         {
+            reject("the callee reaches, through an element pointer of a partitioned object, elements that the bank "
+                   "holding the addressed element does not lay out as the object does");
+         }
+      }
+   }
+
    /// The operand addresses one element, and the callee parameter receiving it is not
    /// partitioned: hand it the single bank that element lives in.
    template <typename PartInfoT>
@@ -1855,9 +2207,11 @@ namespace
 
    /// Expand one call operand rooted at a partitioned object. `bankParamTys` holds the types of the callee
    /// parameters receiving the banks, one per bank; empty when that parameter is not partitioned.
+   /// `target` is the function the rewritten call will call, whose next parameter receives the operand.
    template <typename PartInfoT>
    void pushBankOperands(IRBuilder<>& b, std::vector<Value*>& operands, Value* operand, const OperandChain& chain,
-                         PartInfoT& partInfo, ArrayRef<Type*> bankParamTys, FnPartInfo& callerFnPartInfo)
+                         PartInfoT& partInfo, ArrayRef<Type*> bankParamTys, FnPartInfo& callerFnPartInfo,
+                         Function* target)
    {
       // Same predicate diffuseArrPartConfigs used to give caller and callee the same scheme.
       const bool wholeArray = getWholeArrayBase(operand) == chain.base;
@@ -1897,6 +2251,9 @@ namespace
                                  "GEP call operand does not address the object from its base with enough "
                                  "indices to select a partition");
       }
+      // The builder still sits on the call being rewritten; operands.size() is the parameter.
+      checkElementOperandFitsBank(chain, partInfo, indices, cast<CallInst>(&*b.GetInsertPoint()), target,
+                                  static_cast<unsigned>(operands.size()));
       ArrayType* partTy = getPartitionTypeFromGep(chain.rootGep, partInfo.getPartitionedDims());
       pushSingleBankOperand(b, operands, chain, partInfo, indices, partTy, callerFnPartInfo);
    }
@@ -1936,6 +2293,7 @@ namespace
       const auto& DL = arrPartCtx.topFn->getParent()->getDataLayout();
       FunctionType* newFnTy =
           calleeHasPartitionedVersion ? fnPartitionedIt->second.fnPartitioned->getFunctionType() : nullptr;
+      Function* target = calleeHasPartitionedVersion ? fnPartitionedIt->second.fnPartitioned : calledFn;
 
       std::vector<Value*> operands;
       for(size_t i = 0; i < CALL_INST_ARG_SIZE(callInst); i++)
@@ -1988,7 +2346,7 @@ namespace
          const bool expanded =
              withPartInfoOfBase(chain.base, arrPartCtx, callerFnPartInfo, [&](auto& partInfo) {
                 printValueDebug("[CSROA] Expanding call operand rooted at: ", chain.base);
-                pushBankOperands(b, operands, operand, chain, partInfo, bankParamTys, callerFnPartInfo);
+                pushBankOperands(b, operands, operand, chain, partInfo, bankParamTys, callerFnPartInfo, target);
              });
          if(!expanded && !bankParamTys.empty())
          {
@@ -2217,6 +2575,202 @@ namespace
       } while(!deadInsts.empty());
    }
 
+   // --- noalias of the bank parameters ------------------------------------------------------
+   //
+   // The banks of one partitioned parameter are distinct memories, but a call can also pass, in
+   // another parameter, a pointer into the same object (pair(a, &a[1])), or the same object twice.
+   // A bank parameter is noalias only when no call site can do either. The question is asked of the
+   // original program: what each call site passes, followed back through the callers.
+
+   /// Whether `user` only lists a function in LLVM's bookkeeping globals (llvm.used,
+   /// llvm.compiler.used, llvm.global.annotations), which call nothing.
+   bool onlyInLLVMBookkeeping(const User* user)
+   {
+      if(const auto* gv = dyn_cast<GlobalVariable>(user))
+      {
+         return gv->getName().substr(0, 5) == "llvm.";
+      }
+      if(!isa<Constant>(user) || isa<GlobalValue>(user) || user->user_empty())
+      {
+         return false;
+      }
+      return std::all_of(user->user_begin(), user->user_end(),
+                         [](const User* u) { return onlyInLLVMBookkeeping(u); });
+   }
+
+   /// Adds to `roots` the objects `ptr` may point into: allocas, globals, noalias or byval
+   /// parameters, and the parameters of a function no call in the module reaches (the top, whose
+   /// parameters are distinct interfaces). Any other parameter stands for what its call sites pass.
+   /// False when that set cannot be bounded.
+   bool collectPointerRoots(Value* ptr, const DataLayout& DL, SmallPtrSetImpl<const Value*>& roots, unsigned depth)
+   {
+      Value* obj = getUnderlyingObjectCompat(ptr, DL);
+      if(isa<ConstantPointerNull>(obj) || isa<UndefValue>(obj))
+      {
+         return true;
+      }
+      if(isa<AllocaInst>(obj) || isa<GlobalVariable>(obj))
+      {
+         roots.insert(obj);
+         return true;
+      }
+      auto* arg = dyn_cast<Argument>(obj);
+      if(arg == nullptr)
+      {
+         return false;
+      }
+      if(arg->hasNoAliasAttr() || arg->hasByValAttr())
+      {
+         roots.insert(arg);
+         return true;
+      }
+      Function* fn = arg->getParent();
+      bool called = false;
+      for(User* user : fn->users())
+      {
+         if(onlyInLLVMBookkeeping(user))
+         {
+            continue;
+         }
+         auto* call = dyn_cast<CallInst>(user);
+         if(call == nullptr || call->getCalledFunction() != fn || depth == 0)
+         {
+            return false;
+         }
+         for(size_t i = 0; i < CALL_INST_ARG_SIZE(call); ++i)
+         {
+            if(call->getArgOperand(static_cast<unsigned>(i)) == fn)
+            {
+               return false; // the function's address escapes through its own call
+            }
+         }
+         called = true;
+         if(!collectPointerRoots(call->getArgOperand(arg->getArgNo()), DL, roots, depth - 1))
+         {
+            return false;
+         }
+      }
+      if(!called)
+      {
+         roots.insert(arg);
+      }
+      return true;
+   }
+
+   /// `fn` and the functions it may call; false when an indirect call hides some of them.
+   bool collectReachableFunctions(const Function* fn, SmallPtrSetImpl<const Function*>& reach)
+   {
+      SmallVector<const Function*, 8> worklist{fn};
+      reach.insert(fn);
+      while(!worklist.empty())
+      {
+         const Function* cur = worklist.pop_back_val();
+         for(const auto& bb : *cur)
+         {
+            for(const auto& inst : bb)
+            {
+               const auto* call = dyn_cast<CallInst>(&inst);
+               if(call == nullptr || isa<IntrinsicInst>(call))
+               {
+                  continue;
+               }
+               const Function* callee = call->getCalledFunction();
+               if(callee == nullptr)
+               {
+                  return false;
+               }
+               if(reach.insert(callee).second)
+               {
+                  worklist.push_back(callee);
+               }
+            }
+         }
+      }
+      return true;
+   }
+
+   /// Whether an instruction of one of `fns` uses `v`, directly or through constants. A global
+   /// initializer holding it counts as a use.
+   bool usedFrom(const Value* v, const SmallPtrSetImpl<const Function*>& fns)
+   {
+      SmallVector<const User*, 8> worklist(v->user_begin(), v->user_end());
+      SmallPtrSet<const User*, 8> seen;
+      while(!worklist.empty())
+      {
+         const User* user = worklist.pop_back_val();
+         if(!seen.insert(user).second)
+         {
+            continue;
+         }
+         if(const auto* inst = dyn_cast<Instruction>(user))
+         {
+            if(fns.count(inst->getFunction()))
+            {
+               return true;
+            }
+         }
+         else if(isa<GlobalValue>(user))
+         {
+            return true;
+         }
+         else
+         {
+            worklist.append(user->user_begin(), user->user_end());
+         }
+      }
+      return false;
+   }
+
+   /// Whether the banks of parameter `argNo` of `fn` (the original function) may be noalias: what
+   /// any call passes there shares no object with what it passes in another pointer parameter, and
+   /// is no global that `fn`, or something it calls, also reaches directly.
+   bool bankParamsMayBeNoAlias(Function* fn, unsigned argNo)
+   {
+      constexpr unsigned maxCallerDepth = 16;
+      const DataLayout& DL = fn->getParent()->getDataLayout();
+      SmallPtrSet<const Value*, 4> roots;
+      if(!collectPointerRoots(GET_ARG_PT(fn, argNo), DL, roots, maxCallerDepth))
+      {
+         return false;
+      }
+      for(auto& other : fn->args())
+      {
+         if(other.getArgNo() == argNo || !other.getType()->isPointerTy())
+         {
+            continue;
+         }
+         SmallPtrSet<const Value*, 4> otherRoots;
+         if(!collectPointerRoots(&other, DL, otherRoots, maxCallerDepth))
+         {
+            return false;
+         }
+         for(const Value* root : otherRoots)
+         {
+            if(roots.count(root))
+            {
+               return false;
+            }
+         }
+      }
+      SmallPtrSet<const Function*, 8> reach;
+      for(const Value* root : roots)
+      {
+         if(!isa<GlobalVariable>(root))
+         {
+            continue;
+         }
+         if(reach.empty() && !collectReachableFunctions(fn, reach))
+         {
+            return false;
+         }
+         if(usedFrom(root, reach))
+         {
+            return false;
+         }
+      }
+      return true;
+   }
+
    void arrPartCloneFunctionFinal(FnPartInfo& fnPartInfo)
    {
       auto* fnPartitionedWithDupl = fnPartInfo.fnPartitionedWithDupl;
@@ -2264,7 +2818,8 @@ namespace
 
       // The final arguments mirror the original ones in order: a partitioned argument contributes one
       // argument per partition, a non-partitioned one a single pass-through copy. Partitions point to
-      // distinct memory regions, so they are noalias by construction; a pass-through pointer is still the
+      // distinct memory regions, so they are noalias unless a call also passes the same object, or a
+      // pointer into it, in another parameter (bankParamsMayBeNoAlias); a pass-through pointer is still the
       // caller's pointer and may only claim the noalias the original argument already carried - asserting
       // it unconditionally is a lie as soon as the partitioned function survives as a real call instead of
       // being inlined before CSROA.
@@ -2302,10 +2857,15 @@ namespace
          const auto firstIndex = partitionedIndex(sourceIndex(i));
          if(isArgPartitioned(argPartInfoIt, fnPartInfo.args))
          {
+            // The callers are rewritten after this function, so its call sites still are the original ones.
+            const bool noAlias = bankParamsMayBeNoAlias(fnPartInfo.fnOriginal, static_cast<unsigned>(i));
             for(uint64_t numPartition = 0; numPartition < argPartInfoIt->getNumPartitions(); ++numPartition, ++itFinal)
             {
                auto* argFinal = GET_ARG_PT(fnPartitioned, itFinal);
-               argFinal->addAttr(llvm::Attribute::NoAlias);
+               if(noAlias)
+               {
+                  argFinal->addAttr(llvm::Attribute::NoAlias);
+               }
                argFinal->addAttr(llvm::Attribute::get(M.getContext(), "bambu.orig_index",
                                                       std::to_string(firstIndex + numPartition)));
                argFinal->addAttr(llvm::Attribute::get(M.getContext(), "bambu.orig_name",
