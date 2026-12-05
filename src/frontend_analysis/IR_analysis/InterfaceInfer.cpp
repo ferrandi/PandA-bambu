@@ -3336,13 +3336,11 @@ void InterfaceInfer::create_resource_array(const std::set<std::string>& operatio
       // Validate bit-width: if a data port already exists its type must match.
       if(const auto existing_q = module->find_member("_" + bundle_name + "_q0", port_o_K, interface_top))
       {
-#if HAVE_ASSERTS
          const auto existing_bitwidth = STD_GET_SIZE(GetPointerS<const port_o>(existing_q)->get_typeRef());
-#endif
-         THROW_ASSERT(existing_bitwidth == info.bitwidth,
-                      "Incompatible data width for array bundle '" + bundle_name + "' resource '" + ResourceName +
-                          "': existing resource has " + STR(existing_bitwidth) + "-bit data port but " +
-                          STR(info.bitwidth) + " expected.");
+         if(existing_bitwidth != info.bitwidth)
+            THROW_ERROR("Incompatible data width for array bundle '" + bundle_name + "' resource '" + ResourceName +
+                        "': existing resource has " + STR(existing_bitwidth) + "-bit data port but " +
+                        STR(info.bitwidth) + " expected.");
       }
       // Validate global resource constraint consistency.
       const auto constraint_it =
@@ -3371,13 +3369,11 @@ void InterfaceInfer::create_resource_array(const std::set<std::string>& operatio
       // Validate write-port bit-width: if _d0 already exists its type must match.
       if(const auto existing_d = module->find_member("_" + bundle_name + "_d0", port_o_K, interface_top))
       {
-#if HAVE_ASSERTS
          const auto existing_d_bitwidth = STD_GET_SIZE(GetPointerS<const port_o>(existing_d)->get_typeRef());
-#endif
-         THROW_ASSERT(existing_d_bitwidth == info.bitwidth,
-                      "Incompatible data width for array bundle '" + bundle_name + "' resource '" + ResourceName +
-                          "': existing _d0 port has " + STR(existing_d_bitwidth) + "-bit data port but " +
-                          STR(info.bitwidth) + " expected.");
+         if(existing_d_bitwidth != info.bitwidth)
+            THROW_ERROR("Incompatible data width for array bundle '" + bundle_name + "' resource '" + ResourceName +
+                        "': existing _d0 port has " + STR(existing_d_bitwidth) + "-bit data port but " +
+                        STR(info.bitwidth) + " expected.");
       }
       // Validate address port interface: check that the existing address port has the expected interface.
       if(const auto existing_addr = module->find_member("_" + bundle_name + "_address0", port_o_K, interface_top))
