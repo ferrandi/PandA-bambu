@@ -22,7 +22,7 @@
  * @file ScalarizeFifoArrayPass.cpp
  * @brief Scalarize singleton hls::stream array wrappers (LLVM 14 typed-pointer edition)
  * ------------
- * Handles IR of the form produced by Vitis HLS where streams are wrapped in
+ * Handles IR where streams are wrapped in
  * one or more layers of singleton arrays, e.g.:
  *
  *   %25 = alloca [1 x [1 x %"class.hls::stream"]], align 1
