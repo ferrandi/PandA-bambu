@@ -75,15 +75,23 @@ DRIVER_CFLAGS += $(shell echo "$(TB_CFLAGS)" | grep -oE '( (-I|-isystem) ?[^ ]+)
 DRIVER_CFLAGS += $(shell echo "$(TB_CFLAGS)" | grep -oE '( -D(\\.|[^ ])+)' | tr '\n' ' ')
 DRIVER_CFLAGS += $(MDPI_CFLAGS) -std=c++14 -fno-exceptions
 
-# RAMULATOR2_DIR is a standard installation prefix, not a source directory.
-# Source checkouts default to the in-tree submodule's local installation.
-# Installed Bambu users can select any prefix through RAMULATOR2_DIR.
-ramulator_prefixes := $(abspath $(libmdpi_root)/../../ext/ramulator2-no-spdlog/install)
+# RAMULATOR2_DIR is a standard installation prefix, not a source directory, and
+# overrides the defaults below. An installed Bambu built with
+# PANDA_BUILD_RAMULATOR ships one under <libdir>/panda/ramulator (this file is
+# <prefix>/share/panda/libmdpi/Makefile.mk); source checkouts fall back to the
+# in-tree submodule's local installation.
+# Each pattern is sorted on its own (GNU make < 4.3 does not sort wildcard), in the
+# order find-shipped-ramulator.sh and the regression drivers use; the first prefix
+# with both the headers and the library wins.
+ramulator_prefixes := $(abspath $(sort $(wildcard $(libmdpi_root)/../../../lib*/panda/ramulator)) \
+                                $(sort $(wildcard $(libmdpi_root)/../../../lib/*/panda/ramulator)))
+ramulator_prefixes += $(abspath $(libmdpi_root)/../../ext/ramulator2-no-spdlog/install)
 ifneq (,$(BAMBU_HLS))
 ramulator_prefixes += $(abspath $(BAMBU_HLS)/../ext/ramulator2-no-spdlog/install)
 endif
-RAMULATOR2_DIR ?= $(firstword $(foreach prefix,$(ramulator_prefixes),$(if $(wildcard $(prefix)/include/ramulator/base/config.h),$(prefix))))
-RAMULATOR2_LIBDIR ?= $(patsubst %/,%,$(dir $(firstword $(wildcard $(RAMULATOR2_DIR)/lib/libramulator.so $(RAMULATOR2_DIR)/lib64/libramulator.so $(RAMULATOR2_DIR)/lib/*/libramulator.so))))
+ramulator_library = $(firstword $(wildcard $(1)/lib/libramulator.so $(1)/lib64/libramulator.so $(1)/lib/*/libramulator.so))
+RAMULATOR2_DIR ?= $(firstword $(foreach prefix,$(ramulator_prefixes),$(if $(and $(wildcard $(prefix)/include/ramulator/base/config.h),$(call ramulator_library,$(prefix))),$(prefix))))
+RAMULATOR2_LIBDIR ?= $(patsubst %/,%,$(dir $(call ramulator_library,$(RAMULATOR2_DIR))))
 ifeq ($(RAMULATOR_ENABLED),true)
 ifneq (,$(wildcard $(RAMULATOR2_LIBDIR)/libramulator.so))
 	DRIVER_CFLAGS := $(filter-out -fno-exceptions -std=c++14,$(DRIVER_CFLAGS))

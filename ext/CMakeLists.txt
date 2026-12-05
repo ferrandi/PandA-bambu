@@ -85,6 +85,53 @@ install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/gzstream/COPYING.LIB"
         DESTINATION "${PANDA_LICENSING_INSTALLDIR_REL}/gzstream/"
         RENAME LICENSE)
 
+# Ramulator 2: built as a separate CMake project (C++20, its own FetchContent
+# dependencies and flags) and shipped as a standard installation prefix, which
+# the installed libmdpi Makefile.mk finds without RAMULATOR2_DIR.
+if(PANDA_BUILD_RAMULATOR)
+   set(_ramulator_src "${CMAKE_CURRENT_SOURCE_DIR}/ramulator2-no-spdlog")
+   if(NOT EXISTS "${_ramulator_src}/CMakeLists.txt")
+      message(WARNING "PANDA_BUILD_RAMULATOR is ON but ${_ramulator_src} is not checked out; Ramulator is not built.")
+   elseif(NOT "cxx_std_20" IN_LIST CMAKE_CXX_COMPILE_FEATURES)
+      message(WARNING "PANDA_BUILD_RAMULATOR is ON but ${CMAKE_CXX_COMPILER} lacks C++20; Ramulator is not built.")
+   else()
+      include(ExternalProject)
+      set(_ramulator_stage "${CMAKE_CURRENT_BINARY_DIR}/ramulator2-install")
+      set(_ramulator_cache_args
+         "-DCMAKE_BUILD_TYPE:STRING=Release"
+         "-DCMAKE_CXX_COMPILER:FILEPATH=${CMAKE_CXX_COMPILER}"
+         "-DCMAKE_INSTALL_PREFIX:PATH=${_ramulator_stage}"
+         # Fixed layout: Makefile.mk and the regression drivers look in lib/.
+         "-DCMAKE_INSTALL_BINDIR:PATH=bin"
+         "-DCMAKE_INSTALL_LIBDIR:PATH=lib"
+         "-DCMAKE_INSTALL_INCLUDEDIR:PATH=include"
+         "-DCMAKE_INSTALL_DATADIR:PATH=share"
+         "-DCMAKE_INSTALL_MESSAGE:STRING=NEVER"
+         # Library only: no Python bindings or dependency tests (Ramulator >= 2.1).
+         "-DRAMULATOR_PYTHON_BINDINGS:BOOL=OFF"
+         "-DYAML_CPP_BUILD_TESTS:BOOL=OFF"
+         "-DFMT_TEST:BOOL=OFF")
+      if(CMAKE_CXX_COMPILER_LAUNCHER)
+         list(APPEND _ramulator_cache_args "-DCMAKE_CXX_COMPILER_LAUNCHER:STRING=${CMAKE_CXX_COMPILER_LAUNCHER}")
+      endif()
+      ExternalProject_Add(panda_ramulator
+         SOURCE_DIR "${_ramulator_src}"
+         BINARY_DIR "${CMAKE_CURRENT_BINARY_DIR}/ramulator2-build"
+         INSTALL_DIR "${_ramulator_stage}"
+         CMAKE_CACHE_ARGS ${_ramulator_cache_args}
+         # Rebuild incrementally when the pinned submodule moves.
+         BUILD_ALWAYS ON
+         BUILD_BYPRODUCTS "${_ramulator_stage}/lib/libramulator.so"
+      )
+      install(DIRECTORY "${_ramulator_stage}/"
+              DESTINATION "${PANDA_LIB_INSTALLDIR_REL}/ramulator"
+              USE_SOURCE_PERMISSIONS)
+      install(FILES "${_ramulator_src}/LICENSE"
+              DESTINATION "${PANDA_LICENSING_INSTALLDIR_REL}/ramulator")
+      message(STATUS "Ramulator 2 will be installed under ${PANDA_LIB_INSTALLDIR_REL}/ramulator")
+   endif()
+endif()
+
 # Aggregate target used by scan-build (works with Ninja/Make)
 add_custom_target(ext)
 add_dependencies(ext
@@ -95,3 +142,17 @@ add_dependencies(ext
    panda_ext_glaze
    panda_ext_buddy
 )
+
+# Native Ramulator templates are YAML; Bambu-specific records remain XML.
+include(FetchContent)
+set(YAML_CPP_BUILD_TESTS OFF CACHE BOOL "" FORCE)
+set(YAML_CPP_BUILD_TOOLS OFF CACHE BOOL "" FORCE)
+set(YAML_CPP_BUILD_CONTRIB OFF CACHE BOOL "" FORCE)
+FetchContent_Declare(panda_yaml_cpp
+   GIT_REPOSITORY https://github.com/jbeder/yaml-cpp.git
+   GIT_TAG 56e3bb550c91fd7005566f19c079cb7a503223cf)
+FetchContent_MakeAvailable(panda_yaml_cpp)
+set_property(TARGET yaml-cpp APPEND PROPERTY INTERFACE_SYSTEM_INCLUDE_DIRECTORIES
+   "$<BUILD_INTERFACE:${panda_yaml_cpp_SOURCE_DIR}/include>")
+install(FILES "${panda_yaml_cpp_SOURCE_DIR}/LICENSE"
+        DESTINATION "${PANDA_LICENSING_INSTALLDIR_REL}/yaml-cpp")

@@ -15,6 +15,14 @@ inputs:
   compilers:
     required: false
     default: ""
+  ccache:
+    description: >-
+      Set OBJCACHE=ccache for Verilator testbench builds when the runner has ccache.
+      "false" only skips this setting: a cache that the runner already applies
+      (Verilator's own OBJCACHE default or a ccache wrapper in PATH) stays active,
+      so it does not give uncached build times.
+    required: false
+    default: "true"
 runs:
   using: "composite"
   steps:
@@ -43,3 +51,20 @@ runs:
           COMPILERS="${CI_COMPILERS}"
         fi
         bash ./.devcontainer/library-scripts/compiler-download.sh "${DIST_DIR}/compilers" "${COMPILERS}" "${LOCAL_COMPILERS_BACKUP}"
+    - name: Enable ccache for Verilator builds
+      if: ${{ inputs.ccache == 'true' }}
+      shell: bash
+      run: |
+        # verilated.mk prefixes every compile with $(OBJCACHE). The cache is the
+        # runner user's default one, so all runners on a host share it.
+        # CCACHE_BASEDIR makes hits independent of the runner's work directory.
+        if command -v ccache >/dev/null 2>&1; then
+          {
+            echo "OBJCACHE=ccache"
+            echo "CCACHE_BASEDIR=${GITHUB_WORKSPACE}"
+          } >> "$GITHUB_ENV"
+          echo "Verilator builds use $(ccache --version | head -n 1); host cache statistics so far:"
+          ccache -s || true
+        else
+          echo "ccache not found on this runner: Verilator builds are not cached"
+        fi

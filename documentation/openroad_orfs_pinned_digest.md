@@ -5,9 +5,9 @@ It also pins the default Docker image tag used to run the flow.
 
 ## Pinned ORFS Digest
 
-- ORFS git commit digest (SHA-1): `a2bb042b6ea0811b4a63b6be41dcac5dc49e72f8`
+- ORFS git commit digest (SHA-1): `58710a4b342a6f8b3e4b1a87b51def0e2121bcc6`
 - Runtime override variable: `OPENROAD_ORFS_PINNED_DIGEST`
-- Default Docker image: `openroad/orfs:v3.0-4639-ga2bb042b6`
+- Default Docker image: `openroad/orfs:26Q4-626-g58710a4b3`
 - Runtime override variable: `OR_IMAGE`
 
 ## Backend Modes
@@ -65,17 +65,51 @@ Behavior notes:
 2. User-supplied simple module names are required matches: if a requested module
    cannot be resolved, Bambu stops with an explicit error.
 3. `SYNTH_KEEP_MODULES` and resolved `SYNTH_RETIME_MODULES` are passed to ORFS
-   as lists of exact elaborated module names.
-4. For resolved retiming lists, Bambu generates a temporary `SYNTH_SCRIPT`
-   override so ORFS retimes each selected module with `select -module`.
+   as lists of exact elaborated module names. A name resolves to the module
+   itself (`\plain`) or to its parameterized versions, both
+   `$paramod$<hash>\name` and `$paramod\name\P=value`. The pinned ORFS revision
+   matches each entry as a glob pattern (Yosys `select` and Tcl `lsearch -glob`)
+   against the module names as `select -list-mod` prints them, which omit the
+   leading `\` of public identifiers. Bambu therefore drops that leading `\`,
+   then escapes the glob metacharacters, including the `\` inside a
+   `$paramod` name, so each entry still matches exactly one module.
+   `panda_regressions/openroad/test_orfs_module_names.py` checks both forms; with
+   `PANDA_TEST_ORFS_IMAGE` set it also runs the ORFS synthesis of a small design.
+4. The pinned ORFS revision retimes every module of a `SYNTH_RETIME_MODULES`
+   list itself. Bambu detects this in the image's `synth.tcl`; with an older
+   ORFS revision (for example through `OR_IMAGE`) it falls back to exact names
+   and a temporary `SYNTH_SCRIPT` override that retimes each selected module
+   with `select -module`.
 5. If you provide a more complex raw ORFS expression instead of a simple module
    list, Bambu forwards it unchanged and does not try to resolve names.
+
+## Metrics-Only Runs
+
+Bambu reads only the area, power and setup slack that ORFS reports in
+`6_report`. Setting
+
+```bash
+export OPENROAD_METRICS_ONLY=1
+```
+
+makes the backend skip two steps that do not feed those metrics:
+
+1. The static IR-drop analysis (`analyze_power_grid`) and its image in
+   `6_report`: `config.mk` sets `PWR_NETS_VOLTAGES` and `GND_NETS_VOLTAGES` to
+   empty values, which override the platform defaults.
+2. The KLayout GDS merge: the flow stops at `6_report.log` instead of `finish`,
+   so `6_final.gds` is not written.
+
+The `metadata.json` then lacks only the `finish__design_powergrid__*` keys.
+The default (`0`) runs the full flow. The CI OpenROAD benchmark jobs set it.
 
 ## Image Migration Note
 
 The OpenROAD project replaced `openroad/flow-ubuntu22.04-builder` with `openroad/orfs` (see ORFS issue #2760 comment: <https://github.com/The-OpenROAD-Project/OpenROAD-flow-scripts/issues/2760#issuecomment-3214592060>).
 
-The default pair above is validated for CTS on our current host setup.
+The default pair above was validated with `examples/panda_bench_openroad.sh` on
+nangate45 and asap7-TC. The previous pin was `openroad/orfs:v3.0-4639-ga2bb042b6`
+(ORFS `a2bb042b6ea0811b4a63b6be41dcac5dc49e72f8`).
 
 ## Runtime Validation
 
@@ -103,7 +137,7 @@ export OPENROAD_ORFS_PINNED_DIGEST=<40-hex-commit-digest>
 Example:
 
 ```bash
-export OPENROAD_ORFS_PINNED_DIGEST=a2bb042b6ea0811b4a63b6be41dcac5dc49e72f8
+export OPENROAD_ORFS_PINNED_DIGEST=58710a4b342a6f8b3e4b1a87b51def0e2121bcc6
 ```
 
 ## Recovery Procedure (Repo Mode)
@@ -114,17 +148,17 @@ Use one of the following methods.
 
 ```bash
 git clone --no-checkout --depth 1 https://github.com/The-OpenROAD-Project/OpenROAD-flow-scripts.git /path/to/OpenROAD-flow-scripts
-git -C /path/to/OpenROAD-flow-scripts fetch --depth 1 origin a2bb042b6ea0811b4a63b6be41dcac5dc49e72f8
-git -C /path/to/OpenROAD-flow-scripts checkout --detach a2bb042b6ea0811b4a63b6be41dcac5dc49e72f8
+git -C /path/to/OpenROAD-flow-scripts fetch --depth 1 origin 58710a4b342a6f8b3e4b1a87b51def0e2121bcc6
+git -C /path/to/OpenROAD-flow-scripts checkout --detach 58710a4b342a6f8b3e4b1a87b51def0e2121bcc6
 export OPENROAD_FLOW_DATA_INSTALLDIR=/path/to/OpenROAD-flow-scripts
 ```
 
 ### B) Convert an existing ORFS clone to the pinned digest
 
 ```bash
-git -C "$OPENROAD_FLOW_DATA_INSTALLDIR" fetch --depth 1 origin a2bb042b6ea0811b4a63b6be41dcac5dc49e72f8
-git -C "$OPENROAD_FLOW_DATA_INSTALLDIR" checkout --detach a2bb042b6ea0811b4a63b6be41dcac5dc49e72f8
-git -C "$OPENROAD_FLOW_DATA_INSTALLDIR" reset --hard a2bb042b6ea0811b4a63b6be41dcac5dc49e72f8
+git -C "$OPENROAD_FLOW_DATA_INSTALLDIR" fetch --depth 1 origin 58710a4b342a6f8b3e4b1a87b51def0e2121bcc6
+git -C "$OPENROAD_FLOW_DATA_INSTALLDIR" checkout --detach 58710a4b342a6f8b3e4b1a87b51def0e2121bcc6
+git -C "$OPENROAD_FLOW_DATA_INSTALLDIR" reset --hard 58710a4b342a6f8b3e4b1a87b51def0e2121bcc6
 ```
 
 ## Quick Verification (Repo Mode)

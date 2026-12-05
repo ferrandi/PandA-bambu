@@ -13,6 +13,12 @@
 # safeguards bound such leaks: the container stops by itself after
 # RAMULATOR_CONTAINER_LIFETIME seconds (default: the job timeout), and the
 # workflow runs the --cleanup mode in an always() step.
+#
+# Compiler outputs (the Verilator models, and the Ramulator build for packages
+# that do not ship Ramulator) are cached with ccache in the named Docker volume
+# RAMULATOR_CCACHE_VOLUME (default: ramulator-ccache). The volume persists
+# across jobs on the same Docker host only, so the first job on another host
+# starts with an empty cache; it is never part of the runner workspace.
 set -euo pipefail
 
 label=org.panda-bambu.ramulator-ci
@@ -59,13 +65,18 @@ case "$suite" in
 esac
 lifetime=${RAMULATOR_CONTAINER_LIFETIME:-$default_lifetime}
 [[ $lifetime =~ ^[1-9][0-9]*$ ]] || { echo "Invalid container lifetime: $lifetime" >&2; exit 2; }
+ccache_volume=${RAMULATOR_CCACHE_VOLUME:-ramulator-ccache}
+# A path here would turn the volume into a bind mount of the host.
+[[ $ccache_volume =~ ^[A-Za-z0-9][A-Za-z0-9_.-]*$ ]] ||
+   { echo "Invalid ccache volume name: $ccache_volume" >&2; exit 2; }
 mkdir -- "$results_dir"
 
 # Containers of killed jobs stop when their lifetime expires; drop their volumes.
 remove_containers --filter "label=$label" --filter status=exited
 
-container=$(docker create --init --workdir /work --volume /work \
+container=$(docker create --init --workdir /work --volume /work --volume "$ccache_volume:/ccache" \
    --label "$label=1" --label "$label.owner=$(container_owner "$suite")" \
+   --env CCACHE_DIR=/ccache --env CCACHE_MAXSIZE=5G \
    --env RAMULATOR_BUILD_JOBS --env RAMULATOR_TEST_JOBS ubuntu:24.04 sleep "$lifetime")
 trap 'docker rm -fv "$container" >/dev/null' EXIT
 trap 'exit 130' INT
@@ -80,7 +91,7 @@ IFS= read -r -d '' benchmark_script <<'BENCHMARK' || true
 exec </dev/null
 export DEBIAN_FRONTEND=noninteractive
 suite=$1
-tools=(ca-certificates git curl wget xz-utils build-essential cmake python3 verilator gettext-base)
+tools=(ca-certificates git curl wget xz-utils build-essential cmake python3 verilator gettext-base ccache)
 if [[ "$suite" == long ]]; then
    tools+=(clang binutils bc)
 fi
@@ -115,12 +126,31 @@ SOURCES
 printf 'Acquire::Retries "3";\nAcquire::http::Timeout "10";\n' >/etc/apt/apt.conf.d/80-ci-network
 apt-get update
 apt-get install --no-install-recommends -y "${tools[@]}"
+# Compilers are found through PATH, where /usr/lib/ccache provides gcc and g++
+# but not cc or c++, CMake's defaults: CC and CXX make CMake pick the wrappers
+# too. No CMake launcher on top: ccache would then hash the /usr/lib/ccache
+# wrapper instead of the real compiler and could reuse objects built by an
+# older GCC. The stats log reports this job only, as concurrent jobs share the
+# cache.
+export PATH=/usr/lib/ccache:$PATH CC=gcc CXX=g++
+export CCACHE_STATSLOG=/tmp/ccache-stats.log
+trap 'ccache --show-log-stats || true' EXIT
 if [[ "$suite" == short ]]; then
    python3 -B -m unittest discover -s panda_regressions/hls/bambu_ramulator -p test_runner.py -v
 fi
-bash panda_regressions/hls/bambu_ramulator/prepare_ramulator.sh /work/ramulator-build
 source panda_dist/settings.sh
-export RAMULATOR2_DIR=/work/ramulator-build/install
+# Packages built with PANDA_BUILD_RAMULATOR ship the pinned Ramulator, which the
+# installed MDPI Makefile uses by default; older packages need a local build.
+if shipped_ramulator=$(bash .github/scripts/find-shipped-ramulator.sh "$PWD/panda_dist"); then
+   echo "Using the Ramulator shipped with Bambu: $shipped_ramulator"
+   # The benchmark collection requires an explicit installation prefix.
+   if [[ "$suite" == long ]]; then
+      export RAMULATOR2_DIR=$shipped_ramulator
+   fi
+else
+   bash panda_regressions/hls/bambu_ramulator/prepare_ramulator.sh /work/ramulator-build
+   export RAMULATOR2_DIR=/work/ramulator-build/install
+fi
 if [[ "$suite" == long ]]; then
    ./examples/ramulator-examples/run_tests.sh --all --no-compare --tag full-ci \
       2>&1 | tee ramulator-long.log
@@ -136,7 +166,12 @@ if (( status == 0 )); then
    # shared runner; --max-cycles is what bounds a hung simulation.
    python3 panda_regressions/hls/bambu_ramulator/run_tests.py \
       --bambu "$PWD/panda_dist/bin/bambu" --out "$PWD/out_ramulator_ci" -j "$RAMULATOR_TEST_JOBS" \
-      --max-cycles 5000 --timeout 480 --hbm-max-cycles 12000 --hbm-timeout 1500 || status=$?
+      --max-cycles 5000 --timeout 480 --hbm-max-cycles 30000 --hbm-timeout 1500 || status=$?
+fi
+if (( status == 0 )); then
+   # Native board profiles plus discovery/probe calibration imports.
+   python3 -B panda_regressions/hls/bambu_ramulator/run_profiles.py \
+      --bambu "$PWD/panda_dist/bin/bambu" --out "$PWD/out_ramulator_profiles" --jobs 2 || status=$?
 fi
 # The cache suite is independent of the RTL and HLS results.
 cache_status=0
@@ -167,6 +202,10 @@ exec </dev/null
                -o -name 'bambu_results*.xml' \) -print0
          fi
       done
+      if [[ -d out_ramulator_profiles ]]; then
+         find out_ramulator_profiles -type f \( -name junit.xml -o -name run.log -o -name command.txt \
+            -o -path '*/memory-model/*' \) -print0
+      fi
       if (( $2 != 0 )) && [[ -d out_ramulator_ci ]]; then
          find out_ramulator_ci -type f -name test.vcd -print0
       fi

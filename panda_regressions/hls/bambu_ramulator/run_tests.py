@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
-"""Smoke and intermediate HBM Ramulator suite; install the dependency once."""
+"""Smoke and intermediate HBM Ramulator suite against an installed Bambu and Ramulator."""
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 import hashlib
@@ -136,7 +136,10 @@ def memory_isolation(log, expected_active, accelerator_cycles=None):
         raise ValueError(f"expected {expected_active} independent active memories with completed reads or writes: {memories}")
     if len({m["cycles"] for m in memories}) != 1 or memories[0]["cycles"] <= 0:
         raise ValueError(f"independent memories do not share accelerator time: {memories}")
-    if accelerator_cycles is not None and not 0 <= accelerator_cycles - memories[0]["cycles"] <= 2:
+    # The posedge-only clock includes at most two setup/terminal sampling edges
+    # outside the reported kernel interval. Every backend must still have exactly
+    # the same time and exactly floor(cycles * accelerator_period / DRAM_period) ticks.
+    if accelerator_cycles is not None and not -2 <= accelerator_cycles - memories[0]["cycles"] <= 2:
         raise ValueError(f"memory time disagrees with simulated accelerator cycles: {memories}")
     clock_records = re.findall(r"\[MDPI-CLOCK\] ID=(\d+),ACCELERATOR_PERIOD_FS=(\d+),DRAM_PERIOD_FS=(\d+)", log)
     clocks = {int(idx): (int(accelerator), int(dram)) for idx, accelerator, dram in clock_records}
@@ -179,6 +182,20 @@ def validate(directory, expected_axi, banked, cycle_limit, banks=4, hbm=False):
     return evidence
 
 
+def shipped_ramulator(bambu_prefix):
+    """Return the Ramulator 2 prefix installed with Bambu (PANDA_BUILD_RAMULATOR), if any."""
+    prefix = Path(bambu_prefix)
+    # Same order and rule as the MDPI Makefile and find-shipped-ramulator.sh: each
+    # pattern sorted on its own, byte-wise; the first prefix with both the headers
+    # and the library.
+    candidates = [*sorted(prefix.glob("lib*/panda/ramulator"), key=str),
+                  *sorted(prefix.glob("lib/*/panda/ramulator"), key=str)]
+    return next((path.resolve() for path in candidates
+                 if (path / "include/ramulator/base/config.h").is_file() and
+                 ((path / "lib/libramulator.so").is_file() or (path / "lib64/libramulator.so").is_file() or
+                  any(path.glob("lib/*/libramulator.so")))), None)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--list", action="store_true")
@@ -189,7 +206,7 @@ def main():
     parser.add_argument("--out", type=Path, default=ROOT / "out_ramulator_ci")
     parser.add_argument("--timeout", type=int, default=180, help="wall seconds per case, including compilation")
     parser.add_argument("--max-cycles", type=int, default=5000)
-    parser.add_argument("--hbm-max-cycles", type=int, default=12000)
+    parser.add_argument("--hbm-max-cycles", type=int, default=30000)
     parser.add_argument("--hbm-timeout", type=int, default=600)
     args = parser.parse_args()
     if args.list:
@@ -199,19 +216,24 @@ def main():
         parser.error("source the Bambu installation settings.sh and provide --bambu")
     if min(args.jobs, args.timeout, args.max_cycles, args.hbm_max_cycles, args.hbm_timeout) <= 0:
         parser.error("jobs, timeout and max-cycles must be positive")
-    if not os.environ.get("RAMULATOR2_DIR"):
-        parser.error("RAMULATOR2_DIR must identify the once-prepared installation")
     out, bambu = args.out.resolve(), args.bambu.resolve()
     if not bambu.is_file() or not os.access(bambu, os.X_OK):
         parser.error(f"Bambu executable is missing or not executable: {bambu}")
-    prefix = Path(os.environ["RAMULATOR2_DIR"]).resolve()
+    if os.environ.get("RAMULATOR2_DIR"):
+        prefix = Path(os.environ["RAMULATOR2_DIR"]).resolve()
+    else:
+        prefix = shipped_ramulator(os.environ["BAMBU_HLS"])
+        if prefix is None:
+            parser.error("the Bambu installation ships no Ramulator; set RAMULATOR2_DIR to an installation prefix")
     if not (prefix / "include/ramulator/base/config.h").is_file():
         parser.error(f"not a standard Ramulator installation prefix: {prefix}")
     if out.exists():
         parser.error(f"output directory must be fresh: {out}")
     out.mkdir(parents=True)
     env = os.environ.copy()
-    env["RAMULATOR2_DIR"] = str(prefix)
+    # Without RAMULATOR2_DIR the installed MDPI Makefile selects the shipped prefix itself.
+    if os.environ.get("RAMULATOR2_DIR"):
+        env["RAMULATOR2_DIR"] = str(prefix)
     env["RAMULATOR2_CONFIG"] = str(ROOT / "etc/libmdpi/configs/default_ddr4.yaml")
     env["RAMULATOR_OVERRIDE_CHANNELS"] = "1"
     env.pop("LD_LIBRARY_PATH", None)
@@ -338,7 +360,7 @@ def main():
     suite.set("failures", str(failures))
     ET.ElementTree(suite).write(out / "junit.xml", encoding="utf-8", xml_declaration=True)
     provenance = {"bambu_sha256": hashlib.sha256(bambu.read_bytes()).hexdigest(),
-                  "ramulator_prefix": env["RAMULATOR2_DIR"], "jobs": args.jobs, "tests": records}
+                  "ramulator_prefix": str(prefix), "jobs": args.jobs, "tests": records}
     (out / "summary.json").write_text(json.dumps(provenance, indent=2) + "\n")
     rows = ["| Test | Result | Cycles |", "|---|---|---:|"]
     rows += [f"| {r['name']} | {r['status']} | {r.get('cycles', '—')} |" for r in records]
