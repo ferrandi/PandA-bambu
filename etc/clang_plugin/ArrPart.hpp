@@ -36,6 +36,7 @@
 #include <llvm/IR/GlobalVariable.h>
 #include <llvm/IR/Instructions.h>
 #include <llvm/Transforms/Utils/ValueMapper.h>
+#include "llvm/Analysis/ValueTracking.h"
 #include <map>
 #include <pugixml.hpp>
 #include <string>
@@ -328,6 +329,8 @@ struct ArrPartCtx
 {
    pugi::xml_document* doc;
    Function* topFn = nullptr;
+   /// Functions reachable from topFn, callees before callers. Filled by populateArrPartCtx.
+   std::vector<std::string> invTopSortFns;
    StringMap<FnPartInfo> fnTable;
    std::vector<GlobalPartInfo> globalVars;
 };
@@ -340,11 +343,13 @@ auto findPartInfoInContainer(const ValueT* value, std::vector<PartInfoT>& partit
 
 void describeArrPartRequests(const ArrPartCtx& ctx);
 void printModuleOnFile(Module& M, const std::string& outPath);
-void diffuseArrPartConfigs(ArrPartCtx& arrPartCtx, const std::vector<std::string>& workQueue);
+void diffuseArrPartConfigs(ArrPartCtx& arrPartCtx);
+/// The memory `v` points to as a whole array (through all-zero GEPs and bitcasts only), or nullptr when `v`
+/// addresses only a part of it. Two memories share a partition scheme exactly when a call links them this way.
+Value* getWholeArrayBase(Value* v);
 void populateArrPartCtx(Module& M, ArrPartCtx& arrPartCtx);
 bool isArrPartFunctionPresent(Module& M);
 FnPartInfo& getFnInfoOrDie(StringMap<FnPartInfo>& table, StringRef fnName);
-void inverseTopologicalSort(Function* fn, std::vector<std::string>& workQueue);
 bool loadXMLModule(pugi::xml_document& doc, const std::string& outdirName);
 void modifyXMLModule(ArrPartCtx& arrPartCtx, const std::string& outdirName);
 std::string getDemangled(const std::string& declname);
@@ -352,5 +357,12 @@ Function* findTopFunction(Module& M, const std::string& topFunctionNameArgPass);
 /// Position of argument argNo of F in the source signature, read from its bambu.orig_index attribute; argNo when
 /// the attribute is missing or is not a number.
 size_t getOrigIndex(const Function& F, unsigned argNo);
+Value* getUnderlyingObjectCompat(Value* v, const DataLayout& DL);
+/// Whether `base` (an Argument or AllocaInst of the function described by fnPartInfo, or a GlobalVariable) is a
+/// partitioned memory, after diffuseArrPartConfigs. fnPartInfo is nullptr for a function with no fnTable entry:
+/// it can still reach a partitioned global directly.
+bool isPartitionedMemory(const Value* base, ArrPartCtx& arrPartCtx, FnPartInfo* fnPartInfo);
+/// Same, looking up the fnTable entry of F by name: only valid before CSROA renames the functions.
+bool isPartitionedMemory(const Value* base, ArrPartCtx& arrPartCtx, const Function& F);
 
 #endif // ARR_PART_HPP

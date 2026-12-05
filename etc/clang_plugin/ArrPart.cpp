@@ -318,46 +318,16 @@ static void partsInfoUnion(std::vector<std::vector<PartInfo>*>& parts)
    }
 }
 
-static bool isWholeArrayPointer(const Value* V)
-{
-   // Direct allocation base or function argument carrying the full array.
-   if(isa<AllocaInst>(V) || isa<Argument>(V) || isa<GlobalVariable>(V))
-      return true;
-
-   // A GEP is "whole-array" only if every index is the constant zero.
-   // This covers the C array-decay pattern but not element addressing.
-   if(const auto* GEP = dyn_cast<GEPOperator>(V))
-   {
-      return std::all_of(GEP->idx_begin(), GEP->idx_end(), [](const Use& Idx) {
-         const auto* CI = dyn_cast<ConstantInt>(Idx.get());
-         return CI && CI->isZero();
-      });
-   }
-
-   // Bitcast / addrspacecast: delegate to the operand.
-   if(const auto* Cast = dyn_cast<CastInst>(V))
-   {
-      if(Cast->getOpcode() == Instruction::BitCast || Cast->getOpcode() == Instruction::AddrSpaceCast)
-         return isWholeArrayPointer(Cast->getOperand(0));
-   }
-   if(const auto* CE = dyn_cast<ConstantExpr>(V))
-   {
-      if(CE->getOpcode() == Instruction::BitCast)
-         return isWholeArrayPointer(CE->getOperand(0));
-   }
-
-   return false; // conservative: unknown provenance → not a whole-array ptr
-}
-
 /// Walks back through whole-array GEPs and bitcasts to the memory a pointer refers to.
 /// Returns nullptr when the pointer addresses only a part of the memory (or its origin is unknown).
-static Value* getWholeArrayBase(Value* v)
+Value* getWholeArrayBase(Value* v)
 {
    while(!isa<AllocaInst>(v) && !isa<Argument>(v) && !isa<GlobalVariable>(v))
    {
-      if(isa<GEPOperator>(v) && isWholeArrayPointer(v))
+      auto* gep = dyn_cast<GEPOperator>(v);
+      if(gep && gep->hasAllZeroIndices())
       {
-         v = cast<GEPOperator>(v)->getPointerOperand();
+         v = gep->getPointerOperand();
       }
       else if(isa<BitCastOperator>(v))
       {
@@ -371,7 +341,8 @@ static Value* getWholeArrayBase(Value* v)
    return v;
 }
 
-/// Down: formal arguments of the (tracked) callees receiving `ptr` as a whole array.
+/// Down: formal arguments of the (tracked) callees receiving `ptr` as a whole array. Any other user
+/// (loads, stores, GEPs to an element) addresses a part of the memory, so it is not an edge.
 static void pushCalleeArgs(Value* ptr, const std::set<Function*>& tracked, std::vector<Value*>& out)
 {
    for(Use& use : ptr->uses())
@@ -381,14 +352,21 @@ static void pushCalleeArgs(Value* ptr, const std::set<Function*>& tracked, std::
       {
          Function* calledFn = callInst->getCalledFunction();
          const auto idxParam = use.getOperandNo();
-         if(tracked.count(calledFn) && idxParam < calledFn->arg_size())
+         if(tracked.count(calledFn) && tracked.count(callInst->getFunction()) && idxParam < calledFn->arg_size())
          {
             out.push_back(GET_ARG_PT(calledFn, idxParam));
          }
       }
-      else if((isa<GEPOperator>(user) && isWholeArrayPointer(user)) || isa<BitCastOperator>(user))
+      else if(isa<BitCastOperator>(user))
       {
          pushCalleeArgs(user, tracked, out);
+      }
+      else if(auto* gep = dyn_cast<GEPOperator>(user))
+      {
+         if(gep->hasAllZeroIndices())
+         {
+            pushCalleeArgs(gep, tracked, out);
+         }
       }
    }
 }
@@ -404,10 +382,22 @@ static void pushCallerMemories(Argument* arg, const std::set<Function*>& tracked
       {
          continue;
       }
-      if(auto* base = getWholeArrayBase(callInst->getArgOperand(arg->getArgNo())))
+
+      auto* base = getWholeArrayBase(callInst->getArgOperand(arg->getArgNo()));
+      if(base == nullptr)
       {
-         out.push_back(base);
+         llvm::errs() << "[ARR_PART] call: ";
+         callInst->print(llvm::errs());
+         llvm::errs() << "\n";
+         REPORT_FATAL_ERROR_WITH_REPORT(
+             "Array partitioning: parameter " + Twine(getOrigIndex(*fn, arg->getArgNo())) + " of " +
+             getDemangled(fn->getName().str()) +
+             " is partitioned, so every call must pass it a whole array, but the call in " +
+             getDemangled(callInst->getFunction()->getName().str()) +
+             " passes a part of an array (e.g. &A[i] or a row A[i]) or a pointer whose array is unknown at compile "
+             "time (selected through a phi/select, or loaded from memory)");
       }
+      out.push_back(base);
    }
 }
 
@@ -490,16 +480,39 @@ static PartitionScheme& getOrCreateScheme(ArrPartCtx& arrPartCtx, Value* v)
    return globalVars.back().scheme;
 }
 
+/// How the user wrote `mem`, for an error message: a parameter, a local array or a global array.
+static std::string describeMemory(const Value* mem)
+{
+   if(const auto* arg = dyn_cast<Argument>(mem))
+   {
+      const Function& fn = *arg->getParent();
+#if PANDA_LLVM_CLANG_MAJOR >= 5
+      const auto attr = fn.getAttributes().getParamAttr(arg->getArgNo(), "bambu.orig_name");
+#else
+      const auto attr = fn.getAttributes().getAttribute(arg->getArgNo() + 1, "bambu.orig_name");
+#endif
+      const std::string name = attr.isStringAttribute() ? "`" + attr.getValueAsString().str() + "` " : "";
+      return "parameter " + name + "(position " + std::to_string(getOrigIndex(fn, arg->getArgNo())) + ") of " +
+             getDemangled(fn.getName().str());
+   }
+   if(const auto* alloc = dyn_cast<AllocaInst>(mem))
+   {
+      const std::string name = alloc->hasName() ? "`" + alloc->getName().str() + "` " : "";
+      return "local array " + name + "in " + getDemangled(alloc->getFunction()->getName().str());
+   }
+   return "global array `" + mem->getName().str() + "`";
+}
+
 /**
  * Every memory aliased through a chain of calls (towards callers and callees, at any depth) must share
  * the same partition scheme: the connected components of the alias graph are computed starting from
  * the memories with a partition request, and the schemes of each component are merged.
  */
-void diffuseArrPartConfigs(ArrPartCtx& arrPartCtx, const std::vector<std::string>& workQueue)
+void diffuseArrPartConfigs(ArrPartCtx& arrPartCtx)
 {
    Module& M = *arrPartCtx.topFn->getParent();
    std::set<Function*> tracked;
-   for(const auto& fnName : workQueue)
+   for(const auto& fnName : arrPartCtx.invTopSortFns)
    {
       // Declarations have no body (nor architecture.xml entry): nothing to propagate through them
       Function* fn = M.getFunction(fnName);
@@ -509,38 +522,41 @@ void diffuseArrPartConfigs(ArrPartCtx& arrPartCtx, const std::vector<std::string
       }
    }
 
-   std::vector<Value*> seeds;
-   for(const auto& fnName : workQueue)
+   // The memories with a partition request, copied out: getOrCreateScheme below adds the memories reached by
+   // diffusion to fnTable and globalVars, which must neither invalidate this loop nor become requests themselves.
+   std::vector<Value*> requestedMemories;
+   for(auto& entry : arrPartCtx.fnTable)
    {
-      auto it = arrPartCtx.fnTable.find(fnName);
-      if(it == arrPartCtx.fnTable.end())
+      // A request in a function the top function never calls is ignored: CSROA never visits it
+      if(!tracked.count(entry.second.fnOriginal))
       {
          continue;
       }
-      for(const auto& argPartInfo : it->second.args)
+      for(const auto& argPartInfo : entry.second.args)
       {
-         seeds.push_back(argPartInfo.arg);
+         requestedMemories.push_back(argPartInfo.arg);
       }
-      for(const auto& allocPartInfo : it->second.allocs)
+      for(const auto& allocPartInfo : entry.second.allocs)
       {
-         seeds.push_back(allocPartInfo.inst);
+         requestedMemories.push_back(allocPartInfo.inst);
       }
-   }
-   for(const auto& globalPartInfo : arrPartCtx.globalVars)
-   {
-      seeds.push_back(globalPartInfo.var);
    }
 
-   std::set<Value*> visited;
-   for(Value* seed : seeds)
+   for(const auto& globalPartInfo : arrPartCtx.globalVars)
    {
-      if(!visited.insert(seed).second)
+      requestedMemories.push_back(globalPartInfo.var);
+   }
+
+   std::set<Value*> valuesVisited;
+   for(Value* requested : requestedMemories)
+   {
+      if(!valuesVisited.insert(requested).second)
       {
          continue;
       }
 
       std::vector<Value*> component;
-      std::vector<Value*> worklist{seed};
+      std::vector<Value*> worklist{requested};
       while(!worklist.empty())
       {
          Value* node = worklist.back();
@@ -555,7 +571,7 @@ void diffuseArrPartConfigs(ArrPartCtx& arrPartCtx, const std::vector<std::string
          }
          for(Value* neighbor : neighbors)
          {
-            if(visited.insert(neighbor).second)
+            if(valuesVisited.insert(neighbor).second)
             {
                worklist.push_back(neighbor);
             }
@@ -563,11 +579,26 @@ void diffuseArrPartConfigs(ArrPartCtx& arrPartCtx, const std::vector<std::string
       }
 
       LLVM_DEBUG(dbgs() << "\n[ARR_PART] Diffusing over " << component.size() << " memories from ";
-                 seed->print(dbgs()); dbgs() << "\n");
+                 requested->print(dbgs()); dbgs() << "\n");
       // Create all the entries first: inserting would invalidate the pointers to the schemes
       for(Value* v : component)
       {
          getOrCreateScheme(arrPartCtx, v);
+      }
+      // Same memory, same shape: partsInfoUnion would stop on a mismatch too, but without saying which memories
+      const size_t rank = getOrCreateScheme(arrPartCtx, component.front()).size();
+      for(Value* v : component)
+      {
+         const size_t otherRank = getOrCreateScheme(arrPartCtx, v).size();
+         if(otherRank != rank)
+         {
+            REPORT_FATAL_ERROR_WITH_REPORT(
+                "Array partitioning: " + describeMemory(component.front()) + " (" + std::to_string(rank) +
+                " dimensions) and " + describeMemory(v) + " (" + std::to_string(otherRank) +
+                " dimensions) are the same memory, passed through a call, so they must have the same dimensions. "
+                "Declare the parameter as an array with the dimensions of the array passed to it (e.g. "
+                "`int res[16]` instead of `int* res`)");
+         }
       }
       std::vector<std::vector<PartInfo>*> parts;
       for(Value* v : component)
@@ -642,7 +673,6 @@ static void setArrPartGlobalVar(ArrPartCtx& arrPartCtx, GlobalVariable* globalVa
 /**
  * Functions to check the assumptions of the pass
  */
-
 bool isArrPartFunctionPresent(Module& M)
 {
    Function* builtinArrPartFun = M.getFunction(BAMBU_CSROA_PARTITION_FUN_NAME);
@@ -654,8 +684,36 @@ bool isArrPartFunctionPresent(Module& M)
    return true;
 }
 
+static void inverseTopologicalSort(Function* fn, std::vector<std::string>& workQueue, std::set<Function*>& visited)
+{
+   // Marked before visiting the callees, otherwise a recursive call never terminates
+   visited.insert(fn);
+   for(auto& bb : *fn)
+   {
+      for(auto& inst : bb)
+      {
+         if(auto* callInst = dyn_cast<CallInst>(&inst))
+         {
+            Function* calledFn = callInst->getCalledFunction();
+            if(!calledFn || calledFn->isIntrinsic() || calledFn->getName() == BAMBU_CSROA_PARTITION_FUN_NAME ||
+               visited.count(calledFn))
+            {
+               continue;
+            }
+
+            inverseTopologicalSort(calledFn, workQueue, visited);
+         }
+      }
+   }
+
+   workQueue.push_back(fn->getName().str());
+}
+
 void populateArrPartCtx(Module& M, ArrPartCtx& arrPartCtx)
 {
+   std::set<Function*> visited;
+   inverseTopologicalSort(arrPartCtx.topFn, arrPartCtx.invTopSortFns, visited);
+
    LLVM_DEBUG(dbgs() << "[ARR_PART] Builtin Array Partitioning Function Use Analysis\n");
    Function* builtinArrPartFun = M.getFunction(BAMBU_CSROA_PARTITION_FUN_NAME);
    for(User* builtinUser : builtinArrPartFun->users())
@@ -731,37 +789,6 @@ void describeArrPartRequests(const ArrPartCtx& ctx)
       }
       dbgs() << "\n";
    }
-}
-
-static void inverseTopologicalSort(Function* fn, std::vector<std::string>& workQueue, std::set<Function*>& visited)
-{
-   // Marked before visiting the callees, otherwise a recursive call never terminates
-   visited.insert(fn);
-   for(auto& bb : *fn)
-   {
-      for(auto& inst : bb)
-      {
-         if(auto* callInst = dyn_cast<CallInst>(&inst))
-         {
-            Function* calledFn = callInst->getCalledFunction();
-            if(!calledFn || calledFn->isIntrinsic() || calledFn->getName() == BAMBU_CSROA_PARTITION_FUN_NAME ||
-               visited.count(calledFn))
-            {
-               continue;
-            }
-
-            inverseTopologicalSort(calledFn, workQueue, visited);
-         }
-      }
-   }
-
-   workQueue.push_back(fn->getName().str());
-}
-
-void inverseTopologicalSort(Function* fn, std::vector<std::string>& workQueue)
-{
-   std::set<Function*> visited;
-   inverseTopologicalSort(fn, workQueue, visited);
 }
 
 // ==================================================================================
@@ -1046,4 +1073,42 @@ Function* findTopFunction(Module& M, const std::string& topFunctionNameArgPass)
    }
 
    return &(*std::find_if(M.functions().begin(), M.functions().end(), pred));
+}
+
+
+Value* getUnderlyingObjectCompat(Value* v, const DataLayout& DL)
+{
+#if LLVM_VERSION_MAJOR >= 12
+   (void)DL;
+   return getUnderlyingObject(v);
+#else
+   return GetUnderlyingObject(v, DL);
+#endif
+}
+
+bool isPartitionedMemory(const Value* base, ArrPartCtx& arrPartCtx, FnPartInfo* fnPartInfo)
+{
+   if(const auto* globalVar = dyn_cast<GlobalVariable>(base))
+   {
+      return findPartInfoInContainer(globalVar, arrPartCtx.globalVars) != arrPartCtx.globalVars.end();
+   }
+   if(fnPartInfo == nullptr)
+   {
+      return false;
+   }
+   if(const auto* arg = dyn_cast<Argument>(base))
+   {
+      return findPartInfoInContainer(arg, fnPartInfo->args) != fnPartInfo->args.end();
+   }
+   if(const auto* allocaInst = dyn_cast<AllocaInst>(base))
+   {
+      return findPartInfoInContainer(allocaInst, fnPartInfo->allocs) != fnPartInfo->allocs.end();
+   }
+   return false;
+}
+
+bool isPartitionedMemory(const Value* base, ArrPartCtx& arrPartCtx, const Function& F)
+{
+   auto it = arrPartCtx.fnTable.find(F.getName());
+   return isPartitionedMemory(base, arrPartCtx, it == arrPartCtx.fnTable.end() ? nullptr : &it->second);
 }

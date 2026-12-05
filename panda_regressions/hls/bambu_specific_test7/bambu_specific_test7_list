@@ -21,3 +21,9 @@ test_complete_interface_valid.c --benchmark-name=test_complete_interface_valid -
 test_complete_interface_ovalid.c --benchmark-name=test_complete_interface_ovalid --top-fname=top_fun --generate-tb=BENCHMARKS_ROOT/testbench_complete_interface.c
 test_complete_interface_acknowledge.c --benchmark-name=test_complete_interface_acknowledge --top-fname=top_fun --generate-tb=BENCHMARKS_ROOT/testbench_complete_interface.c
 template_inline_pragma.cpp --benchmark-name=template_inline_pragma --top-fname=top_fun --generate-tb=BENCHMARKS_ROOT/testbench_complete_interface.c
+csroa_pointer_iv.cpp --benchmark-name=csroa_pointer_iv --top-fname=top --generate-tb=BENCHMARKS_ROOT/csroa_pointer_iv_tb.cpp
+csroa_decayed_2d_call.cpp --benchmark-name=csroa_decayed_2d_call_np1 --top-fname=top --generate-tb=BENCHMARKS_ROOT/csroa_decayed_2d_call_tb.cpp
+csroa_decayed_2d_call.cpp -DNP=2 --benchmark-name=csroa_decayed_2d_call_np2 --top-fname=top --generate-tb=BENCHMARKS_ROOT/csroa_decayed_2d_call_tb.cpp
+csroa_mixed_params_call.cpp --benchmark-name=csroa_mixed_params_call --top-fname=top --generate-tb=BENCHMARKS_ROOT/csroa_mixed_params_call_tb.cpp
+csroa_pointer_iv_callee.cpp --benchmark-name=csroa_pointer_iv_callee --top-fname=top --generate-tb=BENCHMARKS_ROOT/csroa_pointer_iv_callee_tb.cpp
+csroa_pointer_iv_mixed.cpp --benchmark-name=csroa_pointer_iv_mixed --top-fname=top --generate-tb=BENCHMARKS_ROOT/csroa_pointer_iv_mixed_tb.cpp

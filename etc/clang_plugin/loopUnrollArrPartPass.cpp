@@ -76,16 +76,6 @@ namespace
 #endif
    }
 
-   Value* getUnderlyingObjectCompat(Value* v, const DataLayout& DL)
-   {
-#if LLVM_VERSION_MAJOR >= 12
-      (void)DL;
-      return getUnderlyingObject(v);
-#else
-      return GetUnderlyingObject(v, DL);
-#endif
-   }
-
    void getUnderlyingObjectsCompat(llvm::Value* v, llvm::SmallVector<llvm::Value*, 4>& objects,
                                    const llvm::DataLayout& DL)
    {
@@ -880,8 +870,6 @@ namespace llvm
 
       populateArrPartCtx(M, arrPartCtx);
 
-      std::vector<std::string> invTopSortFns;
-      inverseTopologicalSort(arrPartCtx.topFn, invTopSortFns);
       LLVM_DEBUG({
          dbgs() << "\n=====================================================================\n";
          dbgs() << "[CSROA] Initial array partition requests\n";
@@ -889,7 +877,7 @@ namespace llvm
          dbgs() << "=====================================================================\n";
       });
 
-      diffuseArrPartConfigs(arrPartCtx, invTopSortFns);
+      diffuseArrPartConfigs(arrPartCtx);
 
       LLVM_DEBUG({
          dbgs() << "\n=====================================================================\n";
@@ -899,7 +887,7 @@ namespace llvm
       });
 
       bool changed = false;
-      for(const auto& fnName : invTopSortFns)
+      for(const auto& fnName : arrPartCtx.invTopSortFns)
       {
          Function* fn = M.getFunction(fnName);
          LLVM_DEBUG(dbgs() << "[UNROLL] Analyzing function for loop unrolling: " << fn->getName() << "\n");
