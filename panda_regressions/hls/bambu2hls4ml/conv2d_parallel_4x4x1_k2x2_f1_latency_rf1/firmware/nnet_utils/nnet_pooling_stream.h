@@ -189,7 +189,7 @@ void compute_pool_buffer_2d(const data_T &in_elem,
 
     // Can compute pooling output
     if ((sX - lShiftX) == 0 && (sY - lShiftY) == 0 && pY > lShiftY - 1 && pX > lShiftX - 1) {
-    // Unrolled as Vitis does through the PIPELINE of ReadInputWidth: rolled, kernel_data and res_pack are indexed at
+    // Unrolled, as the PIPELINE of ReadInputWidth in hls4ml implies: rolled, kernel_data and res_pack are indexed at
     // run time, and bambu reads the partitioned window through the memory bus shared by the dataflow modules.
     FiltLoop:
         #pragma clang loop unroll(full)
@@ -239,7 +239,7 @@ void pooling2d_buffer_cl(hls::stream<data_T> &data, hls::stream<res_T> &res) {
 
     static ap_shift_reg<typename data_T::value_type, CONFIG_T::in_width> line_buffer[MAX(CONFIG_T::pool_height - 1, 1)]
                                                                                     [CONFIG_T::n_filt];
-    // dim = 0 (Vitis uses dim = 2): every row of every channel is a separate object, so bambu keeps each
+    // dim = 0 (hls4ml uses dim = 2): every row of every channel is a separate object, so bambu keeps each
     // line buffer as its own small memory instead of an array of whole ap_shift_reg structs as wide words
     #pragma HLS ARRAY_PARTITION variable = line_buffer complete dim = 0
 

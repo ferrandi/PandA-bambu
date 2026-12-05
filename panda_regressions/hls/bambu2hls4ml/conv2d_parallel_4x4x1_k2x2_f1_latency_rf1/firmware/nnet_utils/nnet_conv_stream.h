@@ -180,7 +180,7 @@ void kernel_shift_1d(const data_T &in_elem,
     // Shift kernel_window by one step to the left (manual shift operation)
     static const int filt_width = CONFIG_T::filt_width - 1;
 KernelShiftWidth:
-    #pragma clang loop unroll(full) // Vitis: #pragma HLS PIPELINE II = 1
+    #pragma clang loop unroll(full) // hls4ml pipelines this loop (II = 1)
     for (int i_iw = 0; i_iw < filt_width; i_iw++) {
     KernelShiftChannel:
         #pragma clang loop unroll(full)
@@ -210,7 +210,7 @@ void kernel_shift_2d(
     // Shift kernel_window by one step to the left (manual shift operation)
     static const int filt_width = CONFIG_T::filt_width - 1;
 KernelShiftWidth:
-    #pragma clang loop unroll(full) // Vitis: #pragma HLS PIPELINE II = 1
+    #pragma clang loop unroll(full) // hls4ml pipelines this loop (II = 1)
     for (int i_iw = 0; i_iw < filt_width; i_iw++) {
     KernelShiftHeight:
         #pragma clang loop unroll(full)
@@ -262,7 +262,7 @@ UpdateBuffer:
     }
 
 LineBufferDataIn:
-    #pragma clang loop unroll(full) // Vitis: the whole function is pipelined
+    #pragma clang loop unroll(full) // hls4ml pipelines the whole function
     for (int i_ic = 0; i_ic < CONFIG_T::n_chan; i_ic++) {
     // Shift the shift buffer into the line buffer
     LineBufferShift:

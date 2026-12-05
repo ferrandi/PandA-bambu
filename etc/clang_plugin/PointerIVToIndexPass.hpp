@@ -31,7 +31,7 @@ namespace llvm
 
    /// Turn a loop-carried pointer walking an object (`*(res++)`, which SROA promotes to
    /// `p = phi T* [start, preheader], [gep T, p, C, latch]`) back into `start` + an integer
-   /// index of the DataLayout index type, the way Vitis' "Eliminate pointer selection" does.
+   /// index of the DataLayout index type.
    /// CSROA can only partition accesses expressed as GEPs from the object itself: `p` is
    /// replaced by `gep T, start, idx`, and the GEPs chained on it are flattened by GEPChainFoldPass.
    /// Only pointers rooted at a partitioned memory (isPartitionedMemory) are rewritten.
