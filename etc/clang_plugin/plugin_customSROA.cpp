@@ -1836,16 +1836,13 @@ namespace
    /// The bytes a function reaches through a pointer parameter, following the pointer through GEPs,
    /// casts and direct calls. GEP indices are bounded with scalar evolution, so a loop walking the
    /// pointer has a finite range once its trip count is known. Anything else the pointer meets (a
-   /// phi, a select, a store of the pointer itself, a return, an indirect call) makes the reach
-   /// unknown.
+   /// phi, a select, a store of the pointer itself, a return, an indirect call, a function whose
+   /// body is not in the module) makes the reach unknown.
    class ParamReach
    {
       static constexpr unsigned maxCallDepth = 16;
 
       const DataLayout& DL;
-      /// What a function without a body is assumed to reach: the element the call operand
-      /// addresses, as the library functions taking an element pointer (sincos, modf, frexp) do.
-      const uint64_t externalExtent;
       std::map<Function*, std::unique_ptr<BankOracle::FunctionAnalyses>> analyses;
       SmallVector<const Argument*, 8> active;
 
@@ -1961,7 +1958,7 @@ namespace
       }
 
     public:
-      ParamReach(const DataLayout& dataLayout, uint64_t extent) : DL(dataLayout), externalExtent(extent)
+      explicit ParamReach(const DataLayout& dataLayout) : DL(dataLayout)
       {
       }
 
@@ -1970,12 +1967,8 @@ namespace
       bool reach(Argument* param, const ConstantRange& offset, ByteRange& out)
       {
          Function* fn = param->getParent();
-         if(fn->isDeclaration())
-         {
-            addAccess(offset, externalExtent, out);
-            return true;
-         }
-         if(llvm::is_contained(active, param) || active.size() >= maxCallDepth)
+         // A library function or builtin (strlen, sincos, ...) may walk any number of elements.
+         if(fn->isDeclaration() || llvm::is_contained(active, param) || active.size() >= maxCallDepth)
          {
             return false;
          }
@@ -2025,26 +2018,13 @@ namespace
       }
       const uint64_t cellSize = strides[lastPartitioned + 1];
 
-      // The size of what the operand addresses, for a callee without a body.
-      uint64_t extent = elemSize;
-      for(User* link : chain.links)
-      {
-         if(auto* gep = dyn_cast<GEPOperator>(link))
-         {
-            SmallVector<Value*, 4> idxs(gep->idx_begin(), gep->idx_end());
-            if(Type* addressed = GetElementPtrInst::getIndexedType(gep->getSourceElementType(), idxs))
-            {
-               extent = addressed->isSized() ? static_cast<uint64_t>(DL.getTypeAllocSize(addressed)) : elemSize;
-            }
-         }
-      }
-
-      ParamReach paramReach(DL, extent);
+      ParamReach paramReach(DL);
       ByteRange reach;
       if(!paramReach.reach(GET_ARG_PT(callee, paramNo), ConstantRange(APInt(64, 0)), reach))
       {
          reject("the callee uses an element pointer of a partitioned object in a way whose reach cannot be bounded "
-                "(the pointer escapes or is merged with another one, an index is unbounded, or a call is indirect)");
+                "(the pointer escapes or is merged with another one, an index is unbounded, a call is indirect or "
+                "reaches a function whose body is not available, such as a library function)");
       }
       if(reach.empty())
       {
