@@ -26,7 +26,8 @@ name: Full Regressions Clang
 #   campaign commit while full-ci/campaign may move.
 # - Dispatcher runs share a concurrency group: one works at a time, and the
 #   latest wake-up waits for it instead of being dropped. Closing the issues
-#   fixed by a push and restarting run outside that group.
+#   fixed by a push and requesting a restart run outside that group; only
+#   dispatcher runs move full-ci/campaign.
 
 run-name: ${{ inputs.task && format('Full Clang task {0} @ {1}', inputs.task, github.sha) || inputs.release-gate && format('Full Clang release gate @ {0}', github.sha) || 'Full Clang dispatcher' }}
 
@@ -71,7 +72,6 @@ jobs:
     permissions:
       actions: write
       contents: write
-      statuses: write
     steps:
       - name: Checkout the campaign scripts of dev/panda
         uses: actions/checkout@v5
@@ -79,7 +79,7 @@ jobs:
           ref: dev/panda
           sparse-checkout: .github/scripts
           persist-credentials: false
-      - name: Move the campaign to the head of dev/panda
+      - name: Ask the dispatcher for a new campaign from the head of dev/panda
         env:
           GH_TOKEN: ${{ github.token }}
         run: python3 "$campaign" restart
@@ -148,10 +148,11 @@ jobs:
   # its own (a job skipped after a failed need would report success), and the names
   # are the required ones only in a release gate run: a job skipped by its condition
   # still reports a check, which would otherwise count as passed on every commit
-  # that another run of this workflow touches.
+  # that another run of this workflow touches. The name uses the same condition as
+  # the if, so a job named as a required check always runs.
   release-build:
     if: ${{ inputs.release-gate && !inputs.task }}
-    name: ${{ inputs.release-gate && 'build / build' || 'release gate (build)' }}
+    name: ${{ inputs.release-gate && !inputs.task && 'build / build' || 'release gate (build)' }}
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -169,7 +170,7 @@ jobs:
 
   release-success:
     if: ${{ inputs.release-gate && !inputs.task }}
-    name: ${{ inputs.release-gate && 'success' || 'release gate (success)' }}
+    name: ${{ inputs.release-gate && !inputs.task && 'success' || 'release gate (success)' }}
     runs-on: ubuntu-latest
     permissions:
       contents: read
