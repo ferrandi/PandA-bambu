@@ -47,6 +47,8 @@
 #include "time_info.hpp"
 #include "utility.hpp"
 
+#include <pugixml.hpp>
+
 create_ir_manager::create_ir_manager(const ParameterConstRef _parameters, const application_managerRef _AppM,
                                      const DesignFlowManager& _design_flow_manager)
     : ApplicationFrontendFlowStep(_AppM, CREATE_IR_MANAGER, _design_flow_manager, _parameters)
@@ -217,6 +219,30 @@ DesignFlowStep_Status create_ir_manager::Exec()
                           debug_level);
    }
 
+   /// The frontend may rewrite the architecture file (e.g., after array partitioning): the copy in the temporary
+   /// directory is always the one to use, never the user-supplied original
+   const auto arch_filename =
+       parameters->getOption<std::filesystem::path>(OPT_output_temporary_directory) / "architecture.xml";
+   if(parameters->isOption(OPT_architecture_xml))
+   {
+      const auto user_arch_filename = parameters->getOption<std::filesystem::path>(OPT_architecture_xml);
+      // Report a malformed file by its own name, not by the name of the copy that ModuleArchitecture loads (with raw
+      // input no frontend plugin reads it first)
+      pugi::xml_document user_arch;
+      if(const auto result = user_arch.load_file(user_arch_filename.c_str()); !result)
+      {
+         THROW_ERROR("Unable to parse the architecture XML " + user_arch_filename.string() + ": " +
+                     result.description());
+      }
+      std::error_code ec;
+      std::filesystem::copy_file(user_arch_filename, arch_filename, ec);
+      if(ec)
+      {
+         THROW_ERROR("Cannot copy architecture XML " + user_arch_filename.string() + " to " + arch_filename.string() +
+                     ": " + ec.message());
+      }
+   }
+
    if(parameters->getOption<Parameters_FileFormat>(OPT_input_format) == Parameters_FileFormat::FF_RAW)
    {
       if(output_level >= OUTPUT_LEVEL_MINIMUM)
@@ -259,21 +285,6 @@ DesignFlowStep_Status create_ir_manager::Exec()
       CompilerWrapper compiler_wrapper(parameters,
                                        parameters->getOption<CompilerWrapper_CompilerTarget>(OPT_default_compiler));
       const auto cost_table = createCostTable();
-      if(parameters->isOption(OPT_architecture_xml))
-      {
-         const auto arch_file = parameters->getOption<std::filesystem::path>(OPT_architecture_xml);
-         const auto dest_arch_file =
-             parameters->getOption<std::filesystem::path>(OPT_output_temporary_directory) / "architecture.xml";
-
-         std::error_code ec;
-         std::filesystem::copy_file(arch_file, dest_arch_file, ec);
-         // This should NEVER be true since output_temporary_directory is deleted at the beginning of each run
-         if(ec)
-         {
-            THROW_ERROR("architecture.xml is already present in " + dest_arch_file.string());
-         }
-      }
-
       compiler_wrapper.FillIRManager(TM, AppM->input_files, cost_table);
 
       if(debug_level >= DEBUG_LEVEL_PEDANTIC)
@@ -289,11 +300,7 @@ DesignFlowStep_Status create_ir_manager::Exec()
 
    const auto HLSMgr = GetPointer<HLS_manager>(AppM);
    THROW_ASSERT(HLSMgr, "");
-   const auto arch_filename =
-       parameters->isOption(OPT_architecture_xml) ?
-           parameters->getOption<std::string>(OPT_architecture_xml) :
-           (parameters->getOption<std::string>(OPT_output_temporary_directory) + "/architecture.xml");
-   HLSMgr->module_arch = refcount<ModuleArchitecture>(new ModuleArchitecture(arch_filename));
+   HLSMgr->module_arch = refcount<ModuleArchitecture>(new ModuleArchitecture(arch_filename.string()));
 
    for(auto& [symbol, arch] : *HLSMgr->module_arch)
    {

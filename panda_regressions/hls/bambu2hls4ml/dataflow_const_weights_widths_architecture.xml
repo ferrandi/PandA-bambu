@@ -1,0 +1,13 @@
+<?xml version="1.0"?>
+<module>
+  <function dataflow_top="1" inline="off" name="dataflow_const_weights_widths" symbol="_Z29dataflow_const_weights_widthsRN3hls6streamIiLi0EEES2_">
+    <bundles>
+      <bundle mode="axis" name="input"/>
+      <bundle mode="axis" name="output"/>
+    </bundles>
+    <parameters>
+      <parameter bundle="input" extent_known="0" includes="" index="0" original_typename="hls::stream&lt;int&gt;&amp;" port="input" size_in_bytes="4" source_restrict="0" typename="hls::stream&lt;int&gt;&amp;"/>
+      <parameter bundle="output" extent_known="0" includes="" index="1" original_typename="hls::stream&lt;int&gt;&amp;" port="output" size_in_bytes="4" source_restrict="0" typename="hls::stream&lt;int&gt;&amp;"/>
+    </parameters>
+  </function>
+</module>
