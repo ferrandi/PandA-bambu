@@ -1,0 +1,13 @@
+<?xml version="1.0"?>
+<module>
+  <function name="top_fun" symbol="top_fun">
+    <bundles>
+      <bundle mode="array" name="in"/>
+      <bundle mode="array" name="out"/>
+    </bundles>
+    <parameters>
+      <parameter array_dims="8" bundle="in" elem_count="8" extent_known="1" includes="" index="0" original_typename="int*" port="in" size_in_bytes="32" source_restrict="0" typename="int*"/>
+      <parameter array_dims="8" bundle="out" elem_count="8" extent_known="1" includes="" index="1" original_typename="int*" port="out" size_in_bytes="32" source_restrict="0" typename="int*"/>
+    </parameters>
+  </function>
+</module>
