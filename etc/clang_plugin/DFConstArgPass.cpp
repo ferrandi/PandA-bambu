@@ -42,6 +42,7 @@
 #include "llvm/IR/Constants.h"
 #include "llvm/IR/GlobalVariable.h"
 #include "llvm/IR/IRBuilder.h"
+#include "llvm/IR/InstIterator.h"
 #include "llvm/IR/InstrTypes.h"
 #include "llvm/IR/Instructions.h"
 #include "llvm/IR/Operator.h"
@@ -51,6 +52,8 @@
 
 #include "debug_print.hpp"
 
+#include <cerrno>
+#include <cstdlib>
 #include <map>
 #include <pugixml.hpp>
 #include <string>
@@ -137,6 +140,60 @@ namespace
       }
       return GV->hasLocalLinkage() && onlyRead(GV);
    }
+
+   // The index attribute of a parameter in architecture.xml, or `invalid` when it is missing or is not a decimal
+   // integer: pugixml's as_uint() reads "bad" as 0.
+   unsigned parseIndex(const pugi::xml_attribute& attr, unsigned invalid)
+   {
+      const std::string text = attr.value();
+      if(text.empty() || text.find_first_not_of("0123456789") != std::string::npos)
+      {
+         return invalid;
+      }
+      errno = 0;
+      const auto value = std::strtoul(text.c_str(), nullptr, 10);
+      if(errno == ERANGE || value >= invalid)
+      {
+         return invalid;
+      }
+      return static_cast<unsigned>(value);
+   }
+
+   // allocsize names its arguments by position. Renumbered for the signature without the removed arguments; an
+   // invalid attribute (to be dropped, it is only a hint) when it names one of them.
+   Attribute remapAllocSize(LLVMContext& C, const Attribute& A, ArrayRef<unsigned> removed)
+   {
+      auto args = A.getAllocSizeArgs();
+      bool valid = true;
+      const auto remap = [&](unsigned i) {
+         valid &= !llvm::is_contained(removed, i);
+         return i - static_cast<unsigned>(llvm::count_if(removed, [&](unsigned r) { return r < i; }));
+      };
+      const auto elem_size = remap(args.first);
+      if(args.second)
+      {
+         args.second = remap(*args.second);
+      }
+      return valid ? Attribute::getWithAllocSizeArgs(C, elem_size, args.second) : Attribute();
+   }
+
+   // The function attributes of a call or of a function after the removal of the arguments.
+   AttributeSet remapFnAttrs(LLVMContext& C, AttributeSet attrs, ArrayRef<unsigned> removed)
+   {
+      if(!attrs.hasAttribute(Attribute::AllocSize))
+      {
+         return attrs;
+      }
+      const auto A = remapAllocSize(C, attrs.getAttribute(Attribute::AllocSize), removed);
+      attrs = attrs.removeAttribute(C, Attribute::AllocSize);
+      return A.isValid() ? attrs.addAttributes(C, AttributeSet::get(C, ArrayRef<Attribute>(A))) : attrs;
+   }
+
+   bool isMustTail(const CallBase* CB)
+   {
+      const auto* CI = dyn_cast<CallInst>(CB);
+      return CI && CI->isMustTailCall();
+   }
 } // namespace
 
 namespace llvm
@@ -183,6 +240,14 @@ namespace llvm
          if(is_dataflow && F && !F->isDeclaration() && !isTop(*F) &&
             !llvm::any_of(dataflow_functions, [&](const FunctionInfo& info) { return info.F == F; }))
          {
+            // In a file compiled on its own and linked afterwards, the calls of the other files are not visible:
+            // they would keep the old signature. Only a module with local linkage has all its calls here.
+            if(partialModule && !F->hasLocalLinkage())
+            {
+               LLVM_DEBUG(dbgs() << "[DFConstArgProp] Dataflow module " << F->getName()
+                                 << " skipped: it can be called from the other files linked with this one\n");
+               continue;
+            }
             FunctionInfo f_info = {F, std::map<std::string, BundleInfo>(), std::vector<pugi::xml_node>(), ""};
 
             for(auto bundle : f.child("bundles").children("bundle"))
@@ -203,13 +268,13 @@ namespace llvm
 
             for(auto param : xml_params)
             {
-               const auto index = param.attribute("index").as_uint(n_params);
+               const auto index = parseIndex(param.attribute("index"), n_params);
 
                if(index >= n_params || !f_info.parameters[index].empty())
                {
                   if(f_info.mismatch.empty())
                      f_info.mismatch = "parameter index '" + std::string(param.attribute("index").value()) +
-                                       "' is missing, out of range or repeated";
+                                       "' is missing, not a number, out of range or repeated";
                   break;
                }
 
@@ -238,15 +303,27 @@ namespace llvm
             }
             std::vector<CallBase*> calls;
             auto same_type = true;
+            // A recursive call would be cloned into the new function still calling F, which is then erased. A
+            // musttail call requires the caller and the callee to have the same parameters, so neither a
+            // musttail call to F nor one inside F survives a change of the signature of F.
+            auto keep_signature = false;
             for(auto& U : F->uses())
             {
                if(auto* CB = dyn_cast<CallBase>(U.getUser()); CB && CB->isCallee(&U))
                {
                   calls.push_back(CB);
                   same_type &= CB->getFunctionType() == F->getFunctionType();
+                  keep_signature |= CB->getFunction() == F || isMustTail(CB);
                }
             }
-            if(calls.empty() || !same_type)
+            if(calls.empty() || !same_type || keep_signature)
+            {
+               continue;
+            }
+            if(llvm::any_of(instructions(*F), [](const Instruction& I) {
+                  const auto* CB = dyn_cast<CallBase>(&I);
+                  return CB && isMustTail(CB);
+               }))
             {
                continue;
             }
@@ -355,6 +432,15 @@ namespace llvm
             }
             SmallVector<ReturnInst*, 8> returns;
             CloneFunctionInto(NewF, F, VMap, CloneFunctionChangeType::LocalChangesOnly, returns);
+            if(NewF->hasFnAttribute(Attribute::AllocSize))
+            {
+               const auto A = remapAllocSize(M.getContext(), NewF->getFnAttribute(Attribute::AllocSize), removed_args);
+               NewF->removeFnAttr(Attribute::AllocSize);
+               if(A.isValid())
+               {
+                  NewF->addFnAttr(A);
+               }
+            }
 
             // Every call to F becomes a call to NewF without the removed arguments.
             for(auto* CB : calls)
@@ -392,10 +478,13 @@ namespace llvm
                }
                NewCB->setCallingConv(CB->getCallingConv());
 #if LLVM_VERSION_MAJOR >= 14
-               NewCB->setAttributes(AttributeList::get(M.getContext(), PAL.getFnAttrs(), PAL.getRetAttrs(), arg_attrs));
+               NewCB->setAttributes(AttributeList::get(M.getContext(),
+                                                       remapFnAttrs(M.getContext(), PAL.getFnAttrs(), removed_args),
+                                                       PAL.getRetAttrs(), arg_attrs));
 #else
                NewCB->setAttributes(
-                   AttributeList::get(M.getContext(), PAL.getFnAttributes(), PAL.getRetAttributes(), arg_attrs));
+                   AttributeList::get(M.getContext(), remapFnAttrs(M.getContext(), PAL.getFnAttributes(), removed_args),
+                                      PAL.getRetAttributes(), arg_attrs));
 #endif
                NewCB->setDebugLoc(CB->getDebugLoc());
                NewCB->copyMetadata(*CB, {LLVMContext::MD_prof, LLVMContext::MD_dbg});

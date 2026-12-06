@@ -55,12 +55,16 @@ namespace llvm
    /// bambu.orig_index (and bambu.orig_name when missing) for the new positions. A module that loses an argument
    /// must have an entry matching its LLVM signature (parameter count and indices), otherwise it is a fatal error.
    /// The modules that keep all their arguments are not checked.
+   /// The signature is kept when it cannot change safely: a module called recursively, a musttail call to the module
+   /// or inside it, and, in a file compiled on its own before the link, a module the other files can call.
    struct DFConstArgPass : public PassInfoMixin<DFConstArgPass>
    {
       /// topFnNames: comma separated top functions, which are never rewritten.
       /// outdirName: directory holding the architecture.xml that lists the dataflow modules.
-      DFConstArgPass(std::string topFnNames, std::string outdirName)
-          : topFnNames(std::move(topFnNames)), outdirName(std::move(outdirName))
+      /// partialModule: the module is one of several files linked afterwards, so the calls of an external
+      /// module are not all visible and only the modules with local linkage are rewritten.
+      DFConstArgPass(std::string topFnNames, std::string outdirName, bool partialModule = false)
+          : topFnNames(std::move(topFnNames)), outdirName(std::move(outdirName)), partialModule(partialModule)
       {
       }
 
@@ -69,6 +73,7 @@ namespace llvm
     private:
       std::string topFnNames;
       std::string outdirName;
+      bool partialModule;
 
       bool isTop(const Function& F) const;
    };

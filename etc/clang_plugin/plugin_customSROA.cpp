@@ -213,6 +213,11 @@ namespace
 
    cl::opt<bool> debug_lock("panda-lock-csroa", cl::init(false), cl::desc("Obtain default from a run"));
 
+   /// Set by bambu when this file is compiled on its own and linked with the others afterwards.
+   cl::opt<bool> partialModule_CSROA("panda-csroa-partial-module", cl::init(false),
+                                     cl::desc("The module is linked with other files afterwards: keep the signature "
+                                              "of the dataflow modules they can call"));
+
    /// Kill switch for the reachable-bank analysis of section "bank range analysis" below. Off
    /// means every dynamically indexed access gets a case per bank, which is what this pass did
    /// before the analysis existed - the way to bisect a regression without rebuilding.
@@ -3951,7 +3956,7 @@ llvm::PassPluginLibraryInfo getCustomSROAInfo()
                  // internal functions, DFConstArgPass for the dataflow modules, which topfname keeps
                  // external: there the constant is folded into the module and the parameter is removed from
                  // its signature and from its calls.
-                 MPM.addPass(llvm::DFConstArgPass(topFunctionName_CSROA, pandaTempPath));
+                 MPM.addPass(llvm::DFConstArgPass(topFunctionName_CSROA, pandaTempPath, partialModule_CSROA));
                  MPM.addPass(llvm::IPSCCPPass());
                  MPM.addPass(llvm::GlobalOptPass());
                  MPM.addPass(llvm::createModuleToFunctionPassAdaptor(llvm::PromotePass()));
@@ -4034,7 +4039,7 @@ llvm::PassPluginLibraryInfo getCustomSROAInfo()
                  // MPM.addPass(llvm::PrintModulePass());
 
                  // Fold again what inlining exposed at module scope.
-                 MPM.addPass(llvm::DFConstArgPass(topFunctionName_CSROA, pandaTempPath));
+                 MPM.addPass(llvm::DFConstArgPass(topFunctionName_CSROA, pandaTempPath, partialModule_CSROA));
                  MPM.addPass(llvm::IPSCCPPass());
                  MPM.addPass(llvm::GlobalOptPass());
                  MPM.addPass(llvm::DeadArgumentEliminationPass());
@@ -4120,6 +4125,12 @@ llvm::PassPluginLibraryInfo getCustomSROAInfo()
                  if(Name == "scalarizeSingletonBanks")
                  {
                     MPM.addPass(llvm::ScalarizeSingletonBanksPass());
+                    return true;
+                 }
+                 // DFConstArgPass alone, for the IR cases in etc/clang_plugin/test_DFConstArgPass.
+                 if(Name == "dfConstArg")
+                 {
+                    MPM.addPass(llvm::DFConstArgPass(topFunctionName_CSROA, pandaTempPath, partialModule_CSROA));
                     return true;
                  }
                  return false;
