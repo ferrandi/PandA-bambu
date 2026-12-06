@@ -19,7 +19,17 @@ times, which points at the CI rather than at the code. Once every such issue is
 closed (a pull request merged into dev/panda with "Fixes #N" closes it), a new
 campaign starts from the head of dev/panda. When every task passes, the
 dispatcher pins the commit on a branch full-ci/release-<sha12>, which nothing
-moves afterwards, and opens a release pull request from it to main.
+moves afterwards, and opens a release pull request from it to main. A pull
+request opened with GITHUB_TOKEN triggers no workflow, so the dispatcher then
+runs the release gate of the workflow on that branch: its jobs report the
+checks that the protection of main requires, and pass only if the campaign
+passed on the commit.
+
+Every wake-up of the dispatcher comes from a push to dev/panda, the end of a
+task run, a dispatcher run that hands over, or the cron; GitHub runs the cron
+only from the default branch, so it starts with the first release. gh calls
+are retried on transient errors, and a dispatcher pass that still fails is
+retried by the same run, so an API error does not end the chain of wake-ups.
 
 Commands:
   tasks                       print the task list
@@ -29,6 +39,7 @@ Commands:
                               without RESULT it is derived from the job results in $NEEDS
   dispatch                    advance the campaign
   restart                     start a new campaign from the head of dev/panda
+  release-gate                pass only if the campaign passed on GITHUB_SHA
   close-fixed BEFORE AFTER    close failure issues fixed by the pull requests of a push
 
 Writes are printed instead of performed with --dry-run.
@@ -42,6 +53,7 @@ import re
 import subprocess
 import sys
 import time
+import urllib.parse
 import xml.etree.ElementTree as ET
 
 REPO = os.environ.get("GITHUB_REPOSITORY", "ferrandi/PandA-bambu")
@@ -57,6 +69,18 @@ LABEL = "full-ci-failure"
 PACKAGE_PREFIX = "bambu-clang-full-"
 DISPATCHER_TITLE = "Full Clang dispatcher"
 TASK_TITLE = re.compile(r"^Full Clang task (\S+) @ ([0-9a-f]{40})")
+GATE_TITLE = re.compile(r"^Full Clang release gate @ ([0-9a-f]{40})")
+# The checks that the protection of main requires, as GitHub Actions check runs. A pull
+# request opened with GITHUB_TOKEN triggers no workflow, so the dispatcher runs the
+# release gate of full-clang.yml on the release branch to report them.
+RELEASE_CHECKS = ("build / build", "success")
+ACTIONS_APP_ID = 15368  # the GitHub Actions app, which main's required checks name
+# gh failures worth retrying: server errors, rate limits and network trouble.
+TRANSIENT = re.compile(r"HTTP (?:5\d\d|429)|rate limit|timeout|timed out|connection (?:reset|refused)|"
+                       r"unexpected EOF|TLS handshake|temporary failure", re.IGNORECASE)
+RETRY_DELAYS = (10, 30, 90)
+# Pause of the dispatcher before it retries a pass that failed on a GitHub API error.
+ERROR_PAUSE = 300
 ACTIVE_STATES = ("queued", "in_progress", "waiting", "pending", "requested")
 # A task whose run ends cancelled (error), or is lost with its status left
 # pending, this many times counts as failed and opens an issue.
@@ -257,23 +281,34 @@ def find_task(task_id):
 # ---------------------------------------------------------------------------
 # GitHub access through the gh CLI (GH_TOKEN in the workflow).
 
-def gh(*args, data=None, write=False, check=True):
+def gh(*args, data=None, write=False, check=True, retry=None):
+    """Run gh. Reads, and writes that are safe to repeat (retry=True), are retried on
+    transient errors; other writes are not, since a failed one may have taken effect."""
     if write and DRY_RUN:
         print("[dry-run] gh " + " ".join(args) + (" " + json.dumps(data) if data is not None else ""))
         return ""
+    if retry is None:
+        retry = not write
     cmd = ["gh", *args]
     if data is not None:
         cmd += ["--input", "-"]
-    proc = subprocess.run(cmd, input=json.dumps(data) if data is not None else None,
-                          capture_output=True, text=True)
+    for delay in (*RETRY_DELAYS, None):
+        proc = subprocess.run(cmd, input=json.dumps(data) if data is not None else None,
+                              capture_output=True, text=True)
+        if proc.returncode == 0 or not retry or delay is None or not TRANSIENT.search(proc.stderr):
+            break
+        print(f"gh {' '.join(args)} failed ({proc.stderr.strip()[:200]}); retrying in {delay} s", flush=True)
+        time.sleep(delay)
     if check and proc.returncode != 0:
         raise RuntimeError(f"gh {' '.join(args)} failed: {proc.stderr.strip()}")
     return proc.stdout
 
 
 def api(path, method="GET", data=None, check=True):
+    # PATCH, PUT, DELETE and posting a commit status can be repeated; other POSTs cannot.
+    retry = method != "POST" or "/statuses/" in path
     out = gh("api", "-X", method, "-H", "Accept: application/vnd.github+json", path,
-             data=data, write=method != "GET", check=check)
+             data=data, write=method != "GET", check=check, retry=retry)
     return json.loads(out) if out.strip() else None
 
 
@@ -348,11 +383,16 @@ def workflow_id():
     return api(repo_path(f"actions/workflows/{WORKFLOW}"))["id"]
 
 
-def dispatch_workflow(ref, **inputs):
+def dispatch_workflow(ref, retry=False, **inputs):
     args = ["workflow", "run", WORKFLOW, "--repo", REPO, "--ref", ref]
     for key, value in inputs.items():
         args += ["-f", f"{key}={value}"]
-    gh(*args, write=True)
+    gh(*args, write=True, retry=retry)
+
+
+def wake_dispatcher():
+    """Start a dispatcher run. Retried: a duplicate wake-up only waits in the concurrency group."""
+    dispatch_workflow(DEV_BRANCH, retry=True)
 
 
 def campaign_ref(sha):
@@ -495,6 +535,19 @@ def failed_tests(reports_dir, limit=60):
 
 def cmd_finish(args):
     task = find_task(args.task)
+    try:
+        record_result(task, args)
+    except RuntimeError as error:
+        # Wake the dispatcher all the same: it runs again a task whose result was
+        # not posted, and opens the missing issue of a failure that was.
+        wake_dispatcher()
+        raise error
+    # Wake the dispatcher so the next task starts without waiting for the cron.
+    wake_dispatcher()
+
+
+def record_result(task, args):
+    """Post the result of the task, and open or close its failure issue."""
     sha = os.environ["GITHUB_SHA"]
     result = args.result or needs_result(task, json.loads(os.environ.get("NEEDS") or "{}"))
     state = {"success": "success", "failure": "failure"}.get(result, "error")
@@ -541,8 +594,6 @@ def cmd_finish(args):
             api(repo_path(f"issues/{issue['number']}/comments"), "POST",
                 {"body": f"The task passed on a re-run: {run_url()}"})
             api(repo_path(f"issues/{issue['number']}"), "PATCH", {"state": "closed"})
-    # Wake the dispatcher so the next task starts without waiting for the cron.
-    dispatch_workflow(DEV_BRANCH)
 
 
 # ---------------------------------------------------------------------------
@@ -578,8 +629,10 @@ def release(sha, dev_head):
     owner = REPO.split("/")[0]
     branch = RELEASE_PREFIX + sha[:12]
     prs = api_list(repo_path(f"pulls?state=all&base={RELEASE_BASE}&head={owner}:{branch}"), limit=100)
-    if any(p["state"] == "open" for p in prs):
-        log(f"Campaign passed; release pull request #{prs[0]['number']} is open")
+    open_prs = [p for p in prs if p["state"] == "open"]
+    if open_prs:
+        log(f"Campaign passed; release pull request #{open_prs[0]['number']} is open")
+        ensure_release_gate(branch, sha)
         return "release-open"
     if prs:
         if dev_head != sha:
@@ -598,7 +651,41 @@ def release(sha, dev_head):
     api(repo_path("pulls"), "POST", {"title": f"Release {sha[:12]} of {DEV_BRANCH}", "head": branch,
                                      "base": RELEASE_BASE, "body": body})
     log(f"Campaign passed; opened the release pull request from {branch}")
+    ensure_release_gate(branch, sha)
     return "release-opened"
+
+
+def release_checks_passed(sha):
+    """Whether every check that main requires has passed on sha."""
+    for name in RELEASE_CHECKS:
+        runs = api(repo_path(f"commits/{sha}/check-runs?check_name={urllib.parse.quote(name)}"
+                             f"&filter=latest&app_id={ACTIONS_APP_ID}"))["check_runs"]
+        if not any(run["conclusion"] == "success" for run in runs):
+            return False
+    return True
+
+
+def ensure_release_gate(branch, sha):
+    """Run the release gate on the release branch unless its checks passed or it is running."""
+    if release_checks_passed(sha):
+        return
+    for run in active_runs():
+        match = GATE_TITLE.match(run.get("display_title") or "")
+        if match and match.group(1) == sha:
+            log(f"The release gate of {branch} is running: {run['html_url']}")
+            return
+    log(f"Running the release gate on {branch} for the checks that {RELEASE_BASE} requires")
+    dispatch_workflow(branch, retry=True, **{"release-gate": "true"})
+
+
+def cmd_release_gate(args):
+    """Pass only if the campaign passed on GITHUB_SHA: the release gate's verdict."""
+    sha = os.environ["GITHUB_SHA"]
+    status = statuses(sha).get(CONTEXT)
+    if not status or status["state"] != "success":
+        found = f"{status['state']}: {status['description']}" if status else "no campaign status"
+        sys.exit(f"The full regression campaign has not passed on {sha} ({found})")
+    log(f"The full regression campaign passed on {sha}: {status['description']} ({status['target_url']})")
 
 
 def campaign_task_ids(sha):
@@ -771,25 +858,50 @@ def waiting_dispatchers(own_workflow):
 def cmd_dispatch(args):
     # The workflow runs the dispatcher in a concurrency group: no other dispatcher
     # works at the same time, and the latest wake-up waits for this run to end.
+    #
+    # A pass that fails on a GitHub API error is retried after a pause, and at the
+    # deadline the run hands over to a new one, so that an error never ends the chain of
+    # wake-ups (the cron backup runs only from the default branch). The run still
+    # fails in the end, so that a lasting error shows up.
     own_workflow = workflow_id()
     deadline = time.time() + 60 * args.wait_minutes
+    error = None
     while True:
-        outcome = step(args, own_workflow)
-        while outcome == "restart" and not DRY_RUN:
+        try:
             outcome = step(args, own_workflow)
-        if outcome != "busy" or DRY_RUN:
+            while outcome == "restart" and not DRY_RUN:
+                outcome = step(args, own_workflow)
+            error = None
+        except RuntimeError as failure:
+            if DRY_RUN:
+                raise
+            error = failure
+            outcome = "retry"
+            log(f"Dispatcher pass failed: {failure}")
+        if outcome not in ("busy", "retry") or DRY_RUN:
             return
-        if waiting_dispatchers(own_workflow):
-            log("CI is busy; leaving the campaign to the waiting dispatcher run")
-            return
-        if time.time() >= deadline:
-            log("CI still busy; handing over to a new dispatcher run")
-            dispatch_workflow(DEV_BRANCH)
-            return
-        time.sleep(600)
-        if waiting_dispatchers(own_workflow):
+        if others_waiting(own_workflow):
             log("Leaving the campaign to the waiting dispatcher run")
-            return
+            break
+        if time.time() >= deadline:
+            log(("Still failing" if error else "CI still busy") + "; handing over to a new dispatcher run")
+            wake_dispatcher()
+            break
+        time.sleep(ERROR_PAUSE if error else 600)
+        if others_waiting(own_workflow):
+            log("Leaving the campaign to the waiting dispatcher run")
+            break
+    if error:
+        raise error
+
+
+def others_waiting(own_workflow):
+    """Whether another dispatcher run waits; on an API error, assume none does."""
+    try:
+        return bool(waiting_dispatchers(own_workflow))
+    except RuntimeError as failure:
+        log(f"Cannot list the dispatcher runs: {failure}")
+        return False
 
 
 def cmd_restart(args):
@@ -804,7 +916,7 @@ def cmd_restart(args):
         log(f"The campaign is already at the head of {DEV_BRANCH}")
     else:
         start_campaign(dev_head, campaign)
-    dispatch_workflow(DEV_BRANCH)
+    wake_dispatcher()
 
 
 # ---------------------------------------------------------------------------
@@ -851,6 +963,7 @@ def main():
     dispatch.add_argument("--max-tasks", type=int, default=3)
     dispatch.add_argument("--wait-minutes", type=int, default=300)
     sub.add_parser("restart")
+    sub.add_parser("release-gate")
     close = sub.add_parser("close-fixed")
     close.add_argument("before")
     close.add_argument("after")
@@ -869,6 +982,8 @@ def main():
         cmd_dispatch(args)
     elif args.command == "restart":
         cmd_restart(args)
+    elif args.command == "release-gate":
+        cmd_release_gate(args)
     else:
         cmd_close_fixed(args)
 
