@@ -135,7 +135,11 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           MAX_TASKS: ${{ vars.FULL_CLANG_MAX_TASKS || '3' }}
-        run: python3 "$campaign" dispatch --max-tasks "$MAX_TASKS" --wait-minutes 300
+          MAX_LONG_TASKS: ${{ vars.FULL_CLANG_MAX_LONG_TASKS || '1' }}
+          STALE_HOURS: ${{ vars.FULL_CLANG_STALE_HOURS || '6' }}
+        run: |
+          python3 "$campaign" dispatch --max-tasks "$MAX_TASKS" --max-long-tasks "$MAX_LONG_TASKS" \
+            --stale-hours "$STALE_HOURS" --wait-minutes 300
 
   # The release gate: the protection of main requires GitHub Actions checks named
   # "build / build" and "success" on the head of a pull request. The release pull
@@ -294,7 +298,7 @@ jobs:
     if: ${{ needs.setup.outputs.kind == 'ramulator' }}
     name: ${{ inputs.task }}
     runs-on: [self-hosted, long]
-    timeout-minutes: 720
+    timeout-minutes: ${{ fromJSON(needs.setup.outputs.timeout) }}
     defaults:
       run:
         shell: bash
@@ -333,8 +337,11 @@ jobs:
         env:
           RAMULATOR_BUILD_JOBS: '4'
           RAMULATOR_LONG_SUITE: ${{ needs.setup.outputs.suite }}
-          RAMULATOR_CONTAINER_LIFETIME: '43200'
-        run: bash .github/scripts/run-ramulator-ci.sh long "$RUNNER_TEMP/$RESULTS"
+          TIMEOUT: ${{ needs.setup.outputs.timeout }}
+        run: |
+          # The container of a killed job stops when the job's timeout has passed.
+          export RAMULATOR_CONTAINER_LIFETIME=$(( TIMEOUT * 60 ))
+          bash .github/scripts/run-ramulator-ci.sh long "$RUNNER_TEMP/$RESULTS"
       - name: Remove the benchmark container
         if: ${{ always() && hashFiles('.github/scripts/run-ramulator-ci.sh') != '' }}
         run: bash .github/scripts/run-ramulator-ci.sh --cleanup long
