@@ -32,9 +32,10 @@ are retried on transient errors, and a dispatcher pass that still fails is
 retried by the same run, so an API error does not end the chain of wake-ups.
 
 Only dispatcher runs move full-ci/campaign: a manual restart leaves a request
-(the branch full-ci/restart) and wakes the dispatcher, which serves it. The
-dispatcher records each attempt of a task when it dispatches the run, so a run
-that ends before its first job counts against MAX_ERRORS too.
+(a branch full-ci/restart-<run>) and wakes the dispatcher, which removes the
+request only once the campaign contains its commit. The dispatcher records each
+attempt of a task when it dispatches the run, so a run that ends before its
+first job counts against MAX_ERRORS too; a dispatch that GitHub rejects does not.
 
 Commands:
   tasks                       print the task list
@@ -67,7 +68,7 @@ SERVER = os.environ.get("GITHUB_SERVER_URL", "https://github.com")
 DEV_BRANCH = "dev/panda"
 CAMPAIGN_BRANCH = "full-ci/campaign"
 CAMPAIGN_REF = re.compile(r"^full-ci/campaign-([0-9a-f]{12})$")
-RESTART_BRANCH = "full-ci/restart"
+RESTART_PREFIX = "full-ci/restart-"
 ISSUE_SHA = re.compile(r" failed at ([0-9a-f]{12})$")  # the commit in a failure issue title
 RELEASE_PREFIX = "full-ci/release-"
 SCRIPT = ".github/scripts/full-clang-campaign.py"
@@ -448,14 +449,14 @@ def open_issue(task_id, sha, lines):
         or {"title": title}
 
 
-def ci_problem_issue(task_id, sha, attempt, what, url):
+def ci_problem_issue(task_id, sha, attempt, what, url, runs=()):
     """Open the issue of a task that did not complete MAX_ERRORS times."""
     return open_issue(task_id, sha, [
         f"Task `{task_id}` of the full regression campaign did not complete on {sha} ({DEV_BRANCH}):",
         f"its run was {what} {attempt} times. This points at a problem of the CI (a runner offline or",
         "lost, a job timeout, the storage server, the GitHub API) rather than at a regression.",
         "",
-        f"- Last run: {url}",
+        *([f"- Run: {run}" for run in runs] or [f"- Last run: {url}"]),
         "",
         f"The campaign of this commit starts no new task while this issue is open.",
         "Once the cause is fixed, run the task again on the same commit:",
@@ -687,8 +688,8 @@ def release(sha, dev_head):
     prs = api_list(repo_path(f"pulls?state=all&base={RELEASE_BASE}&head={owner}:{branch}"), limit=100)
     open_prs = [p for p in prs if p["state"] == "open"]
     if open_prs:
+        # step() has already run its gate if needed (tend_release_gates).
         log(f"Campaign passed; release pull request #{open_prs[0]['number']} is open")
-        ensure_release_gate(branch, sha)
         return "release-open"
     if prs:
         if dev_head != sha:
@@ -696,8 +697,7 @@ def release(sha, dev_head):
             return "restart"
         log("Campaign passed and released; dev/panda has not moved")
         return "idle"
-    pending = [p for p in api_list(repo_path(f"pulls?state=open&base={RELEASE_BASE}"), limit=1000)
-               if p["head"]["ref"].startswith(RELEASE_PREFIX)]
+    pending = open_release_prs()
     if pending:
         log(f"Campaign passed; waiting for the earlier release pull request #{pending[0]['number']}")
         return "idle"
@@ -711,6 +711,19 @@ def release(sha, dev_head):
     return "release-opened"
 
 
+def open_release_prs():
+    return [p for p in api_list(repo_path(f"pulls?state=open&base={RELEASE_BASE}"), limit=1000)
+            if p["head"]["ref"].startswith(RELEASE_PREFIX)]
+
+
+def tend_release_gates(runs):
+    """Run the release gate of every open release pull request that still lacks the checks
+    of main, whichever campaign is current: a restart must not leave an earlier release
+    waiting for a gate that nobody runs again."""
+    for pr in open_release_prs():
+        ensure_release_gate(pr["head"]["ref"], pr["head"]["sha"], runs)
+
+
 def release_checks_passed(sha):
     """Whether every check that main requires has passed on sha."""
     for name in RELEASE_CHECKS:
@@ -721,11 +734,11 @@ def release_checks_passed(sha):
     return True
 
 
-def ensure_release_gate(branch, sha):
+def ensure_release_gate(branch, sha, runs=None):
     """Run the release gate on the release branch unless its checks passed or it is running."""
     if release_checks_passed(sha):
         return
-    for run in active_runs():
+    for run in active_runs() if runs is None else runs:
         match = GATE_TITLE.match(run.get("display_title") or "")
         if match and match.group(1) == sha:
             log(f"The release gate of {branch} is running: {run['html_url']}")
@@ -780,7 +793,7 @@ def report_exhausted(sha, task_id, status, known_titles):
     attempt = attempts(status)
     if status["state"] == "error":
         what = "lost" if status["description"].startswith("Lost") else "cancelled"
-        ci_problem_issue(task_id, sha, attempt, what, status["target_url"])
+        ci_problem_issue(task_id, sha, attempt, what, status["target_url"], task_runs_of(task_id, sha))
     else:
         open_issue(task_id, sha, [
             f"Task `{task_id}` of the full regression campaign failed on {sha} ({DEV_BRANCH}).",
@@ -791,6 +804,18 @@ def report_exhausted(sha, task_id, status, known_titles):
             f"Fix this in a pull request to `{DEV_BRANCH}` whose description says `Fixes #<this issue>`.",
         ])
     return True
+
+
+def task_runs_of(task_id, sha):
+    """The URLs and conclusions of the runs of a task on sha, newest first (best effort)."""
+    try:
+        runs = api_list(repo_path(f"actions/workflows/{WORKFLOW}/runs?head_sha={sha}&event=workflow_dispatch"),
+                        key="workflow_runs", limit=300)
+    except RuntimeError:
+        return []
+    title = f"Full Clang task {task_id} @ {sha}"
+    return [f"{r['html_url']} ({r.get('conclusion') or r['status']})" for r in runs
+            if r.get("display_title") == title][:MAX_ERRORS + 2]
 
 
 def is_long(task_id):
@@ -830,6 +855,7 @@ def step(args, own_workflow):
     campaign = branch_sha(CAMPAIGN_BRANCH)
     runs = active_runs()
     issues = open_failure_issues()
+    tend_release_gates(runs)
     if campaign is None:
         if issues:
             log(f"No campaign; waiting for {len(issues)} open {LABEL} issue(s)")
@@ -952,22 +978,49 @@ def step(args, own_workflow):
     ref = campaign_ref(campaign)
     ensure_branch(ref, campaign)
     prune_campaign_refs(campaign, task_runs, issues)
+    unsure, errors = [], []
     for task_id in selected:
-        # Count the attempt now: a run that ends before start (cancelled while queued, or
-        # failing in setup) and before finish leaves no status of its own.
-        attempt = next_attempt(current.get(f"{CONTEXT}/{task_id}"))
+        # Count the attempt before the run exists: a run that ends before start (cancelled
+        # while queued, or failing in setup) and before finish leaves no status of its own.
+        context = f"{CONTEXT}/{task_id}"
+        attempt = next_attempt(current.get(context))
         log(f"Starting task {task_id} (attempt {attempt})")
-        post_status(campaign, f"{CONTEXT}/{task_id}", "pending", f"{DISPATCHED} (attempt {attempt})", run_url())
-        dispatch_workflow(ref, task=task_id)
+        post_status(campaign, context, "pending", f"{DISPATCHED} (attempt {attempt})", run_url())
+        try:
+            dispatch_workflow(ref, task=task_id)
+        except RuntimeError as failure:
+            log(f"Dispatching {task_id} failed: {failure}")
+            errors.append(failure)
+            if TRANSIENT.search(str(failure)):
+                unsure.append(task_id)  # the run may exist all the same
+            else:
+                restore_status(campaign, context, current.get(context))
     # Let the new runs show up before the next dispatcher looks at the campaign.
+    started = set()
     for _ in range(12):
         if DRY_RUN:
             break
         time.sleep(5)
         titles = {TASK_TITLE.match(r.get("display_title") or "") for r in active_runs()}
-        if {m.group(1) for m in titles if m} >= set(selected):
+        started = {m.group(1) for m in titles if m and m.group(2) == campaign}
+        if started >= set(selected):
             break
+    for task_id in unsure:
+        if task_id not in started and not DRY_RUN:
+            log(f"No run of {task_id} showed up: the dispatch did not count as an attempt")
+            restore_status(campaign, f"{CONTEXT}/{task_id}", current.get(f"{CONTEXT}/{task_id}"))
+    if errors:
+        raise errors[0]
     return "started"
+
+
+def restore_status(sha, context, previous):
+    """Undo the Dispatched status of a dispatch that created no run: post the previous status
+    again, so the attempt it counted is given back."""
+    if previous:
+        post_status(sha, context, previous["state"], previous["description"] or "", previous["target_url"])
+    else:
+        post_status(sha, context, "pending", "Not started", run_url())
 
 
 def waiting_dispatchers(own_workflow):
@@ -984,11 +1037,13 @@ def cmd_dispatch(args):
     # deadline the run hands over to a new one, so that an error never ends the chain of
     # wake-ups (the cron backup runs only from the default branch). The run still
     # fails in the end, so that a lasting error shows up.
-    own_workflow = workflow_id()
+    own_workflow = None
     deadline = time.time() + 60 * args.wait_minutes
     error = None
     while True:
         try:
+            if own_workflow is None:
+                own_workflow = workflow_id()
             outcome = step(args, own_workflow)
             while outcome == "restart" and not DRY_RUN:
                 outcome = step(args, own_workflow)
@@ -1029,33 +1084,55 @@ def cmd_restart(args):
     """Ask for a new campaign from the head of dev/panda, then wake the dispatcher.
 
     It runs outside the dispatcher's concurrency group, so a restart is never dropped
-    as a superseded wake-up; the request stays as the branch full-ci/restart until a
-    dispatcher run serves it. Only dispatcher runs move full-ci/campaign, one at a time."""
+    as a superseded wake-up. The request is a branch of its own at the head of dev/panda,
+    full-ci/restart-<run>, which a dispatcher run removes once the campaign contains that
+    commit. Only dispatcher runs move full-ci/campaign, one at a time."""
     dev_head = branch_sha(DEV_BRANCH)
-    if branch_sha(RESTART_BRANCH) is None:
-        api(repo_path("git/refs"), "POST", {"ref": f"refs/heads/{RESTART_BRANCH}", "sha": dev_head}, check=False)
-    else:
-        api(repo_path(f"git/refs/heads/{RESTART_BRANCH}"), "PATCH", {"sha": dev_head, "force": True})
-    if branch_sha(RESTART_BRANCH) is None:
-        raise RuntimeError(f"Cannot create the restart request {RESTART_BRANCH}")
-    log(f"Restart requested at {dev_head}")
+    name = RESTART_PREFIX + f"{os.environ.get('GITHUB_RUN_ID') or int(time.time())}-" \
+        f"{os.environ.get('GITHUB_RUN_ATTEMPT') or 1}"
+    api(repo_path("git/refs"), "POST", {"ref": f"refs/heads/{name}", "sha": dev_head}, check=False)
+    if branch_sha(name) is None and not DRY_RUN:
+        raise RuntimeError(f"Cannot create the restart request {name}")
+    log(f"Restart requested at {dev_head} ({name})")
     wake_dispatcher()
 
 
+def restart_requests():
+    """The pending restart requests: [(branch, sha)]."""
+    refs = api(repo_path(f"git/matching-refs/heads/{RESTART_PREFIX}")) or []
+    return [(r["ref"][len("refs/heads/"):], r["object"]["sha"]) for r in refs]
+
+
+def contains(head, sha):
+    """Whether commit head is sha or a descendant of it."""
+    if head is None:
+        return False
+    if head == sha:
+        return True
+    compare = api(repo_path(f"compare/{sha}...{head}"), check=False)
+    return bool(compare) and compare.get("status") in ("ahead", "identical")
+
+
 def serve_restart():
-    """Serve a pending restart request: move the campaign to the head of dev/panda.
-    The request is removed first, so a request that arrives meanwhile stays for the next
-    pass, and the head is read afterwards, so it is never older than the request."""
-    if branch_sha(RESTART_BRANCH) is None:
+    """Serve the pending restart requests: move the campaign to the head of dev/panda unless
+    it already contains the commit of every request, then remove the requests it read. A
+    request is removed only after the move, so an error leaves it for the next pass, and a
+    request that arrives meanwhile is another branch, which stays for the next pass."""
+    requests = restart_requests()
+    if not requests:
         return False
-    api(repo_path(f"git/refs/heads/{RESTART_BRANCH}"), "DELETE", check=False)
-    dev_head = branch_sha(DEV_BRANCH)
     campaign = branch_sha(CAMPAIGN_BRANCH)
-    if campaign == dev_head:
+    moved = False
+    if not all(contains(campaign, sha) for _, sha in requests):
+        dev_head = branch_sha(DEV_BRANCH)
+        if campaign != dev_head:
+            start_campaign(dev_head, campaign)
+            moved = True
+    for name, _ in requests:
+        api(repo_path(f"git/refs/heads/{name}"), "DELETE", check=False)
+    if not moved:
         log(f"Restart requested; the campaign is already at the head of {DEV_BRANCH}")
-        return False
-    start_campaign(dev_head, campaign)
-    return True
+    return moved
 
 
 # ---------------------------------------------------------------------------
