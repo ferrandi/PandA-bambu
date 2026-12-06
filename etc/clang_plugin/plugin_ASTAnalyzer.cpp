@@ -2206,8 +2206,7 @@ class ArrayPartitionHLSPragmaHandler : public HLSPragmaAnalyzer, public HLSPragm
          return false;
       }
 
-      // From Vitis HLS user guide https://docs.amd.com/r/en-US/ug1399-vitis-hls/pragma-HLS-array_partition
-      // if there no type is specified the default is complete
+      // If no type is specified, the default is complete
       if(typeTok.is(tok::unknown))
       {
          typeTok.setKind(tok::identifier);

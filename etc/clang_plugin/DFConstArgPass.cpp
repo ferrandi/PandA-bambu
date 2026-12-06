@@ -41,16 +41,30 @@
 #include "llvm/Analysis/ValueTracking.h"
 #include "llvm/IR/Constants.h"
 #include "llvm/IR/GlobalVariable.h"
+#include "llvm/IR/IRBuilder.h"
+#include "llvm/IR/InstIterator.h"
 #include "llvm/IR/InstrTypes.h"
 #include "llvm/IR/Instructions.h"
 #include "llvm/IR/Operator.h"
+#include "llvm/Support/ErrorHandling.h"
 #include "llvm/Support/raw_ostream.h"
+#include "llvm/Transforms/Utils/Cloning.h"
 
 #include "debug_print.hpp"
 
+#include <cerrno>
+#include <cstdlib>
+#include <map>
 #include <pugixml.hpp>
 #include <string>
 #include <vector>
+
+#define CREATE_FATAL_REPORT(msg) (llvm::Twine(msg) + " (" + __func__ + ":" + llvm::Twine(__LINE__) + ")")
+#define REPORT_FATAL_ERROR_WITH_REPORT(msg)         \
+   do                                               \
+   {                                                \
+      report_fatal_error(CREATE_FATAL_REPORT(msg)); \
+   } while(false)
 
 using namespace llvm;
 
@@ -126,6 +140,60 @@ namespace
       }
       return GV->hasLocalLinkage() && onlyRead(GV);
    }
+
+   // The index attribute of a parameter in architecture.xml, or `invalid` when it is missing or is not a decimal
+   // integer: pugixml's as_uint() reads "bad" as 0.
+   unsigned parseIndex(const pugi::xml_attribute& attr, unsigned invalid)
+   {
+      const std::string text = attr.value();
+      if(text.empty() || text.find_first_not_of("0123456789") != std::string::npos)
+      {
+         return invalid;
+      }
+      errno = 0;
+      const auto value = std::strtoul(text.c_str(), nullptr, 10);
+      if(errno == ERANGE || value >= invalid)
+      {
+         return invalid;
+      }
+      return static_cast<unsigned>(value);
+   }
+
+   // allocsize names its arguments by position. Renumbered for the signature without the removed arguments; an
+   // invalid attribute (to be dropped, it is only a hint) when it names one of them.
+   Attribute remapAllocSize(LLVMContext& C, const Attribute& A, ArrayRef<unsigned> removed)
+   {
+      auto args = A.getAllocSizeArgs();
+      bool valid = true;
+      const auto remap = [&](unsigned i) {
+         valid &= !llvm::is_contained(removed, i);
+         return i - static_cast<unsigned>(llvm::count_if(removed, [&](unsigned r) { return r < i; }));
+      };
+      const auto elem_size = remap(args.first);
+      if(args.second)
+      {
+         args.second = remap(*args.second);
+      }
+      return valid ? Attribute::getWithAllocSizeArgs(C, elem_size, args.second) : Attribute();
+   }
+
+   // The function attributes of a call or of a function after the removal of the arguments.
+   AttributeSet remapFnAttrs(LLVMContext& C, AttributeSet attrs, ArrayRef<unsigned> removed)
+   {
+      if(!attrs.hasAttribute(Attribute::AllocSize))
+      {
+         return attrs;
+      }
+      const auto A = remapAllocSize(C, attrs.getAttribute(Attribute::AllocSize), removed);
+      attrs = attrs.removeAttribute(C, Attribute::AllocSize);
+      return A.isValid() ? attrs.addAttributes(C, AttributeSet::get(C, ArrayRef<Attribute>(A))) : attrs;
+   }
+
+   bool isMustTail(const CallBase* CB)
+   {
+      const auto* CI = dyn_cast<CallInst>(CB);
+      return CI && CI->isMustTailCall();
+   }
 } // namespace
 
 namespace llvm
@@ -147,15 +215,74 @@ namespace llvm
          return PreservedAnalyses::all();
       }
 
+      struct BundleInfo
+      {
+         int usage_count = 0;
+         pugi::xml_node node;
+      };
+
+      struct FunctionInfo
+      {
+         Function* F;
+         std::map<std::string, BundleInfo> bundle_count;
+         std::vector<pugi::xml_node> parameters;
+         // Why the architecture.xml entry does not match the IR signature, empty when it does.
+         std::string mismatch;
+      };
+
       // Same roots as topfname: every dataflow top or module, but the top functions themselves.
-      std::vector<Function*> dataflow_functions;
+      std::vector<FunctionInfo> dataflow_functions;
+
       for(auto& f : doc.child("module").children("function"))
       {
          const auto is_dataflow = !f.attribute("dataflow_top").empty() || !f.attribute("dataflow_module").empty();
          auto* F = M.getFunction(f.attribute("symbol").value());
-         if(is_dataflow && F && !F->isDeclaration() && !isTop(*F) && !llvm::is_contained(dataflow_functions, F))
+         if(is_dataflow && F && !F->isDeclaration() && !isTop(*F) &&
+            !llvm::any_of(dataflow_functions, [&](const FunctionInfo& info) { return info.F == F; }))
          {
-            dataflow_functions.push_back(F);
+            // In a file compiled on its own and linked afterwards, the calls of the other files are not visible:
+            // they would keep the old signature. Only a module with local linkage has all its calls here.
+            if(partialModule && !F->hasLocalLinkage())
+            {
+               LLVM_DEBUG(dbgs() << "[DFConstArgProp] Dataflow module " << F->getName()
+                                 << " skipped: it can be called from the other files linked with this one\n");
+               continue;
+            }
+            FunctionInfo f_info = {F, std::map<std::string, BundleInfo>(), std::vector<pugi::xml_node>(), ""};
+
+            for(auto bundle : f.child("bundles").children("bundle"))
+            {
+               f_info.bundle_count[bundle.attribute("name").value()] = {0, bundle};
+            }
+
+            const auto xml_params = f.child("parameters").children("parameter");
+            const auto n_params = static_cast<unsigned>(std::distance(xml_params.begin(), xml_params.end()));
+
+            // Checked only if the module loses an argument: the IR signature can legitimately differ from the
+            // source one (a struct passed by value), and that is diagnosed later by the frontend.
+            if(n_params != F->arg_size())
+               f_info.mismatch = "it lists " + std::to_string(n_params) + " parameters, the function has " +
+                                 std::to_string(F->arg_size()) + " arguments in the IR";
+
+            f_info.parameters.resize(n_params);
+
+            for(auto param : xml_params)
+            {
+               const auto index = parseIndex(param.attribute("index"), n_params);
+
+               if(index >= n_params || !f_info.parameters[index].empty())
+               {
+                  if(f_info.mismatch.empty())
+                     f_info.mismatch = "parameter index '" + std::string(param.attribute("index").value()) +
+                                       "' is missing, not a number, out of range or repeated";
+                  break;
+               }
+
+               f_info.bundle_count[param.attribute("bundle").value()].usage_count++;
+               f_info.parameters[index] = param;
+            }
+
+            dataflow_functions.push_back(f_info);
          }
       }
 
@@ -166,32 +293,50 @@ namespace llvm
       do
       {
          changed_any = false;
-         for(auto* F : dataflow_functions)
+         // By reference: F is replaced by the new function without the propagated arguments.
+         for(auto& f_info : dataflow_functions)
          {
+            auto*& F = f_info.F;
             if(F->hasAddressTaken())
             {
                continue;
             }
             std::vector<CallBase*> calls;
             auto same_type = true;
+            // A recursive call would be cloned into the new function still calling F, which is then erased. A
+            // musttail call requires the caller and the callee to have the same parameters, so neither a
+            // musttail call to F nor one inside F survives a change of the signature of F.
+            auto keep_signature = false;
             for(auto& U : F->uses())
             {
                if(auto* CB = dyn_cast<CallBase>(U.getUser()); CB && CB->isCallee(&U))
                {
                   calls.push_back(CB);
                   same_type &= CB->getFunctionType() == F->getFunctionType();
+                  keep_signature |= CB->getFunction() == F || isMustTail(CB);
                }
             }
-            if(calls.empty() || !same_type)
+            if(calls.empty() || !same_type || keep_signature)
+            {
+               continue;
+            }
+            if(llvm::any_of(instructions(*F), [](const Instruction& I) {
+                  const auto* CB = dyn_cast<CallBase>(&I);
+                  return CB && isMustTail(CB);
+               }))
             {
                continue;
             }
 
+            SmallVector<Type*, 8> params;
+            SmallVector<unsigned, 8> removed_args;
+            SmallVector<Constant*, 8> removed_values;
+
             for(auto& arg : F->args())
             {
-               // use_empty: already propagated, the call sites now pass null.
                if(arg.use_empty() || arg.hasPassPointeeByValueCopyAttr() || arg.hasStructRetAttr())
                {
+                  params.push_back(arg.getType());
                   continue;
                }
                const auto arg_i = arg.getArgNo();
@@ -200,31 +345,175 @@ namespace llvm
                    C && llvm::all_of(calls, [&](const CallBase* CB) { return CB->getArgOperand(arg_i) == C; });
                if(!same_constant || !isEligible(C))
                {
+                  params.push_back(arg.getType());
                   continue;
                }
-               LLVM_DEBUG(dbgs() << "[CSROA] Argument " << arg_i << " of dataflow module " << F->getName()
-                                 << " propagated: " << *C << "\n");
-               arg.replaceAllUsesWith(C);
-               // The call sites pass null so that the top no longer uses the global. Once the argument has become
-               // null, keeping nonnull and dereferenceable (clang puts them on a const T& parameter) is UB, so we
-               // remove them from the definition and from every call.
-               for(const auto kind : {Attribute::NonNull, Attribute::Dereferenceable})
-               {
-                  F->removeParamAttr(arg_i, kind);
-                  for(auto* CB : calls)
-                  {
-                     CB->removeParamAttr(arg_i, kind);
-                  }
-               }
-               for(auto* CB : calls)
-               {
-                  CB->setArgOperand(arg_i, Constant::getNullValue(arg.getType()));
-               }
-               changed_any = true;
+
+               removed_args.push_back(arg_i);
+               removed_values.push_back(C);
             }
+
+            if(removed_args.empty())
+               continue;
+
+            // A wrong architecture.xml is a user error, so no crash report.
+            if(!f_info.mismatch.empty())
+               report_fatal_error(Twine("cannot remove the constant arguments of dataflow module '") +
+                                      getDemangled(F->getName().str()) + "': its entry in architecture.xml does not " +
+                                      "match the function, " + f_info.mismatch,
+                                  false);
+
+            for(unsigned j = 0; j < removed_args.size(); ++j)
+            {
+               const auto arg_i = removed_args[j];
+               auto* C = removed_values[j];
+               LLVM_DEBUG(dbgs() << "[DFConstArgProp] Argument " << arg_i << " of dataflow module " << F->getName()
+                                 << " propagated: " << *C << "\n");
+
+               F->getArg(arg_i)->replaceAllUsesWith(C);
+
+               auto param_node = f_info.parameters[arg_i];
+               const std::string bundle_name = param_node.attribute("bundle").value();
+               auto& bundle_info = f_info.bundle_count[bundle_name];
+
+               if(!param_node.parent().remove_child(param_node))
+                  REPORT_FATAL_ERROR_WITH_REPORT(Twine("Parameter ") + Twine(arg_i) + " of " + F->getName() +
+                                                 " not found in architecture.xml");
+               if(--bundle_info.usage_count == 0 &&
+                  std::string(bundle_info.node.attribute("global").as_string()) != "1")
+               {
+                  if(!bundle_info.node.parent().remove_child(bundle_info.node))
+                     REPORT_FATAL_ERROR_WITH_REPORT(Twine("Bundle ") + bundle_name + " of " + F->getName() +
+                                                    " not found in architecture.xml");
+                  LLVM_DEBUG(dbgs() << "[DFConstArgProp] Bundle " << bundle_name << " of dataflow module "
+                                    << F->getName() << " removed: no parameter uses it\n");
+               }
+            }
+
+            changed_any = true;
+
+            // New function without the propagated arguments. Until F is erased the name is taken, so LLVM gives
+            // NewF a temporary unique name; NewF takes the name of F below.
+            FunctionType* FTy = FunctionType::get(F->getReturnType(), params, F->isVarArg());
+            Function* NewF = Function::Create(FTy, F->getLinkage(), F->getAddressSpace(), F->getName());
+
+            // Right before F, as DeadArgumentElimination does, so the order of the functions does not change.
+            M.getFunctionList().insert(F->getIterator(), NewF);
+
+            // Every argument of F must be in VMap: the kept ones go to the new arguments, the removed ones (which
+            // no longer have uses) to poison.
+            ValueToValueMapTy VMap;
+            auto new_arg = NewF->arg_begin();
+            unsigned new_index = 0;
+            for(unsigned i = 0; i < F->arg_size(); ++i)
+            {
+               if(llvm::is_contained(removed_args, i))
+               {
+                  VMap[F->getArg(i)] = PoisonValue::get(F->getArg(i)->getType());
+               }
+               else
+               {
+                  F->getArg(i)->addAttr(
+                      llvm::Attribute::get(M.getContext(), "bambu.orig_index", std::to_string(new_index)));
+                  f_info.parameters[i].attribute("index").set_value(new_index);
+
+                  // On the opt path (.ll/.bc input) the tracking pass runs after CSROA, so the name is not set yet.
+                  if(!F->getAttributes().getParamAttr(i, "bambu.orig_name").isStringAttribute())
+                  {
+                     std::string name = f_info.parameters[i].attribute("name").value();
+                     if(name.empty())
+                        name = f_info.parameters[i].attribute("port").value();
+                     F->getArg(i)->addAttr(llvm::Attribute::get(M.getContext(), "bambu.orig_name", name));
+                  }
+                  new_arg->setName(F->getArg(i)->getName());
+                  VMap[F->getArg(i)] = new_arg++;
+                  ++new_index;
+               }
+            }
+            SmallVector<ReturnInst*, 8> returns;
+            CloneFunctionInto(NewF, F, VMap, CloneFunctionChangeType::LocalChangesOnly, returns);
+            if(NewF->hasFnAttribute(Attribute::AllocSize))
+            {
+               const auto A = remapAllocSize(M.getContext(), NewF->getFnAttribute(Attribute::AllocSize), removed_args);
+               NewF->removeFnAttr(Attribute::AllocSize);
+               if(A.isValid())
+               {
+                  NewF->addFnAttr(A);
+               }
+            }
+
+            // Every call to F becomes a call to NewF without the removed arguments.
+            for(auto* CB : calls)
+            {
+               const auto PAL = CB->getAttributes();
+               SmallVector<Value*, 8> args;
+               SmallVector<AttributeSet, 8> arg_attrs;
+               for(unsigned i = 0; i < CB->arg_size(); ++i)
+               {
+                  if(llvm::is_contained(removed_args, i))
+                  {
+                     continue;
+                  }
+                  args.push_back(CB->getArgOperand(i));
+#if LLVM_VERSION_MAJOR >= 14
+                  arg_attrs.push_back(PAL.getParamAttrs(i));
+#else
+                  arg_attrs.push_back(PAL.getParamAttributes(i));
+#endif
+               }
+               SmallVector<OperandBundleDef, 1> bundles;
+               CB->getOperandBundlesAsDefs(bundles);
+
+               IRBuilder<> B(CB);
+               CallBase* NewCB;
+               if(auto* II = dyn_cast<InvokeInst>(CB))
+               {
+                  NewCB = B.CreateInvoke(NewF, II->getNormalDest(), II->getUnwindDest(), args, bundles);
+               }
+               else
+               {
+                  auto* CI = B.CreateCall(NewF, args, bundles);
+                  CI->setTailCallKind(cast<CallInst>(CB)->getTailCallKind());
+                  NewCB = CI;
+               }
+               NewCB->setCallingConv(CB->getCallingConv());
+#if LLVM_VERSION_MAJOR >= 14
+               NewCB->setAttributes(AttributeList::get(M.getContext(),
+                                                       remapFnAttrs(M.getContext(), PAL.getFnAttrs(), removed_args),
+                                                       PAL.getRetAttrs(), arg_attrs));
+#else
+               NewCB->setAttributes(
+                   AttributeList::get(M.getContext(), remapFnAttrs(M.getContext(), PAL.getFnAttributes(), removed_args),
+                                      PAL.getRetAttributes(), arg_attrs));
+#endif
+               NewCB->setDebugLoc(CB->getDebugLoc());
+               NewCB->copyMetadata(*CB, {LLVMContext::MD_prof, LLVMContext::MD_dbg});
+               NewCB->takeName(CB);
+               CB->replaceAllUsesWith(NewCB);
+               CB->eraseFromParent();
+            }
+
+            // NewF replaces F under the same name.
+            NewF->takeName(F);
+            F->eraseFromParent();
+            F = NewF;
+
+            std::vector<pugi::xml_node> kept_params;
+            for(unsigned i = 0; i < f_info.parameters.size(); ++i)
+               if(!llvm::is_contained(removed_args, i))
+                  kept_params.push_back(f_info.parameters[i]);
+            f_info.parameters = std::move(kept_params);
          }
          changed |= changed_any;
       } while(changed_any);
+
+      if(changed)
+      {
+         LLVM_DEBUG(dbgs() << "[DFConstArgProp] Saving the new architecture.xml\n");
+         const auto arch_filename = outdirName + "/architecture.xml";
+         if(!doc.save_file(arch_filename.c_str(), "  ", pugi::format_indent | pugi::format_no_empty_element_tags))
+            REPORT_FATAL_ERROR_WITH_REPORT(Twine("Cannot save ") + arch_filename);
+      }
 
       return changed ? PreservedAnalyses::none() : PreservedAnalyses::all();
    }

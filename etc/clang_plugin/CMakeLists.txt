@@ -158,8 +158,9 @@ function(_panda_collect_clang_flags ver out_cxx out_ld out_libdir out_defs out_l
    set(${out_llvmconfig} "${_llvmconfig_exe}" PARENT_SCOPE)
 endfunction()
 
-# Explicit target for CI and developers; controls do not add LLVM executables to ALL.
+# Explicit targets for CI and developers; controls do not add LLVM executables to ALL.
 add_custom_target(ac_channel_tests)
+add_custom_target(frontend_pass_tests)
 
 function(_panda_add_clang_plugins ver)
    if(NOT PANDA_CLANG${ver}_FOUND)
@@ -230,6 +231,7 @@ function(_panda_add_clang_plugins ver)
    set(_src_base "${_panda_plugin_sources_dir}")
    set(_dump_sources "${_src_base}/dumpBambuIr.cpp")
    set(_pointer_resolution_src "${_src_base}/PointerResolutionPass.cpp")
+   set(_unreachable_default_src "${_src_base}/UnreachableDefaultToLastCasePass.cpp")
    set(_hardekopf_src "${_src_base}/HardekopfLin_AA.cpp")
    set(_customsroa_sources
       "${_src_base}/ArrPart.cpp"
@@ -238,6 +240,8 @@ function(_panda_add_clang_plugins ver)
       "${_src_base}/ScalarizeArrayOfFifo.cpp"
       "${_src_base}/ScalarizeSingletonBanks.cpp"
       "${_src_base}/canonicalizeHLSStreamGEPPass.cpp"
+      "${_src_base}/PointerIVToIndexPass.cpp"
+      "${_src_base}/GEPChainFoldPass.cpp"
       "${_pointer_resolution_src}"
       )
 
@@ -245,8 +249,8 @@ function(_panda_add_clang_plugins ver)
       _panda_make_plugin(clang_plugin_${ver}_customsroa "${COMPILER_CUSTOMSROA_PLUGIN}" 1 "${_src_base}/plugin_customSROA.cpp" ${_customsroa_sources})
    endif()
    _panda_make_plugin(clang_plugin_${ver}_empty        "${COMPILER_EMPTY_PLUGIN}"         1 "${_src_base}/plugin_dumpBambuIrEmpty.cpp" ${_dump_sources})
-   _panda_make_plugin(clang_plugin_${ver}_ssa          "${COMPILER_SSA_PLUGIN}"           1 "${_src_base}/plugin_dumpBambuIrSSA.cpp" ${_dump_sources} ${_pointer_resolution_src} ${_hardekopf_src})
-   _panda_make_plugin(clang_plugin_${ver}_ssacpp       "${COMPILER_SSA_PLUGINCPP}"        1 "${_src_base}/plugin_dumpBambuIrSSACpp.cpp" ${_dump_sources} ${_pointer_resolution_src} ${_hardekopf_src})
+   _panda_make_plugin(clang_plugin_${ver}_ssa          "${COMPILER_SSA_PLUGIN}"           1 "${_src_base}/plugin_dumpBambuIrSSA.cpp" ${_dump_sources} ${_pointer_resolution_src} ${_unreachable_default_src} ${_hardekopf_src})
+   _panda_make_plugin(clang_plugin_${ver}_ssacpp       "${COMPILER_SSA_PLUGINCPP}"        1 "${_src_base}/plugin_dumpBambuIrSSACpp.cpp" ${_dump_sources} ${_pointer_resolution_src} ${_unreachable_default_src} ${_hardekopf_src})
    _panda_make_plugin(clang_plugin_${ver}_topfname     "${COMPILER_TOPFNAME_PLUGIN}"      1 "${_src_base}/plugin_topfname.cpp")
    _panda_make_plugin(clang_plugin_${ver}_expandmemops "${COMPILER_EXPANDMEMOPS_PLUGIN}"  1 "${_src_base}/plugin_expandMemOps.cpp")
    _panda_make_plugin(clang_plugin_${ver}_openmp       "${COMPILER_OPENMP_PLUGIN}"        1 "${_src_base}/plugin_openmp.cpp")
@@ -257,8 +261,8 @@ function(_panda_add_clang_plugins ver)
    if(ver GREATER_EQUAL 5)
       _panda_make_plugin(clang_plugin_${ver}_opt_customsroa "opt_${COMPILER_CUSTOMSROA_PLUGIN}" 0 "${_src_base}/plugin_customSROA.cpp" ${_customsroa_sources})
    endif()
-   _panda_make_plugin(clang_plugin_${ver}_opt_ssa          "opt_${COMPILER_SSA_PLUGIN}"           0 "${_src_base}/plugin_dumpBambuIrSSA.cpp" ${_dump_sources} ${_pointer_resolution_src} ${_hardekopf_src})
-   _panda_make_plugin(clang_plugin_${ver}_opt_ssacpp       "opt_${COMPILER_SSA_PLUGINCPP}"        0 "${_src_base}/plugin_dumpBambuIrSSACpp.cpp" ${_dump_sources} ${_pointer_resolution_src} ${_hardekopf_src})
+   _panda_make_plugin(clang_plugin_${ver}_opt_ssa          "opt_${COMPILER_SSA_PLUGIN}"           0 "${_src_base}/plugin_dumpBambuIrSSA.cpp" ${_dump_sources} ${_pointer_resolution_src} ${_unreachable_default_src} ${_hardekopf_src})
+   _panda_make_plugin(clang_plugin_${ver}_opt_ssacpp       "opt_${COMPILER_SSA_PLUGINCPP}"        0 "${_src_base}/plugin_dumpBambuIrSSACpp.cpp" ${_dump_sources} ${_pointer_resolution_src} ${_unreachable_default_src} ${_hardekopf_src})
    _panda_make_plugin(clang_plugin_${ver}_opt_topfname     "opt_${COMPILER_TOPFNAME_PLUGIN}"      0 "${_src_base}/plugin_topfname.cpp")
    _panda_make_plugin(clang_plugin_${ver}_opt_expandmemops "opt_${COMPILER_EXPANDMEMOPS_PLUGIN}"  0 "${_src_base}/plugin_expandMemOps.cpp")
    _panda_make_plugin(clang_plugin_${ver}_opt_openmp       "opt_${COMPILER_OPENMP_PLUGIN}"        0 "${_src_base}/plugin_openmp.cpp")
@@ -326,6 +330,33 @@ function(_panda_add_clang_plugins ver)
                COMMAND ${_ac_channel_control}_clang${ver}_test ${_ac_channel_test_args})
             set_tests_properties(${_ac_channel_control}_clang${ver} PROPERTIES
                LABELS "frontend;ac_channel;clang-${ver}")
+         endforeach()
+
+         # Drivers that run one plugin pass on IR they carry and check the verifier accepts the
+         # result: the pass source is compiled into the driver. Source: test_<name>.cpp.
+         set(_frontend_pass_controls
+            unreachable_default_to_last_case:${_unreachable_default_src}
+         )
+         foreach(_control_spec IN LISTS _frontend_pass_controls)
+            string(REPLACE ":" ";" _control_spec "${_control_spec}")
+            list(GET _control_spec 0 _control)
+            list(GET _control_spec 1 _control_pass_src)
+            set(_control_tgt ${_control}_clang${ver}_test)
+            add_executable(${_control_tgt} EXCLUDE_FROM_ALL "${_src_base}/test_${_control}.cpp" "${_control_pass_src}")
+            add_dependencies(frontend_pass_tests ${_control_tgt})
+            set_target_properties(${_control_tgt} PROPERTIES
+               CXX_STANDARD 17
+               CXX_STANDARD_REQUIRED ON)
+            target_include_directories(${_control_tgt} PRIVATE
+               ${_panda_plugin_common_includes}
+               ${_panda_plugin_buddy_includes})
+            target_compile_options(${_control_tgt} PRIVATE
+               ${_clang_cxxflags} ${_plugin_std_override} ${_clang_defs})
+            target_link_options(${_control_tgt} PRIVATE ${_clang_ldflags})
+            target_link_libraries(${_control_tgt} PRIVATE ${_channel_seam_test_libs})
+            add_test(NAME ${_control}_clang${ver} COMMAND ${_control_tgt})
+            set_tests_properties(${_control}_clang${ver} PROPERTIES
+               LABELS "frontend;frontend_passes;clang-${ver}")
          endforeach()
       else()
          message(STATUS "clang-${ver}: LLVM test libraries unavailable; skipping ac_channel controls")

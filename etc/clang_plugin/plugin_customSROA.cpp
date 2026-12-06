@@ -35,6 +35,19 @@
  * that infers from the type of the pointer, but with opaque pointers this is not
  * the right way. I think we should convert the implementation to an analysis
  * that does this particular thing.
+ *
+ * ATTENTION: PointerIVToIndex and GEPChainFold run inside exec, AFTER diffuseArrPartConfigs and
+ * BEFORE applyArrayPartition. Diffusion and the call rewriter (pushBankOperands) both decide
+ * whether a call operand is a whole array with getWholeArrayBase, which requires every GEP index
+ * on the way to the memory to be the constant 0. GEPChainFold can change that answer in between:
+ * `gep (gep [N x T], A, 0, 1), -1` (not a whole array, so diffusion links nothing) is folded into
+ * `gep [N x T], A, 0, 0` (a whole array), and the rewriter then stops with "whole partitioned array
+ * passed to a parameter with no partitioned version". This is very difficult to trigger: LLVM merges
+ * an all-constant chain of constant GEPs as soon as it is created, InstCombine merges chains of GEP
+ * instructions with constant indices before CSROA, and when GEPChainFold folds a variable index the
+ * result is never a whole array. No test reproduces it. Not fixed: the fix is to define a whole
+ * array as "the memory plus a constant offset of 0" in getWholeArrayBase and pushCalleeArgs, which
+ * no GEP folding can change (reviews/csroa-pointer-iv-inside-csroa-plan.md, Problem 1).
  */
 #ifndef NDEBUG
 #define NDEBUG
@@ -43,6 +56,8 @@
 #include "ArrPart.hpp"
 #include "DFConstArgPass.hpp"
 #include "ScalarizeArrayOfFifo.hpp"
+#include "GEPChainFoldPass.hpp"
+#include "PointerIVToIndexPass.hpp"
 #include "PointerResolutionPass.hpp"
 #include "ScalarizeSingletonBanks.hpp"
 #include "llvm/Transforms/Scalar/EarlyCSE.h"
@@ -64,6 +79,9 @@
 #include <llvm/Transforms/IPO/Inliner.h>
 #include <llvm/Transforms/InstCombine/InstCombine.h>
 #include <llvm/Transforms/Scalar.h>
+#if LLVM_VERSION_MAJOR >= 7 && LLVM_VERSION_MAJOR < 13
+#include <llvm/Transforms/Utils.h> // createLoopSimplifyPass, in Scalar.h before LLVM 7
+#endif
 #include <llvm/Transforms/Scalar/ADCE.h>
 #include <llvm/Transforms/Scalar/GVN.h>
 #include <llvm/Transforms/Scalar/IndVarSimplify.h>
@@ -85,13 +103,19 @@
 #include "llvm/IR/IRBuilder.h"
 #include "llvm/IR/Instructions.h"
 #include "llvm/IR/Verifier.h"
+#include <limits>
 #include <llvm/Analysis/AssumptionCache.h>
 #include <llvm/Analysis/LoopInfo.h>
 #include <llvm/Analysis/ScalarEvolution.h>
 #include <llvm/Analysis/ScalarEvolutionExpressions.h>
 #include <llvm/Analysis/TargetLibraryInfo.h>
+#include <llvm/IR/ConstantRange.h>
+#include <llvm/IR/DataLayout.h>
 #include <llvm/IR/Dominators.h>
+#include <llvm/IR/GetElementPtrTypeIterator.h>
+#include <llvm/IR/IntrinsicInst.h>
 #include <map>
+#include <memory>
 #include <numeric>
 #include <optional>
 #include <set>
@@ -188,6 +212,11 @@ namespace
                                       cl::value_desc("directory path"), cl::Required);
 
    cl::opt<bool> debug_lock("panda-lock-csroa", cl::init(false), cl::desc("Obtain default from a run"));
+
+   /// Set by bambu when this file is compiled on its own and linked with the others afterwards.
+   cl::opt<bool> partialModule_CSROA("panda-csroa-partial-module", cl::init(false),
+                                     cl::desc("The module is linked with other files afterwards: keep the signature "
+                                              "of the dataflow modules they can call"));
 
    /// Kill switch for the reachable-bank analysis of section "bank range analysis" below. Off
    /// means every dynamically indexed access gets a case per bank, which is what this pass did
@@ -967,7 +996,9 @@ namespace
    ///
    /// The block holding `splitPoint` is cut in two, the switch is planted in the first half and
    /// the phi at `splitPoint`. The case blocks are left holding nothing but their branch, and
-   /// the switch default is an `unreachable` block: that is the diamond shape
+   /// the switch default is an `unreachable` block (the dump plugin's
+   /// UnreachableDefaultToLastCasePass hands it to the last case once LLVM is done with the
+   /// switch): that is the diamond shape
    /// PointerResolutionPass::runOnSwitchPointers recognises, which sinks the memory operations
    /// hanging off this pointer back into one copy per bank. Everything a caller needs to build
    /// the element pointer - the per-bank indices, computed once before the switch - comes back
@@ -1126,9 +1157,8 @@ namespace
          }
       }
 
-    private:
-      /// Everything scalar evolution needs, owned so it dies with this object. The declaration
-      /// order is the construction order the constructors below require.
+      /// Everything scalar evolution needs (ParamReach builds these too), owned so it dies with this object. The
+      /// declaration order is the construction order the constructors below require.
       struct FunctionAnalyses
       {
          DominatorTree DT;
@@ -1143,6 +1173,7 @@ namespace
          }
       };
 
+    private:
       template <typename PartInfoT>
       const std::vector<uint64_t>* analyseOne(GEPOperator* rootGep, PartInfoT& partInfo, ScalarEvolution& SE)
       {
@@ -1227,6 +1258,17 @@ namespace
                                  "indices to select a partition");
       }
 
+      // Only the root's indices select the bank, and a GEP chained on the root would be moved onto the bank
+      // pointer unchanged: GEPChainFold flattens chains beforehand, so one left here is reported.
+      for(User* user : rootGep->users())
+      {
+         if(isa<GEPOperator>(user))
+         {
+            reportUnsupportedAccess(rootGep->getPointerOperand(), user,
+                                    "a GEP chained on an access to a partitioned object cannot be redirected to a bank");
+         }
+      }
+
       auto* partTy = getPartitionTypeFromGep(rootGep, partInfo.getPartitionedDims());
 
       const std::vector<uint64_t>* banks = nullptr;
@@ -1284,10 +1326,6 @@ namespace
    /// root GEP becomes a pointer into a bank, a load or a store taken straight off the base
    /// addresses element 0 and so is retargeted to bank 0, and the lifetime markers are
    /// dropped. Whatever hangs off a root GEP is never looked at.
-   ///
-   /// Calls are left alone on purpose: fixupCallInstructions has already run against the
-   /// same partition map and consumed the operands it owns, so any GEP it took over is dead
-   /// by now and is skipped here.
    template <typename PartInfoT>
    void applyArrayPartitionOnBase(Value* base, PartInfoT& partInfo, FnPartInfo* owner)
    {
@@ -1621,24 +1659,17 @@ namespace
                           [](const ArgPartInfo& argPartInfo) { return hasAnyPartitionedDim(argPartInfo.scheme); });
    }
 
-   Value* getUnderlyingObjectCompat(Value* v, const DataLayout& DL)
-   {
-#if LLVM_VERSION_MAJOR >= 12
-      (void)DL;
-      return getUnderlyingObject(v);
-#else
-      return GetUnderlyingObject(v, DL);
-#endif
-   }
-
    // ==================================================================================
    // Call operands
    //
    // A call may take a partitioned object directly, or a GEP/BitCast of it. The operand is
    // classified by walking *up* to the object it is rooted at - the mirror of the downward
-   // walk used for the accesses - and is then expanded into one operand per bank when the
-   // callee has a partitioned version, or narrowed to the single bank it addresses when it
-   // does not.
+   // walk used for the accesses - and then, per callee parameter:
+   //  - partitioned parameter: the operand is the whole array (getWholeArrayBase, the very
+   //    predicate diffuseArrPartConfigs used to give both sides the same scheme), so it is
+   //    replaced by the caller's banks, one per callee bank;
+   //  - any other parameter: the operand addresses one element and is narrowed to the bank
+   //    holding it.
    // ==================================================================================
 
    struct OperandChain
@@ -1730,14 +1761,6 @@ namespace
       return false;
    }
 
-   /// Is this value one of the partitioned objects of the function being processed?
-   /// The former two overloads of this - one keyed on a `"partitioned_"` name prefix, one
-   /// on the FnPartInfo - could answer differently for the same call, so a call selected by
-   /// the first could reach the rewriter and match none of its cases.
-   bool isValuePartitioned(Value* v, ArrPartCtx& arrPartCtx, FnPartInfo& fnPartInfo)
-   {
-      return withPartInfoOfBase(v, arrPartCtx, fnPartInfo, [](auto&) {});
-   }
 
    void getCallInstsToUpdate(ArrPartCtx& arrPartCtx, Function* fn, FnPartInfo& callerFnPartInfo,
                              std::set<CallInst*>& callInstsToUpdate)
@@ -1754,7 +1777,7 @@ namespace
             }
             for(auto* argIt = callInst->arg_begin(); argIt != callInst->arg_end(); argIt++)
             {
-               if(isValuePartitioned(getUnderlyingObjectCompat(*argIt, DL), arrPartCtx, callerFnPartInfo))
+               if(isPartitionedMemory(getUnderlyingObjectCompat(*argIt, DL), arrPartCtx, &callerFnPartInfo))
                {
                   callInstsToUpdate.insert(callInst);
                   break;
@@ -1789,41 +1812,354 @@ namespace
       return ptr;
    }
 
-   /// Whether the indices addressing *partitioned* dimensions are all constant zero. Only
-   /// then does the operand still denote the whole object, so the callee can be handed one
-   /// pointer per bank. Indices into non-partitioned dimensions are free to be anything and
-   /// are carried through to each bank unchanged.
-   bool partitioningIndicesAllZero(const std::vector<Value*>& indices, const PartitionScheme& scheme)
+   // --- element operands narrowed to one bank -------------------------------------------------
+   //
+   // A parameter that is not partitioned receives a pointer into one bank: the bank holding the
+   // element the operand addresses. Through it the callee sees the bank's layout, not the object's:
+   // e[1] is the next cell of the bank, which under a cyclic scheme is not the next element of the
+   // object. The narrowing is kept only when every byte the callee reaches through the parameter is
+   // laid out alike in the object and in that bank, and reported otherwise.
+
+   /// Byte offsets [lo, hi) relative to a pointer; empty when lo >= hi.
+   struct ByteRange
    {
-      for(size_t i = 0; i < scheme.size(); i++)
+      int64_t lo = std::numeric_limits<int64_t>::max();
+      int64_t hi = std::numeric_limits<int64_t>::min();
+
+      bool empty() const
       {
-         if(scheme[i].format == PartInfoFormat::NONE)
+         return lo >= hi;
+      }
+
+      void add(int64_t l, int64_t h)
+      {
+         lo = std::min(lo, l);
+         hi = std::max(hi, h);
+      }
+   };
+
+   /// The bytes a function reaches through a pointer parameter, following the pointer through GEPs,
+   /// casts and direct calls. GEP indices are bounded with scalar evolution, so a loop walking the
+   /// pointer has a finite range once its trip count is known. Anything else the pointer meets (a
+   /// phi, a select, a store of the pointer itself, a return, an indirect call, a function whose
+   /// body is not in the module) makes the reach unknown.
+   class ParamReach
+   {
+      static constexpr unsigned maxCallDepth = 16;
+
+      const DataLayout& DL;
+      std::map<Function*, std::unique_ptr<BankOracle::FunctionAnalyses>> analyses;
+      SmallVector<const Argument*, 8> active;
+
+      ScalarEvolution& scevOf(Function& f)
+      {
+         auto& slot = analyses[&f];
+         if(!slot)
          {
-            continue;
+            slot = std::make_unique<BankOracle::FunctionAnalyses>(f);
          }
-         auto* constIdx = dyn_cast<ConstantInt>(indices[i]);
-         if(constIdx == nullptr || !constIdx->isZero())
+         return slot->SE;
+      }
+
+      static bool bounded(const ConstantRange& r)
+      {
+         return !r.isFullSet() && !r.isEmptySet() && !r.isSignWrappedSet();
+      }
+
+      static void addAccess(const ConstantRange& offset, uint64_t size, ByteRange& out)
+      {
+         out.add(offset.getSignedMin().getSExtValue(),
+                 offset.getSignedMax().getSExtValue() + static_cast<int64_t>(size));
+      }
+
+      /// `offset` plus what `gep` adds to its pointer operand.
+      bool addGepOffset(GEPOperator* gep, ScalarEvolution& SE, ConstantRange& offset)
+      {
+         for(auto it = gep_type_begin(gep), end = gep_type_end(gep); it != end; ++it)
+         {
+            Value* idx = it.getOperand();
+            if(StructType* st = it.getStructTypeOrNull())
+            {
+               const auto field = static_cast<unsigned>(cast<ConstantInt>(idx)->getZExtValue());
+               const auto fieldOffset = static_cast<uint64_t>(DL.getStructLayout(st)->getElementOffset(field));
+               offset = offset.add(ConstantRange(APInt(64, fieldOffset)));
+               continue;
+            }
+            ConstantRange idxRange(64, true);
+            if(auto* constIdx = dyn_cast<ConstantInt>(idx))
+            {
+               idxRange = ConstantRange(constIdx->getValue().sextOrTrunc(64));
+            }
+            else if(SE.isSCEVable(idx->getType()))
+            {
+               idxRange = SE.getSignedRange(SE.getSCEV(idx)).sextOrTrunc(64);
+            }
+            if(!bounded(idxRange))
+            {
+               return false;
+            }
+            const auto stride = static_cast<uint64_t>(DL.getTypeAllocSize(it.getIndexedType()));
+            offset = offset.add(idxRange.multiply(ConstantRange(APInt(64, stride))));
+            if(!bounded(offset))
+            {
+               return false;
+            }
+         }
+         return true;
+      }
+
+      bool walk(Value* ptr, const ConstantRange& offset, ScalarEvolution& SE, ByteRange& out)
+      {
+         for(Use& use : ptr->uses())
+         {
+            User* user = use.getUser();
+            if(auto* gep = dyn_cast<GEPOperator>(user))
+            {
+               ConstantRange next = offset;
+               if(use.getOperandNo() != 0 || !addGepOffset(gep, SE, next) || !walk(gep, next, SE, out))
+               {
+                  return false;
+               }
+            }
+            else if(isa<BitCastOperator>(user) || Operator::getOpcode(user) == Instruction::AddrSpaceCast)
+            {
+               if(!walk(user, offset, SE, out))
+               {
+                  return false;
+               }
+            }
+            else if(auto* load = dyn_cast<LoadInst>(user))
+            {
+               addAccess(offset, static_cast<uint64_t>(DL.getTypeStoreSize(load->getType())), out);
+            }
+            else if(auto* store = dyn_cast<StoreInst>(user))
+            {
+               if(use.getOperandNo() != StoreInst::getPointerOperandIndex())
+               {
+                  return false;
+               }
+               addAccess(offset, static_cast<uint64_t>(DL.getTypeStoreSize(store->getValueOperand()->getType())), out);
+            }
+            else if(auto* call = dyn_cast<CallInst>(user))
+            {
+               if(isa<DbgInfoIntrinsic>(call) || isCallToLifetimeStartOrEnd(call))
+               {
+                  continue;
+               }
+               Function* fn = call->getCalledFunction();
+               const unsigned argNo = use.getOperandNo();
+               if(fn == nullptr || fn->isIntrinsic() || argNo >= CALL_INST_ARG_SIZE(call) || argNo >= fn->arg_size() ||
+                  !reach(GET_ARG_PT(fn, argNo), offset, out))
+               {
+                  return false;
+               }
+            }
+            else
+            {
+               return false;
+            }
+         }
+         return true;
+      }
+
+    public:
+      explicit ParamReach(const DataLayout& dataLayout) : DL(dataLayout)
+      {
+      }
+
+      /// Adds to `out` the bytes reached through `param`, which points `offset` bytes past the
+      /// pointer the range is relative to. False when they cannot be bounded.
+      bool reach(Argument* param, const ConstantRange& offset, ByteRange& out)
+      {
+         Function* fn = param->getParent();
+         // A library function or builtin (strlen, sincos, ...) may walk any number of elements.
+         if(fn->isDeclaration() || llvm::is_contained(active, param) || active.size() >= maxCallDepth)
          {
             return false;
          }
+         active.push_back(param);
+         const bool ok = walk(param, offset, scevOf(*fn), out);
+         active.pop_back();
+         return ok;
       }
-      return true;
-   }
+   };
 
-   /// Does the operand still address the object as a whole, rather than one element of it?
-   bool addressesWholeObject(const OperandChain& chain)
+   /// Stops on the call unless what `callee` reaches through parameter `paramNo`, around the element
+   /// the operand addresses, is laid out alike in the object and in the bank holding that element.
+   ///
+   /// The object is split into cells: the dimensions up to the last partitioned one select a cell,
+   /// the ones after it are not partitioned and lay a cell out the same way in the object and in
+   /// every bank. With constant indices the cells reached are compared one by one, so a block
+   /// scheme may still be walked across its cells; with run-time indices the callee has to stay in
+   /// the cell of the element.
+   template <typename PartInfoT>
+   void checkElementOperandFitsBank(const OperandChain& chain, const PartInfoT& partInfo,
+                                    const std::vector<Value*>& indices, CallInst* call, Function* callee,
+                                    unsigned paramNo)
    {
-      if(chain.rootGep == nullptr)
+      const DataLayout& DL = call->getModule()->getDataLayout();
+      const auto reject = [&](const char* what) { reportUnsupportedAccess(chain.base, call, what); };
+      if(paramNo >= callee->arg_size())
       {
-         return true;
+         reject("an element of a partitioned object passed as a variadic argument cannot be kept in its bank");
       }
-      std::vector<Value*> idxs(chain.rootGep->idx_begin(), chain.rootGep->idx_end());
-      Type* indexed = GetElementPtrInst::getIndexedType(chain.rootGep->getSourceElementType(), idxs);
-      return indexed != nullptr && indexed->isArrayTy();
+
+      const std::vector<size_t> dims = partInfo.getOrigTypeDims();
+      const auto& scheme = partInfo.scheme;
+      size_t lastPartitioned = 0;
+      for(size_t d = 0; d < scheme.size(); ++d)
+      {
+         if(scheme[d].format != PartInfoFormat::NONE)
+         {
+            lastPartitioned = d;
+         }
+      }
+      Type* baseTy = getArrayBaseType(chain.rootGep->getSourceElementType());
+      const auto elemSize = static_cast<uint64_t>(DL.getTypeAllocSize(baseTy));
+      std::vector<uint64_t> strides(dims.size() + 1, elemSize);
+      for(size_t d = dims.size(); d-- > 0;)
+      {
+         strides[d] = strides[d + 1] * dims[d];
+      }
+      const uint64_t cellSize = strides[lastPartitioned + 1];
+
+      ParamReach paramReach(DL);
+      ByteRange reach;
+      if(!paramReach.reach(GET_ARG_PT(callee, paramNo), ConstantRange(APInt(64, 0)), reach))
+      {
+         reject("the callee uses an element pointer of a partitioned object in a way whose reach cannot be bounded "
+                "(the pointer escapes or is merged with another one, an index is unbounded, a call is indirect or "
+                "reaches a function whose body is not available, such as a library function)");
+      }
+      if(reach.empty())
+      {
+         return;
+      }
+
+      // The offset of the operand inside its cell: the indices after the last partitioned
+      // dimension, the fields inside the base element, the GEPs chained after the root.
+      ConstantRange inCell(APInt(64, 0));
+      for(size_t d = lastPartitioned + 1; d < dims.size(); ++d)
+      {
+         if(auto* constIdx = dyn_cast<ConstantInt>(indices[d]))
+         {
+            inCell = inCell.add(ConstantRange(APInt(64, constIdx->getZExtValue() * strides[d + 1])));
+         }
+         else
+         {
+            // An in-bounds index of this dimension.
+            inCell = inCell.add(ConstantRange(APInt(64, 0), APInt(64, (dims[d] - 1) * strides[d + 1] + 1)));
+         }
+      }
+      if(indices.size() > dims.size())
+      {
+         SmallVector<Value*, 4> fieldIdxs{ConstantInt::get(Type::getInt64Ty(call->getContext()), 0)};
+         fieldIdxs.append(indices.begin() + static_cast<std::ptrdiff_t>(dims.size()), indices.end());
+         if(!allConstantIndices(std::vector<Value*>(fieldIdxs.begin(), fieldIdxs.end())))
+         {
+            reject("an element pointer of a partitioned object indexed inside its element at run time cannot be "
+                   "kept in its bank");
+         }
+         inCell =
+             inCell.add(ConstantRange(APInt(64, static_cast<uint64_t>(DL.getIndexedOffsetInType(baseTy, fieldIdxs)))));
+      }
+      bool pastRoot = false;
+      for(User* link : chain.links)
+      {
+         if(!pastRoot)
+         {
+            pastRoot = link == chain.rootGep;
+            continue;
+         }
+         if(auto* gep = dyn_cast<GEPOperator>(link))
+         {
+            APInt delta(DL.getPointerSizeInBits(gep->getPointerAddressSpace()), 0);
+            if(!gep->accumulateConstantOffset(DL, delta))
+            {
+               reject("a GEP with run-time indices chained on an element of a partitioned object cannot be kept in "
+                      "its bank");
+            }
+            inCell = inCell.add(ConstantRange(delta.sextOrTrunc(64)));
+         }
+      }
+
+      const bool constantCell =
+          std::all_of(indices.begin(), indices.begin() + static_cast<std::ptrdiff_t>(lastPartitioned + 1),
+                      [](Value* v) { return isa<ConstantInt>(v); });
+      const auto cellSizeS = static_cast<int64_t>(cellSize);
+      if(!constantCell || !inCell.isSingleElement())
+      {
+         if(inCell.getSignedMin().getSExtValue() + reach.lo < 0 ||
+            inCell.getSignedMax().getSExtValue() + reach.hi > cellSizeS)
+         {
+            reject("the callee reaches, through an element pointer of a partitioned object selected at run time, "
+                   "bytes outside the cell of that element, which the bank holding it does not lay out as the "
+                   "object does");
+         }
+         return;
+      }
+
+      // Constant element: compare, cell by cell, where the object and the bank put the bytes reached.
+      const auto partitionedDims = partInfo.getPartitionedDims();
+      const auto cellsBefore = [&](size_t d) { return strides[d] / cellSize; }; // cells per index of dim d-1
+      const auto place = [&](uint64_t cell, uint64_t& bank, uint64_t& local) {
+         std::vector<uint64_t> multi(dims.size(), 0);
+         for(size_t d = 0; d <= lastPartitioned; ++d)
+         {
+            multi[d] = (cell / cellsBefore(d + 1)) % dims[d];
+         }
+         bank = computeIndexMemory(multi, dims, scheme);
+         local = 0;
+         for(size_t d = 0; d <= lastPartitioned; ++d)
+         {
+            uint64_t idx = multi[d];
+            switch(scheme[d].format)
+            {
+               case COMPLETE:
+                  idx = 0;
+                  break;
+               case BLOCK:
+                  idx %= partitionedDims[d];
+                  break;
+               case CYCLIC:
+                  idx /= scheme[d].factor;
+                  break;
+               default:
+                  break;
+            }
+            local = local * partitionedDims[d] + idx;
+         }
+      };
+      uint64_t cell0 = 0;
+      for(size_t d = 0; d <= lastPartitioned; ++d)
+      {
+         cell0 += cast<ConstantInt>(indices[d])->getZExtValue() * cellsBefore(d + 1);
+      }
+      const auto start = static_cast<int64_t>(cell0) * cellSizeS + inCell.getSingleElement()->getSExtValue();
+      const int64_t first = start + reach.lo;
+      const int64_t last = start + reach.hi - 1;
+      if(first < 0 || last >= static_cast<int64_t>(strides[0]))
+      {
+         reject("the callee reaches, through an element pointer of a partitioned object, bytes outside the object");
+      }
+      uint64_t bank0 = 0;
+      uint64_t local0 = 0;
+      place(cell0, bank0, local0);
+      for(auto cell = static_cast<uint64_t>(first / cellSizeS); cell <= static_cast<uint64_t>(last / cellSizeS); ++cell)
+      {
+         uint64_t bank = 0;
+         uint64_t local = 0;
+         place(cell, bank, local);
+         if(bank != bank0 || local - local0 != cell - cell0)
+         {
+            reject("the callee reaches, through an element pointer of a partitioned object, elements that the bank "
+                   "holding the addressed element does not lay out as the object does");
+         }
+      }
    }
 
-   /// The operand addresses one element, and the callee has no partitioned version: hand it
-   /// the single bank that element lives in.
+   /// The operand addresses one element, and the callee parameter receiving it is not
+   /// partitioned: hand it the single bank that element lives in.
    template <typename PartInfoT>
    void pushSingleBankOperand(IRBuilder<>& b, std::vector<Value*>& operands, const OperandChain& chain,
                               PartInfoT& partInfo, std::vector<Value*>& indices, ArrayType* partTy,
@@ -1874,64 +2210,89 @@ namespace
       operands.push_back(b.CreateGEP(bankGepSourceType<PartInfoT>(partTy), phiInst, indicesBank));
    }
 
-   /// Expand one call operand rooted at a partitioned object into the operands the callee
-   /// expects: every bank when it has a partitioned version, one bank otherwise.
+   /// Expand one call operand rooted at a partitioned object. `bankParamTys` holds the types of the callee
+   /// parameters receiving the banks, one per bank; empty when that parameter is not partitioned.
+   /// `target` is the function the rewritten call will call, whose next parameter receives the operand.
    template <typename PartInfoT>
-   void pushBankOperands(IRBuilder<>& b, std::vector<Value*>& operands, const OperandChain& chain,
-                         PartInfoT& partInfo, bool calleeIsPartitioned, FnPartInfo& callerFnPartInfo)
+   void pushBankOperands(IRBuilder<>& b, std::vector<Value*>& operands, Value* operand, const OperandChain& chain,
+                         PartInfoT& partInfo, ArrayRef<Type*> bankParamTys, FnPartInfo& callerFnPartInfo,
+                         Function* target)
    {
+      // Same predicate diffuseArrPartConfigs used to give caller and callee the same scheme.
+      const bool wholeArray = getWholeArrayBase(operand) == chain.base;
+
+      if(!bankParamTys.empty())
+      {
+         if(!wholeArray)
+         {
+            reportUnsupportedAccess(chain.base, chain.rootGep,
+                                    "only a whole array can be passed to a partitioned parameter");
+         }
+         if(bankParamTys.size() != partInfo.getNumPartitions())
+         {
+            REPORT_FATAL_ERROR_WITH_REPORT("Caller and callee disagree on the number of banks of a partitioned "
+                                           "call operand");
+         }
+         // Bank k of the caller is bank k of the callee: same address, at most the pointer type differs.
+         for(uint64_t k = 0; k < bankParamTys.size(); k++)
+         {
+            operands.push_back(b.CreatePointerCast(partInfo.partitionMap.at(k), bankParamTys[k]));
+         }
+         return;
+      }
+
+      if(wholeArray)
+      {
+         // A callee that knows nothing about banks would see only one bank of a non-contiguous array.
+         // The builder still sits on the call being rewritten.
+         reportUnsupportedAccess(chain.base, &*b.GetInsertPoint(),
+                                 "whole partitioned array passed to a parameter with no partitioned version");
+      }
+      // A non-whole operand always has a root GEP, and addresses a single element.
       std::vector<Value*> indices;
-      ArrayType* partTy = nullptr;
-      if(chain.rootGep != nullptr)
-      {
-         if(!getPartitioningIndices(chain.rootGep, partInfo, indices))
-         {
-            reportUnsupportedAccess(chain.base, chain.rootGep,
-                                    "GEP call operand does not address the object from its base with enough "
-                                    "indices to select a partition");
-         }
-         partTy = getPartitionTypeFromGep(chain.rootGep, partInfo.getPartitionedDims());
-      }
-
-      if(!calleeIsPartitioned)
-      {
-         if(!addressesWholeObject(chain))
-         {
-            pushSingleBankOperand(b, operands, chain, partInfo, indices, partTy, callerFnPartInfo);
-            return;
-         }
-         if(chain.rootGep != nullptr)
-         {
-            // A GEP still denoting a whole (sub)array, handed to a callee that knows nothing
-            // about banks: it would see only one bank's worth of a non-contiguous array.
-            reportUnsupportedAccess(chain.base, chain.rootGep,
-                                    "whole-array GEP passed to a callee with no partitioned version");
-         }
-      }
-
-      // Whole-object operand: the indices into partitioned dimensions must all be zero,
-      // otherwise the operand denotes a slice spread across banks and no set of bank
-      // pointers can represent it. The old code silently zeroed every index here instead,
-      // which turned foo(&arr[i]) into foo(&arr[0]).
-      if(chain.rootGep != nullptr && !partitioningIndicesAllZero(indices, partInfo.scheme))
+      if(!getPartitioningIndices(chain.rootGep, partInfo, indices))
       {
          reportUnsupportedAccess(chain.base, chain.rootGep,
-                                 "a call operand indexing into a partitioned dimension cannot be passed as a "
-                                 "whole partitioned array");
+                                 "GEP call operand does not address the object from its base with enough "
+                                 "indices to select a partition");
       }
-
-      const uint64_t numBanks = calleeIsPartitioned ? partInfo.getNumPartitions() : 1;
-      for(uint64_t i = 0; i < numBanks; i++)
-      {
-         Value* ptr = partInfo.partitionMap.at(i);
-         if(chain.rootGep != nullptr)
-         {
-            std::vector<Value*> indicesBank = computeIndexCellInMemory(b, indices, partInfo, partTy);
-            ptr = b.CreateGEP(bankGepSourceType<PartInfoT>(partTy), ptr, indicesBank);
-         }
-         operands.push_back(replayTailLinks(ptr, chain, b));
-      }
+      // The builder still sits on the call being rewritten; operands.size() is the parameter.
+      checkElementOperandFitsBank(chain, partInfo, indices, cast<CallInst>(&*b.GetInsertPoint()), target,
+                                  static_cast<unsigned>(operands.size()));
+      ArrayType* partTy = getPartitionTypeFromGep(chain.rootGep, partInfo.getPartitionedDims());
+      pushSingleBankOperand(b, operands, chain, partInfo, indices, partTy, callerFnPartInfo);
    }
+
+   /// A call operand that is an element pointer of a partitioned object, passed to a parameter the callee walks
+   /// without a bound: the call is redirected to an element specialization of the callee (see "element
+   /// specializations" below), which receives `banks` in place of the operand and `offset` at the end.
+   struct ElemSpecOperand
+   {
+      /// Parameter of the function the call targets.
+      unsigned targetArgNo = 0;
+      /// The partitioned object, for the diagnostics.
+      Value* object = nullptr;
+      ArrayType* objTy = nullptr;
+      std::vector<size_t> dims;
+      PartitionScheme scheme;
+      std::vector<Value*> banks;
+      /// Index of the addressed element, one per dimension of the object.
+      std::vector<Value*> indices;
+      bool noAlias = false;
+   };
+
+   /// Fills `out` (operand index -> operand) with the operands of `call` that need an element specialization of
+   /// `target`, the function the call will target. `calleeInfo` describes the called function when it has a
+   /// partitioned version, whose partitioned parameters are expanded into banks.
+   void collectElemSpecOperands(ArrPartCtx& arrPartCtx, CallInst* call, FnPartInfo& callerFnPartInfo, Function* target,
+                                FnPartInfo* calleeInfo, std::map<unsigned, ElemSpecOperand>& out);
+
+   /// The element specialization of `f0` for the operands in `ops`, created on first use.
+   Function* getOrCreateElemSpecialization(ArrPartCtx& arrPartCtx, Function* f0,
+                                           const std::map<unsigned, ElemSpecOperand>& ops, CallInst* diagCall);
+
+   /// The offset operand of an element specialization: the flat index of the addressed element.
+   Value* elemSpecOffset(IRBuilder<>& b, const ElemSpecOperand& op, Type* offsetTy);
 
    void fixupSingleCallInstruction(ArrPartCtx& arrPartCtx, CallInst* callInst, FnPartInfo& callerFnPartInfo,
                                    std::vector<Instruction*>& instToDelete)
@@ -1966,11 +2327,50 @@ namespace
       const bool calleeHasPartitionedVersion =
           fnPartitionedIt != arrPartCtx.fnTable.end() && fnPartitionedIt->second.fnPartitioned != nullptr;
       const auto& DL = arrPartCtx.topFn->getParent()->getDataLayout();
+      // A pointer to the entry, not the iterator: creating an element specialization inserts into fnTable.
+      FnPartInfo* calleeInfoPtr = calleeHasPartitionedVersion ? &fnPartitionedIt->second : nullptr;
+      Function* target = calleeHasPartitionedVersion ? calleeInfoPtr->fnPartitioned : calledFn;
+
+      std::map<unsigned, ElemSpecOperand> elemSpecOps;
+      collectElemSpecOperands(arrPartCtx, callInst, callerFnPartInfo, target, calleeInfoPtr, elemSpecOps);
+      if(!elemSpecOps.empty())
+      {
+         target = getOrCreateElemSpecialization(arrPartCtx, target, elemSpecOps, callInst);
+      }
+      FunctionType* newFnTy = target->getFunctionType();
 
       std::vector<Value*> operands;
       for(size_t i = 0; i < CALL_INST_ARG_SIZE(callInst); i++)
       {
          Value* operand = callInst->getArgOperand(i);
+
+         auto specIt = elemSpecOps.find(static_cast<unsigned>(i));
+         if(specIt != elemSpecOps.end())
+         {
+            // Bank k of the object is bank k of the specialized parameter, as for a whole array.
+            IRBuilder<> b(callInst);
+            const auto bankTys = newFnTy->params().slice(operands.size(), specIt->second.banks.size());
+            for(size_t k = 0; k < bankTys.size(); ++k)
+            {
+               operands.push_back(b.CreatePointerCast(specIt->second.banks[k], bankTys[k]));
+            }
+            continue;
+         }
+
+         // Whether to expand into banks is decided per parameter, not per callee: a partitioned
+         // callee can still take a plain element pointer in its other parameters.
+         ArrayRef<Type*> bankParamTys;
+         if(calleeHasPartitionedVersion)
+         {
+            auto& calleeInfo = *calleeInfoPtr;
+            // args were remapped onto fnPartitionedWithDupl: same lookup as arrPartCloneFunctionFinal.
+            auto argIt = findPartInfoInContainer(GET_ARG_PT(calleeInfo.fnPartitionedWithDupl, i), calleeInfo.args);
+            if(isArgPartitioned(argIt, calleeInfo.args))
+            {
+               // Operands are pushed in parameter order, so operands.size() is the next parameter index.
+               bankParamTys = newFnTy->params().slice(operands.size(), argIt->getNumPartitions());
+            }
+         }
 
          // One classification drives everything: walk up from the operand to the object it
          // is rooted at, then look that object up. The selection pass that picked this call
@@ -1986,6 +2386,10 @@ namespace
                                        "a call operand rooted at a partitioned object must be a plain GEP/BitCast "
                                        "chain: phi, select and similar merges are not supported");
             }
+            if(!bankParamTys.empty())
+            {
+               REPORT_WITH_PRINT(callInst, "Partitioned parameter receives an operand that is not partitioned");
+            }
             LLVM_DEBUG({
                dbgs() << "[CSROA] Processing other operand: ";
                operand->print(dbgs());
@@ -1999,8 +2403,12 @@ namespace
          const bool expanded =
              withPartInfoOfBase(chain.base, arrPartCtx, callerFnPartInfo, [&](auto& partInfo) {
                 printValueDebug("[CSROA] Expanding call operand rooted at: ", chain.base);
-                pushBankOperands(b, operands, chain, partInfo, calleeHasPartitionedVersion, callerFnPartInfo);
+                pushBankOperands(b, operands, operand, chain, partInfo, bankParamTys, callerFnPartInfo, target);
              });
+         if(!expanded && !bankParamTys.empty())
+         {
+            REPORT_WITH_PRINT(callInst, "Partitioned parameter receives an operand that is not partitioned");
+         }
 
          if(!expanded)
          {
@@ -2014,17 +2422,14 @@ namespace
       }
 
       IRBuilder<> b(callInst);
-      CallInst* newCall;
-      if(calleeHasPartitionedVersion)
+      // The offsets of the element specialization follow every other parameter, in operand order.
+      for(const auto& entry : elemSpecOps)
       {
-         // The callee has a partitioned version: call it with the expanded operands.
-         newCall = b.CreateCall(fnPartitionedIt->second.fnPartitioned, operands);
+         operands.push_back(
+             elemSpecOffset(b, entry.second, newFnTy->getParamType(static_cast<unsigned>(operands.size()))));
       }
-      else
-      {
-         // No partitioned version exists: call the original function.
-         newCall = b.CreateCall(calledFn, operands);
-      }
+      // The partitioned version, the element specialization, or the original function when neither exists.
+      CallInst* newCall = b.CreateCall(target, operands);
       // The callee's calling convention must be mirrored on the call site: LLVM treats a mismatch as UB and
       // the downstream -O2 pipeline folds the caller to `unreachable`. This only shows up when a partitioned
       // function survives as a real call instead of being inlined before CSROA.
@@ -2224,6 +2629,202 @@ namespace
       } while(!deadInsts.empty());
    }
 
+   // --- noalias of the bank parameters ------------------------------------------------------
+   //
+   // The banks of one partitioned parameter are distinct memories, but a call can also pass, in
+   // another parameter, a pointer into the same object (pair(a, &a[1])), or the same object twice.
+   // A bank parameter is noalias only when no call site can do either. The question is asked of the
+   // original program: what each call site passes, followed back through the callers.
+
+   /// Whether `user` only lists a function in LLVM's bookkeeping globals (llvm.used,
+   /// llvm.compiler.used, llvm.global.annotations), which call nothing.
+   bool onlyInLLVMBookkeeping(const User* user)
+   {
+      if(const auto* gv = dyn_cast<GlobalVariable>(user))
+      {
+         return gv->getName().substr(0, 5) == "llvm.";
+      }
+      if(!isa<Constant>(user) || isa<GlobalValue>(user) || user->user_empty())
+      {
+         return false;
+      }
+      return std::all_of(user->user_begin(), user->user_end(),
+                         [](const User* u) { return onlyInLLVMBookkeeping(u); });
+   }
+
+   /// Adds to `roots` the objects `ptr` may point into: allocas, globals, noalias or byval
+   /// parameters, and the parameters of a function no call in the module reaches (the top, whose
+   /// parameters are distinct interfaces). Any other parameter stands for what its call sites pass.
+   /// False when that set cannot be bounded.
+   bool collectPointerRoots(Value* ptr, const DataLayout& DL, SmallPtrSetImpl<const Value*>& roots, unsigned depth)
+   {
+      Value* obj = getUnderlyingObjectCompat(ptr, DL);
+      if(isa<ConstantPointerNull>(obj) || isa<UndefValue>(obj))
+      {
+         return true;
+      }
+      if(isa<AllocaInst>(obj) || isa<GlobalVariable>(obj))
+      {
+         roots.insert(obj);
+         return true;
+      }
+      auto* arg = dyn_cast<Argument>(obj);
+      if(arg == nullptr)
+      {
+         return false;
+      }
+      if(arg->hasNoAliasAttr() || arg->hasByValAttr())
+      {
+         roots.insert(arg);
+         return true;
+      }
+      Function* fn = arg->getParent();
+      bool called = false;
+      for(User* user : fn->users())
+      {
+         if(onlyInLLVMBookkeeping(user))
+         {
+            continue;
+         }
+         auto* call = dyn_cast<CallInst>(user);
+         if(call == nullptr || call->getCalledFunction() != fn || depth == 0)
+         {
+            return false;
+         }
+         for(size_t i = 0; i < CALL_INST_ARG_SIZE(call); ++i)
+         {
+            if(call->getArgOperand(static_cast<unsigned>(i)) == fn)
+            {
+               return false; // the function's address escapes through its own call
+            }
+         }
+         called = true;
+         if(!collectPointerRoots(call->getArgOperand(arg->getArgNo()), DL, roots, depth - 1))
+         {
+            return false;
+         }
+      }
+      if(!called)
+      {
+         roots.insert(arg);
+      }
+      return true;
+   }
+
+   /// `fn` and the functions it may call; false when an indirect call hides some of them.
+   bool collectReachableFunctions(const Function* fn, SmallPtrSetImpl<const Function*>& reach)
+   {
+      SmallVector<const Function*, 8> worklist{fn};
+      reach.insert(fn);
+      while(!worklist.empty())
+      {
+         const Function* cur = worklist.pop_back_val();
+         for(const auto& bb : *cur)
+         {
+            for(const auto& inst : bb)
+            {
+               const auto* call = dyn_cast<CallInst>(&inst);
+               if(call == nullptr || isa<IntrinsicInst>(call))
+               {
+                  continue;
+               }
+               const Function* callee = call->getCalledFunction();
+               if(callee == nullptr)
+               {
+                  return false;
+               }
+               if(reach.insert(callee).second)
+               {
+                  worklist.push_back(callee);
+               }
+            }
+         }
+      }
+      return true;
+   }
+
+   /// Whether an instruction of one of `fns` uses `v`, directly or through constants. A global
+   /// initializer holding it counts as a use.
+   bool usedFrom(const Value* v, const SmallPtrSetImpl<const Function*>& fns)
+   {
+      SmallVector<const User*, 8> worklist(v->user_begin(), v->user_end());
+      SmallPtrSet<const User*, 8> seen;
+      while(!worklist.empty())
+      {
+         const User* user = worklist.pop_back_val();
+         if(!seen.insert(user).second)
+         {
+            continue;
+         }
+         if(const auto* inst = dyn_cast<Instruction>(user))
+         {
+            if(fns.count(inst->getFunction()))
+            {
+               return true;
+            }
+         }
+         else if(isa<GlobalValue>(user))
+         {
+            return true;
+         }
+         else
+         {
+            worklist.append(user->user_begin(), user->user_end());
+         }
+      }
+      return false;
+   }
+
+   /// Whether the banks of parameter `argNo` of `fn` (the original function) may be noalias: what
+   /// any call passes there shares no object with what it passes in another pointer parameter, and
+   /// is no global that `fn`, or something it calls, also reaches directly.
+   bool bankParamsMayBeNoAlias(Function* fn, unsigned argNo)
+   {
+      constexpr unsigned maxCallerDepth = 16;
+      const DataLayout& DL = fn->getParent()->getDataLayout();
+      SmallPtrSet<const Value*, 4> roots;
+      if(!collectPointerRoots(GET_ARG_PT(fn, argNo), DL, roots, maxCallerDepth))
+      {
+         return false;
+      }
+      for(auto& other : fn->args())
+      {
+         if(other.getArgNo() == argNo || !other.getType()->isPointerTy())
+         {
+            continue;
+         }
+         SmallPtrSet<const Value*, 4> otherRoots;
+         if(!collectPointerRoots(&other, DL, otherRoots, maxCallerDepth))
+         {
+            return false;
+         }
+         for(const Value* root : otherRoots)
+         {
+            if(roots.count(root))
+            {
+               return false;
+            }
+         }
+      }
+      SmallPtrSet<const Function*, 8> reach;
+      for(const Value* root : roots)
+      {
+         if(!isa<GlobalVariable>(root))
+         {
+            continue;
+         }
+         if(reach.empty() && !collectReachableFunctions(fn, reach))
+         {
+            return false;
+         }
+         if(usedFrom(root, reach))
+         {
+            return false;
+         }
+      }
+      return true;
+   }
+
    void arrPartCloneFunctionFinal(FnPartInfo& fnPartInfo)
    {
       auto* fnPartitionedWithDupl = fnPartInfo.fnPartitionedWithDupl;
@@ -2271,7 +2872,8 @@ namespace
 
       // The final arguments mirror the original ones in order: a partitioned argument contributes one
       // argument per partition, a non-partitioned one a single pass-through copy. Partitions point to
-      // distinct memory regions, so they are noalias by construction; a pass-through pointer is still the
+      // distinct memory regions, so they are noalias unless a call also passes the same object, or a
+      // pointer into it, in another parameter (bankParamsMayBeNoAlias); a pass-through pointer is still the
       // caller's pointer and may only claim the noalias the original argument already carried - asserting
       // it unconditionally is a lie as soon as the partitioned function survives as a real call instead of
       // being inlined before CSROA.
@@ -2309,10 +2911,17 @@ namespace
          const auto firstIndex = partitionedIndex(sourceIndex(i));
          if(isArgPartitioned(argPartInfoIt, fnPartInfo.args))
          {
+            // The callers are rewritten after this function, so its call sites still are the original ones.
+            const bool noAlias = argPartInfoIt->bankNoAlias ?
+                                     *argPartInfoIt->bankNoAlias :
+                                     bankParamsMayBeNoAlias(fnPartInfo.fnOriginal, static_cast<unsigned>(i));
             for(uint64_t numPartition = 0; numPartition < argPartInfoIt->getNumPartitions(); ++numPartition, ++itFinal)
             {
                auto* argFinal = GET_ARG_PT(fnPartitioned, itFinal);
-               argFinal->addAttr(llvm::Attribute::NoAlias);
+               if(noAlias)
+               {
+                  argFinal->addAttr(llvm::Attribute::NoAlias);
+               }
                argFinal->addAttr(llvm::Attribute::get(M.getContext(), "bambu.orig_index",
                                                       std::to_string(firstIndex + numPartition)));
                argFinal->addAttr(llvm::Attribute::get(M.getContext(), "bambu.orig_name",
@@ -2382,6 +2991,539 @@ namespace
       fnPartInfo.fnPartitioned = fnPartitioned;
    }
 
+   // --- element specializations ------------------------------------------------------------------------------
+   //
+   // An element pointer the callee walks without a bound (a loop running to a terminator, say) cannot be narrowed
+   // to the bank holding the element: the callee may need any other element. A visible callee then receives
+   // all the banks of the object, plus the offset of the element: an element specialization is a copy of
+   // the callee in which the parameter stands for the whole object, partitioned with the caller's scheme, and an
+   // access e[i] is an access to element offset + i of the object. The flat index is split back into one index per
+   // dimension, so cyclic, block, complete and multi-dimensional schemes all go through the same bank arithmetic as
+   // any partitioned parameter. The offset is a parameter, so one copy serves constant and run-time offsets alike.
+   // A callee without a body (strlen) has no copy to make and is still refused.
+
+   bool isOpaquePointerType(Type* ty)
+   {
+#if PANDA_LLVM_CLANG_MAJOR < 16
+      (void)ty;
+      return false;
+#elif PANDA_LLVM_CLANG_MAJOR == 16
+      return ty->isOpaquePointerTy();
+#else
+      (void)ty;
+      return true;
+#endif
+   }
+
+   /// The type a typed pointer points to; only called when isOpaquePointerType is false.
+   Type* typedPointee(Type* ty)
+   {
+#if PANDA_LLVM_CLANG_MAJOR < 16
+      return ty->getPointerElementType();
+#elif PANDA_LLVM_CLANG_MAJOR == 16
+      return ty->getNonOpaquePointerElementType();
+#else
+      (void)ty;
+      return nullptr;
+#endif
+   }
+
+   IntegerType* indexTypeOf(const DataLayout& DL, Type* ptrTy)
+   {
+#if LLVM_VERSION_MAJOR >= 7
+      return cast<IntegerType>(DL.getIndexType(ptrTy));
+#else
+      return cast<IntegerType>(DL.getIntPtrType(ptrTy));
+#endif
+   }
+
+   /// The index per dimension of flat element `flat` of an object of shape `dims`, outermost first.
+   std::vector<Value*> delinearize(IRBuilder<>& b, Value* flat, const std::vector<size_t>& dims)
+   {
+      std::vector<Value*> idx(dims.size());
+      for(size_t d = dims.size(); d-- > 1;)
+      {
+         auto* dim = ConstantInt::get(flat->getType(), dims[d]);
+         idx[d] = b.CreateURem(flat, dim);
+         flat = b.CreateUDiv(flat, dim);
+      }
+      idx[0] = flat;
+      return idx;
+   }
+
+   Value* elemSpecOffset(IRBuilder<>& b, const ElemSpecOperand& op, Type* offsetTy)
+   {
+      Value* flat = ConstantInt::get(offsetTy, 0);
+      for(size_t d = 0; d < op.dims.size(); ++d)
+      {
+         flat = b.CreateAdd(b.CreateMul(flat, ConstantInt::get(offsetTy, op.dims[d])),
+                            b.CreateSExtOrTrunc(op.indices[d], offsetTy));
+      }
+      return flat;
+   }
+
+   /// Whether the banks an element specialization receives for operand `operandNo` of `call` may be noalias: the
+   /// object is a local array or a global, no other operand of the call may point into it, and, for a global,
+   /// nothing `callee` reaches uses it directly. An object that is itself a parameter of the caller would need its
+   /// call sites, which are being rewritten: it never is.
+   bool elemSpecBanksMayBeNoAlias(CallInst* call, unsigned operandNo, Value* object, Function* callee)
+   {
+      if(!isa<AllocaInst>(object) && !isa<GlobalVariable>(object))
+      {
+         return false;
+      }
+      const DataLayout& DL = call->getModule()->getDataLayout();
+      for(unsigned j = 0; j < CALL_INST_ARG_SIZE(call); ++j)
+      {
+         Value* other = call->getArgOperand(j);
+         if(j == operandNo || !other->getType()->isPointerTy())
+         {
+            continue;
+         }
+         Value* obj = getUnderlyingObjectCompat(other, DL);
+         if(obj == object)
+         {
+            return false;
+         }
+         // A parameter of the caller cannot point into one of its local arrays.
+         const bool distinct = isa<ConstantPointerNull>(obj) || isa<UndefValue>(obj) || isa<AllocaInst>(obj) ||
+                               isa<GlobalVariable>(obj) || (isa<Argument>(obj) && isa<AllocaInst>(object));
+         if(!distinct)
+         {
+            return false;
+         }
+      }
+      if(isa<GlobalVariable>(object))
+      {
+         SmallPtrSet<const Function*, 8> reach;
+         if(!collectReachableFunctions(callee, reach) || usedFrom(object, reach))
+         {
+            return false;
+         }
+      }
+      return true;
+   }
+
+   void collectElemSpecOperands(ArrPartCtx& arrPartCtx, CallInst* call, FnPartInfo& callerFnPartInfo, Function* target,
+                                FnPartInfo* calleeInfo, std::map<unsigned, ElemSpecOperand>& out)
+   {
+      const DataLayout& DL = call->getModule()->getDataLayout();
+      unsigned targetArgNo = 0;
+      for(unsigned i = 0; i < CALL_INST_ARG_SIZE(call); ++i)
+      {
+         // Where operand i lands in target: the partitioned parameters before it are expanded into banks.
+         const unsigned argNo = targetArgNo;
+         bool calleePartitioned = false;
+         if(calleeInfo != nullptr)
+         {
+            auto argIt = findPartInfoInContainer(GET_ARG_PT(calleeInfo->fnPartitionedWithDupl, i), calleeInfo->args);
+            if(isArgPartitioned(argIt, calleeInfo->args))
+            {
+               calleePartitioned = true;
+               targetArgNo += static_cast<unsigned>(argIt->getNumPartitions());
+            }
+         }
+         if(!calleePartitioned)
+         {
+            ++targetArgNo;
+         }
+
+         Value* operand = call->getArgOperand(i);
+         OperandChain chain;
+         if(calleePartitioned || argNo >= target->arg_size() || target->isDeclaration() ||
+            !classifyCallOperand(operand, chain) || chain.rootGep == nullptr ||
+            getWholeArrayBase(operand) == chain.base)
+         {
+            // A whole array, a variadic argument or a function without a body: the usual path handles it.
+            continue;
+         }
+         withPartInfoOfBase(chain.base, arrPartCtx, callerFnPartInfo, [&](auto& partInfo) {
+            using PartInfoT = std::remove_reference_t<decltype(partInfo)>;
+            std::vector<Value*> indices;
+            if(!getPartitioningIndices(chain.rootGep, partInfo, indices))
+            {
+               return;
+            }
+            const std::vector<size_t> dims = partInfo.getOrigTypeDims();
+            Type* srcTy = chain.rootGep->getSourceElementType();
+            Type* objTy = addressedFromBase<PartInfoT>() ? srcTy : ArrayType::get(srcTy, dims.front());
+            // The reach is unbounded when it cannot be computed, and also when it is wider than the object:
+            // no element pointer reaches that far in a valid program, so the bound is the one of the index type
+            // (`while(s[n]) n++` gives [0, INT_MAX)), not a property of the callee. A bounded reach is narrowed
+            // to one bank, or refused, by checkElementOperandFitsBank.
+            ParamReach paramReach(DL);
+            ByteRange reach;
+            const auto objBytes = static_cast<int64_t>(DL.getTypeAllocSize(objTy));
+            if(paramReach.reach(GET_ARG_PT(target, argNo), ConstantRange(APInt(64, 0)), reach) &&
+               (reach.empty() || (reach.lo > -objBytes && reach.hi <= objBytes)))
+            {
+               return;
+            }
+
+            const auto reject = [&](const char* what) { reportUnsupportedAccess(chain.base, call, what); };
+            if(chain.links.back() != chain.rootGep)
+            {
+               reject("the callee walks an element pointer of a partitioned object without a bound, and the "
+                      "pointer is cast or offset after selecting the element, so the callee cannot be given the "
+                      "whole object");
+            }
+            if(indices.size() != dims.size())
+            {
+               reject("the callee walks, without a bound, a pointer into a field of an element of a partitioned "
+                      "object, which cannot be given the whole object");
+            }
+            if(!isa<ArrayType>(objTy) || getDimsFromArrayType(cast<ArrayType>(objTy)) != dims)
+            {
+               reject("the element pointer of a partitioned object passed to a callee that walks it without a bound "
+                      "does not address the object with one index per dimension");
+            }
+            Type* paramTy = GET_ARG_PT(target, argNo)->getType();
+            if(!isOpaquePointerType(paramTy) && typedPointee(paramTy) != getArrayBaseType(objTy))
+            {
+               reject("the callee walks an element pointer of a partitioned object without a bound through a "
+                      "parameter of another element type, so it cannot be given the whole object");
+            }
+
+            ElemSpecOperand op;
+            op.targetArgNo = argNo;
+            op.object = chain.base;
+            op.objTy = cast<ArrayType>(objTy);
+            op.dims = dims;
+            op.scheme = partInfo.scheme;
+            for(uint64_t k = 0; k < partInfo.getNumPartitions(); ++k)
+            {
+               op.banks.push_back(partInfo.partitionMap.at(k));
+            }
+            op.indices.assign(indices.begin(), indices.begin() + static_cast<std::ptrdiff_t>(dims.size()));
+            op.noAlias = elemSpecBanksMayBeNoAlias(call, i, chain.base, target);
+            out.emplace(i, std::move(op));
+         });
+      }
+   }
+
+   /// Rewrites, in an element specialization, the uses of the element pointer the callee received into accesses
+   /// to the whole object `object`: e[i] becomes object[offset + i], split into one index per dimension. The
+   /// pointer may only be indexed (by GEPs on the element type), loaded, stored through, or passed to a call; a
+   /// call then receives an element pointer of the object, which its own fixup narrows or specializes in turn.
+   class ElemPointerRewriter
+   {
+      Argument* object;
+      Value* offset;
+      /// The type of an element, and the type a GEP on the (decayed) object parameter indexes.
+      Type* elemTy;
+      Type* rowTy;
+      std::vector<size_t> dims;
+      Value* diagObject;
+      CallInst* diagCall;
+      SmallVector<Instruction*, 8> dead;
+
+      [[noreturn]] void reject(User* user, const char* what)
+      {
+         llvm::errs() << "[CSROA] in the callee: ";
+         user->print(llvm::errs());
+         llvm::errs() << "\n";
+         reportUnsupportedAccess(diagObject, diagCall, what);
+         llvm_unreachable("reportUnsupportedAccess does not return");
+      }
+
+      Value* objectGep(IRBuilder<>& b, Value* flatAdd, ArrayRef<Value*> rest)
+      {
+         std::vector<Value*> idx = delinearize(b, flatAdd != nullptr ? b.CreateAdd(offset, flatAdd) : offset, dims);
+         idx.insert(idx.end(), rest.begin(), rest.end());
+         return b.CreateGEP(rowTy, object, idx);
+      }
+
+    public:
+      ElemPointerRewriter(Argument* objectArg, Value* offsetArg, ArrayType* objTy, const std::vector<size_t>& shape,
+                          Value* diagObj, CallInst* call)
+          : object(objectArg),
+            offset(offsetArg),
+            elemTy(getArrayBaseType(objTy)),
+            rowTy(objTy->getElementType()),
+            dims(shape),
+            diagObject(diagObj),
+            diagCall(call)
+      {
+      }
+
+      /// `v` points `flatAdd` elements past the element pointer (null: at it).
+      void walk(Value* v, Value* flatAdd)
+      {
+         SmallVector<Use*, 8> uses;
+         for(Use& use : v->uses())
+         {
+            uses.push_back(&use);
+         }
+         for(Use* use : uses)
+         {
+            User* user = use->getUser();
+            if(auto* gep = dyn_cast<GetElementPtrInst>(user))
+            {
+               if(use->getOperandNo() != 0 || gep->getSourceElementType() != elemTy)
+               {
+                  reject(user, "the callee walks an element pointer of a partitioned object without a bound and "
+                               "indexes it as another type, so it cannot be given the whole object");
+               }
+               IRBuilder<> b(gep);
+               Value* first = b.CreateSExtOrTrunc(*gep->idx_begin(), offset->getType());
+               Value* flat = flatAdd != nullptr ? b.CreateAdd(flatAdd, first) : first;
+               if(gep->getNumIndices() == 1)
+               {
+                  walk(gep, flat);
+               }
+               else
+               {
+                  SmallVector<Value*, 4> rest(gep->idx_begin() + 1, gep->idx_end());
+                  gep->replaceAllUsesWith(objectGep(b, flat, rest));
+               }
+               dead.push_back(gep);
+               continue;
+            }
+            const bool supported =
+                isa<LoadInst>(user) ||
+                (isa<StoreInst>(user) && use->getOperandNo() == StoreInst::getPointerOperandIndex()) ||
+                (isa<CallInst>(user) && !isa<IntrinsicInst>(user));
+            if(!supported)
+            {
+               reject(user, "the callee walks an element pointer of a partitioned object without a bound, and also "
+                            "merges it with another pointer, casts it, stores it or compares it, so it cannot be "
+                            "given the whole object");
+            }
+            IRBuilder<> b(cast<Instruction>(user));
+            use->set(objectGep(b, flatAdd, {}));
+         }
+      }
+
+      /// The GEPs walked through, children before parents.
+      void eraseDead()
+      {
+         for(Instruction* inst : dead)
+         {
+            inst->eraseFromParent();
+         }
+         dead.clear();
+      }
+   };
+
+   /// Clears the noalias of the bank parameters of `spec` for the operands whose call site does not allow it.
+   void restrictElemSpecNoAlias(Function* spec, const std::map<unsigned, ElemSpecOperand>& ops)
+   {
+      std::map<unsigned, const ElemSpecOperand*> byArg;
+      for(const auto& entry : ops)
+      {
+         byArg[entry.second.targetArgNo] = &entry.second;
+      }
+      unsigned finalArg = 0;
+      for(unsigned argNo = 0; finalArg < spec->arg_size(); ++argNo)
+      {
+         auto it = byArg.find(argNo);
+         if(it == byArg.end())
+         {
+            ++finalArg;
+            continue;
+         }
+         for(size_t k = 0; k < it->second->banks.size(); ++k, ++finalArg)
+         {
+            if(!it->second->noAlias)
+            {
+               GET_ARG_PT(spec, finalArg)->removeAttr(Attribute::NoAlias);
+            }
+         }
+      }
+   }
+
+   void fixupCallsWithPartitionedValues(ArrPartCtx& arrPartCtx, Function* fnToSearchCallInsts,
+                                        FnPartInfo& callerFnPartInfo);
+
+   Function* getOrCreateElemSpecialization(ArrPartCtx& arrPartCtx, Function* f0,
+                                           const std::map<unsigned, ElemSpecOperand>& ops, CallInst* diagCall)
+   {
+      // Same callee, same parameters, same object shape and scheme: same specialization, whatever the offset.
+      std::string cacheKey;
+      {
+         raw_string_ostream os(cacheKey);
+         os << f0->getName();
+         for(const auto& entry : ops)
+         {
+            os << "|" << entry.second.targetArgNo << ":";
+            entry.second.objTy->print(os);
+            for(const auto& info : entry.second.scheme)
+            {
+               os << "," << static_cast<unsigned>(info.format) << "/" << info.factor;
+            }
+         }
+      }
+      auto cached = arrPartCtx.elemSpecializationByKey.find(cacheKey);
+      if(cached != arrPartCtx.elemSpecializationByKey.end())
+      {
+         Function* spec = getFnInfoOrDie(arrPartCtx.fnTable, cached->second).fnPartitioned;
+         restrictElemSpecNoAlias(spec, ops);
+         return spec;
+      }
+      if(f0->isVarArg())
+      {
+         reportUnsupportedAccess(diagCall->getCalledFunction(), diagCall,
+                                 "the callee walks an element pointer of a partitioned object without a bound and is "
+                                 "variadic, so it cannot be given the whole object");
+      }
+
+      Module& M = *f0->getParent();
+      LLVMContext& ctx = M.getContext();
+      const DataLayout& DL = M.getDataLayout();
+
+      // Named after the function f0 is a version of.
+      std::string baseName = f0->getName().str();
+      for(auto& entry : arrPartCtx.fnTable)
+      {
+         if(entry.second.fnPartitioned == f0)
+         {
+            baseName = entry.getKey().str();
+            break;
+         }
+      }
+      const std::string name = baseName + "_csroa_elem" + std::to_string(arrPartCtx.elemSpecializations.size());
+
+      // The signature: each specialized parameter now points to the whole object (decayed like an array
+      // parameter), and one offset per specialized parameter follows the parameters of f0.
+      std::vector<Type*> paramTys;
+      for(auto& arg : f0->args())
+      {
+         paramTys.push_back(arg.getType());
+      }
+      std::vector<ElemSpecXmlParam> xmlParams;
+      std::vector<IntegerType*> offsetTys;
+      for(const auto& entry : ops)
+      {
+         const auto& op = entry.second;
+         Type* paramTy = paramTys[op.targetArgNo];
+         if(!isOpaquePointerType(paramTy))
+         {
+            paramTy = PointerType::get(op.objTy->getElementType(), paramTy->getPointerAddressSpace());
+            paramTys[op.targetArgNo] = paramTy;
+         }
+         offsetTys.push_back(indexTypeOf(DL, paramTy));
+         ElemSpecXmlParam xmlParam;
+         xmlParam.argNo = op.targetArgNo;
+         xmlParam.dims = op.dims;
+         xmlParam.elemSizeInBytes = static_cast<uint64_t>(DL.getTypeAllocSize(getArrayBaseType(op.objTy)));
+         xmlParam.offsetBits = offsetTys.back()->getBitWidth();
+         xmlParams.push_back(xmlParam);
+      }
+      paramTys.insert(paramTys.end(), offsetTys.begin(), offsetTys.end());
+      appendElemSpecializationXml(arrPartCtx, *f0, name, xmlParams);
+
+      auto* spec =
+          Function::Create(FunctionType::get(f0->getReturnType(), paramTys, false), f0->getLinkage(), name, &M);
+      spec->setCallingConv(f0->getCallingConv());
+      copyFnAttributes(spec, f0);
+      for(unsigned i = 0; i < f0->arg_size(); ++i)
+      {
+         for(const char* kind : {"bambu.orig_index", "bambu.orig_name"})
+         {
+            const auto attr = f0->getAttributes().getParamAttr(i, kind);
+            if(attr.isStringAttribute())
+            {
+               GET_ARG_PT(spec, i)->addAttr(attr);
+            }
+         }
+         if(GET_ARG_PT(f0, i)->hasAttribute(Attribute::NoAlias) && !ops.count(i))
+         {
+            GET_ARG_PT(spec, i)->addAttr(Attribute::NoAlias);
+         }
+      }
+      for(size_t k = 0; k < xmlParams.size(); ++k)
+      {
+         auto* offsetArg = GET_ARG_PT(spec, static_cast<unsigned>(f0->arg_size() + k));
+         offsetArg->addAttr(Attribute::get(ctx, "bambu.orig_index", std::to_string(xmlParams[k].offsetSourceIndex)));
+         offsetArg->addAttr(Attribute::get(ctx, "bambu.orig_name", xmlParams[k].offsetBundle));
+      }
+
+      // The body of f0, in which the element pointer is, for now, a cast of the object parameter.
+      ValueToValueMapTy vMap;
+      std::vector<Instruction*> elemPtrs;
+      for(auto& arg : f0->args())
+      {
+         Argument* specArg = GET_ARG_PT(spec, arg.getArgNo());
+         bool specialized = false;
+         for(const auto& entry : ops)
+         {
+            specialized |= entry.second.targetArgNo == arg.getArgNo();
+         }
+         if(specialized)
+         {
+            auto* elemPtr = new BitCastInst(specArg, arg.getType());
+            elemPtrs.push_back(elemPtr);
+            vMap[&arg] = elemPtr;
+         }
+         else
+         {
+            vMap[&arg] = specArg;
+         }
+      }
+      cloneBodyInto(f0, spec, vMap);
+      for(Instruction* elemPtr : elemPtrs)
+      {
+         elemPtr->insertBefore(&*spec->getEntryBlock().getFirstInsertionPt());
+      }
+
+      // Registered like any function with partitioned parameters, under its final name. The callers of the
+      // specialization are being rewritten, so the noalias of its banks comes from the call site.
+      FnPartInfo& info = arrPartCtx.fnTable.try_emplace(name, spec).first->second;
+      {
+         size_t k = 0;
+         for(const auto& entry : ops)
+         {
+            const auto& op = entry.second;
+            ArgPartInfo argPartInfo(xmlParams[k].bundle, GET_ARG_PT(spec, op.targetArgNo), op.dims);
+            argPartInfo.scheme = op.scheme;
+            argPartInfo.bankNoAlias = op.noAlias;
+            info.args.push_back(argPartInfo);
+            ++k;
+         }
+      }
+
+      // A pointer walking the element (`while(*s) s++`) becomes the element pointer plus an index, as for any
+      // partitioned memory: the rewriter below only follows GEPs.
+      {
+         DominatorTree DT(*spec);
+         LoopInfo LI(DT);
+         runPointerIVToIndex(*spec, LI, arrPartCtx);
+      }
+      {
+         size_t k = 0;
+         for(const auto& entry : ops)
+         {
+            const auto& op = entry.second;
+            ElemPointerRewriter rewriter(GET_ARG_PT(spec, op.targetArgNo),
+                                         GET_ARG_PT(spec, static_cast<unsigned>(f0->arg_size() + k)), op.objTy, op.dims,
+                                         op.object, diagCall);
+            rewriter.walk(elemPtrs[k], nullptr);
+            rewriter.eraseDead();
+            THROW_ERROR_WITH_PRINT_FN(elemPtrs[k]->use_empty(), spec, "Element pointer still used after rewriting");
+            elemPtrs[k]->eraseFromParent();
+            ++k;
+         }
+      }
+      THROW_ERROR_WITH_PRINT_FN(!verifyFunction(*spec, &errs()), spec, "Element specialization is invalid");
+
+      arrPartCloneFunctionWithDupl(info);
+      THROW_ERROR_WITH_PRINT_FN(!verifyFunction(*info.fnPartitionedWithDupl, &errs()), info.fnPartitionedWithDupl,
+                                "Element specialization with duplicates is invalid");
+      fixupCallsWithPartitionedValues(arrPartCtx, info.fnPartitionedWithDupl, info);
+      THROW_ERROR_WITH_PRINT_FN(!verifyFunction(*info.fnPartitionedWithDupl, &errs()), info.fnPartitionedWithDupl,
+                                "Element specialization is invalid after call inst fixup");
+      applyArrayPartitionOnArguments(info);
+      THROW_ERROR_WITH_PRINT_FN(!verifyFunction(*info.fnPartitionedWithDupl, &errs()), info.fnPartitionedWithDupl,
+                                "Element specialization is invalid after argument partitioning");
+      arrPartCloneFunctionFinal(info);
+      THROW_ERROR_WITH_PRINT_FN(!verifyFunction(*info.fnPartitioned, &errs()), info.fnPartitioned,
+                                "Element specialization final is invalid");
+
+      arrPartCtx.elemSpecializations.push_back(name);
+      arrPartCtx.elemSpecializationByKey.emplace(cacheKey, name);
+      return info.fnPartitioned;
+   }
+
    /// Every partitioned dimension has to divide evenly into its banks: the bank extent is
    /// computed with an integer division, and the BLOCK/CYCLIC index arithmetic assumes the
    /// remainder is zero. A factor that does not divide the dimension silently dropped the
@@ -2427,8 +3569,9 @@ namespace
       }
    }
 
-   void applyArrayPartition(Module& M, ArrPartCtx& arrPartCtx, std::vector<std::string>& invTopSortFns)
+   void applyArrayPartition(Module& M, ArrPartCtx& arrPartCtx)
    {
+      const auto& invTopSortFns = arrPartCtx.invTopSortFns;
       LLVM_DEBUG({
          dbgs() << "[CSROA] Processing function order\n";
          for(size_t i = 0; i < invTopSortFns.size(); i++)
@@ -2560,9 +3703,22 @@ namespace
       builtinArrPartFun->eraseFromParent();
    }
 
-   void cleanIR(Module& M, ArrPartCtx& arrPartCtx, const std::vector<std::string>& invTopSortFns)
+   void cleanIR(Module& M, ArrPartCtx& arrPartCtx)
    {
+      const auto& invTopSortFns = arrPartCtx.invTopSortFns;
       LLVM_DEBUG(llvm::dbgs() << "[CSROA] Cleaning up the IR\n");
+
+      // The intermediate copies of the element specializations go first: only their final version is called.
+      for(auto revIt = arrPartCtx.elemSpecializations.rbegin(); revIt != arrPartCtx.elemSpecializations.rend(); ++revIt)
+      {
+         auto& fnPartInfo = getFnInfoOrDie(arrPartCtx.fnTable, *revIt);
+         for(Function* dead : {fnPartInfo.fnPartitionedWithDupl, fnPartInfo.fnOriginal})
+         {
+            THROW_ERROR_WITH_PRINT_FN(dead->use_empty(), dead,
+                                      "Intermediate copy of an element specialization should not have any use");
+            dead->eraseFromParent();
+         }
+      }
 
       for(auto revIt = invTopSortFns.rbegin(); revIt != invTopSortFns.rend(); ++revIt)
       {
@@ -2622,7 +3778,6 @@ namespace llvm
       CustomSROA() : ModulePass(ID)
       {
          initializeCallGraphWrapperPassPass(*PassRegistry::getPassRegistry());
-         initializeLoopInfoWrapperPassPass(*PassRegistry::getPassRegistry());
       }
 
 #if LLVM_VERSION_MAJOR >= 13
@@ -2672,8 +3827,6 @@ namespace llvm
 
          populateArrPartCtx(M, arrPartCtx);
 
-         std::vector<std::string> invTopSortFns;
-         inverseTopologicalSort(arrPartCtx.topFn, invTopSortFns);
          LLVM_DEBUG({
             dbgs() << "\n=====================================================================\n";
             dbgs() << "[CSROA] Initial array partition requests\n";
@@ -2681,7 +3834,7 @@ namespace llvm
             dbgs() << "=====================================================================\n";
          });
 
-         diffuseArrPartConfigs(arrPartCtx, invTopSortFns);
+         diffuseArrPartConfigs(arrPartCtx);
 
          // Deliberately not under LLVM_DEBUG, unlike the "initial" dump above: the scheme the
          // diffusion settled on is what the user has to see to make sense of the memories bambu
@@ -2693,12 +3846,27 @@ namespace llvm
 
          checkAllPartitionFactors(arrPartCtx);
 
+         // The rewrites need the final partition schemes, and CSROA needs the rewritten accesses.
+         // No fnTable early-out: a function without an entry can still use a partitioned global directly.
+         for(const auto& fnName : arrPartCtx.invTopSortFns)
+         {
+            Function* F = M.getFunction(fnName);
+            if(F == nullptr || F->isDeclaration())
+            {
+               continue;
+            }
+            DominatorTree DT(*F);
+            LoopInfo LI(DT);
+            runPointerIVToIndex(*F, LI, arrPartCtx);
+            runGEPChainFold(*F, arrPartCtx);
+         }
+
          deleteAllUsersOfArrPartFunction(M);
-         applyArrayPartition(M, arrPartCtx, invTopSortFns);
+         applyArrayPartition(M, arrPartCtx);
 
          modifyXMLModule(arrPartCtx, pandaTempPath);
 
-         cleanIR(M, arrPartCtx, invTopSortFns);
+         cleanIR(M, arrPartCtx);
 
          if(llvm::verifyModule(M, &llvm::errs()))
          {
@@ -2733,7 +3901,6 @@ namespace llvm
       {
          AU.addRequired<CallGraphWrapperPass>();
          // AU.addRequired<AAResultsWrapperPass>();
-         AU.addRequired<LoopInfoWrapperPass>();
       }
 
 #if LLVM_VERSION_MAJOR >= 13
@@ -2787,9 +3954,9 @@ llvm::PassPluginLibraryInfo getCustomSROAInfo()
                  // Constant globals passed as parameters (hls4ml weights/biases) must be folded into the
                  // callee, otherwise they reach CSROA as bare non-partitioned pointers. IPSCCP does it for the
                  // internal functions, DFConstArgPass for the dataflow modules, which topfname keeps
-                 // external: there the folding happens inside the module, the parameter stays in the signature
-                 // and the call sites pass null, which DeadArgumentElimination then replaces with poison.
-                 MPM.addPass(llvm::DFConstArgPass(topFunctionName_CSROA, pandaTempPath));
+                 // external: there the constant is folded into the module and the parameter is removed from
+                 // its signature and from its calls.
+                 MPM.addPass(llvm::DFConstArgPass(topFunctionName_CSROA, pandaTempPath, partialModule_CSROA));
                  MPM.addPass(llvm::IPSCCPPass());
                  MPM.addPass(llvm::GlobalOptPass());
                  MPM.addPass(llvm::createModuleToFunctionPassAdaptor(llvm::PromotePass()));
@@ -2872,7 +4039,7 @@ llvm::PassPluginLibraryInfo getCustomSROAInfo()
                  // MPM.addPass(llvm::PrintModulePass());
 
                  // Fold again what inlining exposed at module scope.
-                 MPM.addPass(llvm::DFConstArgPass(topFunctionName_CSROA, pandaTempPath));
+                 MPM.addPass(llvm::DFConstArgPass(topFunctionName_CSROA, pandaTempPath, partialModule_CSROA));
                  MPM.addPass(llvm::IPSCCPPass());
                  MPM.addPass(llvm::GlobalOptPass());
                  MPM.addPass(llvm::DeadArgumentEliminationPass());
@@ -2960,6 +4127,12 @@ llvm::PassPluginLibraryInfo getCustomSROAInfo()
                     MPM.addPass(llvm::ScalarizeSingletonBanksPass());
                     return true;
                  }
+                 // DFConstArgPass alone, for the IR cases in etc/clang_plugin/test_DFConstArgPass.
+                 if(Name == "dfConstArg")
+                 {
+                    MPM.addPass(llvm::DFConstArgPass(topFunctionName_CSROA, pandaTempPath, partialModule_CSROA));
+                    return true;
+                 }
                  return false;
               });
               PB.registerPipelineEarlySimplificationEPCallback([&](llvm::ModulePassManager& MPM,
@@ -2988,6 +4161,8 @@ static void loadPass(const llvm::PassManagerBuilder&, llvm::legacy::PassManagerB
 #else
    PM.add(llvm::createInstructionCombiningPass(true));
 #endif
+   // CustomSROA runs PointerIVToIndex inside exec, which only rewrites loops that have a preheader
+   PM.add(llvm::createLoopSimplifyPass());
    PM.add(new llvm::CustomSROA());
    // PM.add(new llvm::ScalarizeSingletonArrayPass());
 }
