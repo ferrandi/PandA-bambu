@@ -17,14 +17,18 @@ name: Full Regressions Clang
 # - The task list is the one of the campaign script at the campaign commit,
 #   so changes to it on dev/panda apply from the next campaign.
 # - When every task passes, the dispatcher pins the commit on the branch
-#   full-ci/release-<sha12> and opens a pull request from it to main.
+#   full-ci/release-<sha12> and opens a pull request from it to main. That pull
+#   request, opened with GITHUB_TOKEN, triggers no workflow: the dispatcher runs
+#   this workflow with release-gate on the branch, whose jobs "build / build" and
+#   "success" are the checks that the protection of main requires. They pass
+#   only if the campaign passed on the commit.
 # - Task runs are dispatched on full-ci/campaign-<sha12>, which stays at the
 #   campaign commit while full-ci/campaign may move.
 # - Dispatcher runs share a concurrency group: one works at a time, and the
 #   latest wake-up waits for it instead of being dropped. Closing the issues
 #   fixed by a push and restarting run outside that group.
 
-run-name: ${{ inputs.task && format('Full Clang task {0} @ {1}', inputs.task, github.sha) || 'Full Clang dispatcher' }}
+run-name: ${{ inputs.task && format('Full Clang task {0} @ {1}', inputs.task, github.sha) || inputs.release-gate && format('Full Clang release gate @ {0}', github.sha) || 'Full Clang dispatcher' }}
 
 on:
   push:
@@ -32,7 +36,9 @@ on:
       - dev/panda
   schedule:
     # Backup tick: task runs wake the dispatcher when they end, and so does
-    # every push to dev/panda.
+    # every push to dev/panda. GitHub runs it only from the default branch
+    # (main), so it starts with the first release; until then the dispatcher
+    # retries API errors itself and hands over to a new run instead of stopping.
     - cron: "23 */2 * * *"
   workflow_dispatch:
     inputs:
@@ -43,6 +49,11 @@ on:
         default: ""
       restart:
         description: "Dispatcher: start a new campaign from the head of dev/panda"
+        required: false
+        type: boolean
+        default: false
+      release-gate:
+        description: "Report the checks main requires: pass if the campaign passed on the selected ref"
         required: false
         type: boolean
         default: false
@@ -99,7 +110,7 @@ jobs:
   dispatch:
     # After close-fixed, when it runs, so the dispatcher sees the issues it closed.
     needs: [close-fixed]
-    if: ${{ always() && !inputs.task && !inputs.restart }}
+    if: ${{ always() && !inputs.task && !inputs.restart && !inputs.release-gate }}
     runs-on: ubuntu-latest
     timeout-minutes: 330
     # One dispatcher at a time; a wake-up that arrives meanwhile waits (the
@@ -125,6 +136,50 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           MAX_TASKS: ${{ vars.FULL_CLANG_MAX_TASKS || '3' }}
         run: python3 "$campaign" dispatch --max-tasks "$MAX_TASKS" --wait-minutes 300
+
+  # The release gate: the protection of main requires GitHub Actions checks named
+  # "build / build" and "success" on the head of a pull request. The release pull
+  # request contains exactly the commit the campaign tested, so both jobs check the
+  # campaign result instead of building and testing it again. Each job checks it on
+  # its own (a job skipped after a failed need would report success), and the names
+  # are the required ones only in a release gate run: a job skipped by its condition
+  # still reports a check, which would otherwise count as passed on every commit
+  # that another run of this workflow touches.
+  release-build:
+    if: ${{ inputs.release-gate && !inputs.task }}
+    name: ${{ inputs.release-gate && 'build / build' || 'release gate (build)' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      statuses: read
+    steps:
+      - name: Checkout the campaign scripts
+        uses: actions/checkout@v5
+        with:
+          sparse-checkout: .github/scripts
+          persist-credentials: false
+      - name: Check that the full regression campaign passed on this commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 "$campaign" release-gate
+
+  release-success:
+    if: ${{ inputs.release-gate && !inputs.task }}
+    name: ${{ inputs.release-gate && 'success' || 'release gate (success)' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      statuses: read
+    steps:
+      - name: Checkout the campaign scripts
+        uses: actions/checkout@v5
+        with:
+          sparse-checkout: .github/scripts
+          persist-credentials: false
+      - name: Check that the full regression campaign passed on this commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 "$campaign" release-gate
 
   setup:
     if: ${{ inputs.task }}
