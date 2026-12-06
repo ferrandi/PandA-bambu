@@ -47,6 +47,8 @@
 #include "time_info.hpp"
 #include "utility.hpp"
 
+#include <pugixml.hpp>
+
 create_ir_manager::create_ir_manager(const ParameterConstRef _parameters, const application_managerRef _AppM,
                                      const DesignFlowManager& _design_flow_manager)
     : ApplicationFrontendFlowStep(_AppM, CREATE_IR_MANAGER, _design_flow_manager, _parameters)
@@ -223,12 +225,21 @@ DesignFlowStep_Status create_ir_manager::Exec()
        parameters->getOption<std::filesystem::path>(OPT_output_temporary_directory) / "architecture.xml";
    if(parameters->isOption(OPT_architecture_xml))
    {
+      const auto user_arch_filename = parameters->getOption<std::filesystem::path>(OPT_architecture_xml);
+      // Report a malformed file by its own name, not by the name of the copy that ModuleArchitecture loads (with raw
+      // input no frontend plugin reads it first)
+      pugi::xml_document user_arch;
+      if(const auto result = user_arch.load_file(user_arch_filename.c_str()); !result)
+      {
+         THROW_ERROR("Unable to parse the architecture XML " + user_arch_filename.string() + ": " +
+                     result.description());
+      }
       std::error_code ec;
-      std::filesystem::copy_file(parameters->getOption<std::filesystem::path>(OPT_architecture_xml), arch_filename, ec);
-      // This should NEVER be true since output_temporary_directory is deleted at the beginning of each run
+      std::filesystem::copy_file(user_arch_filename, arch_filename, ec);
       if(ec)
       {
-         THROW_ERROR("architecture.xml is already present in " + arch_filename.string());
+         THROW_ERROR("Cannot copy architecture XML " + user_arch_filename.string() + " to " + arch_filename.string() +
+                     ": " + ec.message());
       }
    }
 
