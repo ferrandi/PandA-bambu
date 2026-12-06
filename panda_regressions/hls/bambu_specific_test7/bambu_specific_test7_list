@@ -30,3 +30,9 @@ csroa_pointer_iv_mixed.cpp --benchmark-name=csroa_pointer_iv_mixed --top-fname=t
 csroa_bank_param_alias.cpp --benchmark-name=csroa_bank_param_alias --top-fname=top --generate-tb=BENCHMARKS_ROOT/csroa_bank_param_alias_tb.cpp
 csroa_elem_ptr_block.cpp --benchmark-name=csroa_elem_ptr_block --top-fname=top --generate-tb=BENCHMARKS_ROOT/csroa_elem_ptr_block_tb.cpp
 csroa_elem_ptr_row.cpp --benchmark-name=csroa_elem_ptr_row --top-fname=top --generate-tb=BENCHMARKS_ROOT/csroa_elem_ptr_row_tb.cpp
+csroa_elem_ptr_user_strlen.cpp --benchmark-name=csroa_elem_ptr_user_strlen --top-fname=top --generate-tb=BENCHMARKS_ROOT/csroa_elem_ptr_user_strlen_tb.cpp
+csroa_elem_ptr_user_strlen_block.cpp --benchmark-name=csroa_elem_ptr_user_strlen_block --top-fname=top --generate-tb=BENCHMARKS_ROOT/csroa_elem_ptr_user_strlen_block_tb.cpp
+csroa_elem_ptr_user_strlen_dyn.cpp --benchmark-name=csroa_elem_ptr_user_strlen_dyn --top-fname=top --generate-tb=BENCHMARKS_ROOT/csroa_elem_ptr_user_strlen_dyn_tb.cpp
+csroa_elem_ptr_user_2d.cpp --benchmark-name=csroa_elem_ptr_user_2d --top-fname=top --generate-tb=BENCHMARKS_ROOT/csroa_elem_ptr_user_2d_tb.cpp
+csroa_elem_ptr_user_nested.cpp --benchmark-name=csroa_elem_ptr_user_nested --top-fname=top --generate-tb=BENCHMARKS_ROOT/csroa_elem_ptr_user_nested_tb.cpp
+csroa_elem_ptr_user_strcmp.cpp --benchmark-name=csroa_elem_ptr_user_strcmp --top-fname=top --generate-tb=BENCHMARKS_ROOT/csroa_elem_ptr_user_strcmp_tb.cpp

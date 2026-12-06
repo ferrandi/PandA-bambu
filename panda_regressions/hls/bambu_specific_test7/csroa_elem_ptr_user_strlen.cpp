@@ -1,6 +1,6 @@
-// The strlen of csroa_elem_ptr_strlen.cpp written out: the callee is visible, but its loop runs
-// until the terminator, so its reach through s cannot be bounded and a pointer into the odd bank
-// of loc would miss loc[2]. CSROA has to stop rather than narrow the operand to one bank.
+// The strlen of csroa_elem_ptr_strlen.cpp written out: the loop of my_strlen runs until the terminator, so
+// its reach through s cannot be bounded and no single bank of loc holds what it may read. CSROA then gives
+// the callee every bank of loc plus the offset of &loc[1]: s[n] is loc[1 + n], in bank (1 + n) % 2.
 #define N 8
 __attribute__((noinline)) static int my_strlen(const char* s)
 {
