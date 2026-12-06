@@ -38,6 +38,7 @@
 #include <llvm/Transforms/Utils/ValueMapper.h>
 #include "llvm/Analysis/ValueTracking.h"
 #include <map>
+#include <optional>
 #include <pugixml.hpp>
 #include <string>
 #include <vector>
@@ -182,6 +183,10 @@ struct ArgPartInfo
    PartitionScheme scheme;
    std::vector<size_t> origDims;
    std::map<uint64_t, Value*> partitionMap;
+   /// Whether the bank parameters may be noalias, when the caller already knows it. Unset means it is
+   /// computed from the call sites of the function (bankParamsMayBeNoAlias), which is meaningless for an
+   /// element specialization: it is created while its only callers are being rewritten.
+   std::optional<bool> bankNoAlias;
 
    explicit ArgPartInfo(const std::string& name, Argument* arg, const std::vector<size_t>& dims)
        : argName(name), arg(arg), origDims(dims)
@@ -333,6 +338,28 @@ struct ArrPartCtx
    std::vector<std::string> invTopSortFns;
    StringMap<FnPartInfo> fnTable;
    std::vector<GlobalPartInfo> globalVars;
+   /// fnTable keys of the element specializations: copies of a callee that receive all the banks of a
+   /// partitioned object, plus an offset, in place of an element pointer into it. They are created while
+   /// their callers are rewritten, so they are not in invTopSortFns.
+   std::vector<std::string> elemSpecializations;
+   /// Specialization key (callee, parameters, shape and scheme of the objects) -> fnTable key.
+   std::map<std::string, std::string> elemSpecializationByKey;
+};
+
+/// A parameter of an element specialization, as architecture.xml has to describe it.
+struct ElemSpecXmlParam
+{
+   /// The argument of the cloned function receiving the element pointer.
+   unsigned argNo = 0;
+   /// Shape of the object the element pointer points into.
+   std::vector<size_t> dims;
+   uint64_t elemSizeInBytes = 0;
+   /// Width of the offset parameter appended for this parameter.
+   unsigned offsetBits = 0;
+   /// Filled in: the bundle of the object parameter, and the source position of the offset parameter.
+   std::string bundle;
+   std::string offsetBundle;
+   size_t offsetSourceIndex = 0;
 };
 
 template <typename ValueT, typename PartInfoT>
@@ -352,6 +379,12 @@ bool isArrPartFunctionPresent(Module& M);
 FnPartInfo& getFnInfoOrDie(StringMap<FnPartInfo>& table, StringRef fnName);
 bool loadXMLModule(pugi::xml_document& doc, const std::string& outdirName);
 void modifyXMLModule(ArrPartCtx& arrPartCtx, const std::string& outdirName);
+/// Appends to architecture.xml the source level entry of the element specialization `specName` of `f0`: the
+/// signature of `f0` in which each of `params` is an array parameter with the shape of the object, followed by
+/// one offset parameter per entry of `params`. modifyXMLModule then expands it into banks like any partitioned
+/// function. Returns false, leaving `params` with fallback names, when architecture.xml does not describe `f0`.
+bool appendElemSpecializationXml(ArrPartCtx& arrPartCtx, const Function& f0, const std::string& specName,
+                                 std::vector<ElemSpecXmlParam>& params);
 std::string getDemangled(const std::string& declname);
 Function* findTopFunction(Module& M, const std::string& topFunctionNameArgPass);
 /// Position of argument argNo of F in the source signature, read from its bambu.orig_index attribute; argNo when

@@ -1012,6 +1012,129 @@ void modifyXMLModule(ArrPartCtx& arrPartCtx, const std::string& outdirName)
    doc.save_file(arch_filename.c_str(), "  ", pugi::format_indent | pugi::format_no_empty_element_tags);
 }
 
+bool appendElemSpecializationXml(ArrPartCtx& arrPartCtx, const Function& f0, const std::string& specName,
+                                 std::vector<ElemSpecXmlParam>& params)
+{
+   // Without an architecture.xml entry the names come from the IR, and the offsets follow every parameter.
+   const auto fallback = [&]() {
+      size_t next = 0;
+      for(unsigned i = 0; i < f0.arg_size(); ++i)
+      {
+         next = std::max(next, getOrigIndex(f0, i) + 1);
+      }
+      for(auto& param : params)
+      {
+#if PANDA_LLVM_CLANG_MAJOR >= 5
+         const auto attr = f0.getAttributes().getParamAttr(param.argNo, "bambu.orig_name");
+#else
+         const auto attr = f0.getAttributes().getAttribute(param.argNo + 1, "bambu.orig_name");
+#endif
+         param.bundle = attr.isStringAttribute() ? attr.getValueAsString().str() : "arg" + std::to_string(param.argNo);
+         param.offsetBundle = param.bundle + "_offset";
+         param.offsetSourceIndex = next++;
+      }
+      return false;
+   };
+
+   auto xmlModule = arrPartCtx.doc->child("module");
+   const auto sourceNode = [&](const std::string& symbol) {
+      for(auto fn : xmlModule.children("function"))
+      {
+         if(symbol == fn.attribute("symbol").as_string() && !fn.attribute("csroa"))
+         {
+            return fn;
+         }
+      }
+      return pugi::xml_node();
+   };
+
+   // The signature of f0 as architecture.xml lists it. When f0 is the partitioned version of a function, that is
+   // the entry modifyXMLModule would write for it, built here from the source entry the same way.
+   pugi::xml_node spec;
+   for(auto& entry : arrPartCtx.fnTable)
+   {
+      if(entry.second.fnPartitioned != &f0)
+      {
+         continue;
+      }
+      const auto src = sourceNode(entry.getKey().str());
+      if(!src)
+      {
+         return fallback();
+      }
+      spec = xmlModule.append_child("function");
+      createFnPartNode(src, spec, specName, entry.second.args);
+      spec.remove_attribute("csroa");
+      break;
+   }
+   if(!spec)
+   {
+      const auto src = sourceNode(f0.getName().str());
+      if(!src)
+      {
+         return fallback();
+      }
+      spec = xmlModule.append_copy(src);
+      spec.attribute("name").set_value(specName.c_str());
+      spec.attribute("symbol").set_value(specName.c_str());
+   }
+
+   auto bundles = spec.child("bundles");
+   auto parms = spec.child("parameters");
+   size_t numParms = 0;
+   for(auto parm : parms.children("parameter"))
+   {
+      numParms = std::max<size_t>(numParms, parm.attribute("index").as_ullong() + 1);
+   }
+   for(auto& param : params)
+   {
+      const auto index = std::to_string(getOrigIndex(f0, param.argNo));
+      auto parm = parms.find_child_by_attribute("parameter", "index", index.c_str());
+      auto bundle = bundles.find_child_by_attribute("bundle", "name", parm.attribute("bundle").as_string());
+      if(!parm || !bundle)
+      {
+         xmlModule.remove_child(spec);
+         return fallback();
+      }
+      param.bundle = parm.attribute("bundle").as_string();
+      param.offsetBundle = param.bundle + "_offset";
+      std::string arrayDims;
+      uint64_t elemCount = 1;
+      for(const auto dim : param.dims)
+      {
+         arrayDims += (arrayDims.empty() ? "" : ",") + std::to_string(dim);
+         elemCount *= dim;
+      }
+      // The parameter now stands for the whole object, an array like any partitioned parameter.
+      bundle.attribute("mode").set_value("array");
+      const auto setAttr = [&](pugi::xml_node node, const char* name, const std::string& value) {
+         auto a = node.attribute(name);
+         (a ? a : node.append_attribute(name)).set_value(value.c_str());
+      };
+      setAttr(parm, "array_dims", arrayDims);
+      setAttr(parm, "elem_count", std::to_string(elemCount));
+      setAttr(parm, "size_in_bytes", std::to_string(elemCount * param.elemSizeInBytes));
+      setAttr(parm, "extent_known", "1");
+
+      const std::string offsetType = param.offsetBits > 32 ? "unsigned long long" : "unsigned int";
+      auto offsetBundle = bundles.append_child("bundle");
+      offsetBundle.append_attribute("mode").set_value("default");
+      offsetBundle.append_attribute("name").set_value(param.offsetBundle.c_str());
+      auto offsetParm = parms.append_child("parameter");
+      offsetParm.append_attribute("bundle").set_value(param.offsetBundle.c_str());
+      offsetParm.append_attribute("extent_known").set_value("0");
+      offsetParm.append_attribute("includes").set_value("");
+      param.offsetSourceIndex = numParms++;
+      offsetParm.append_attribute("index").set_value(static_cast<unsigned long long>(param.offsetSourceIndex));
+      offsetParm.append_attribute("original_typename").set_value(offsetType.c_str());
+      offsetParm.append_attribute("port").set_value(param.offsetBundle.c_str());
+      offsetParm.append_attribute("size_in_bytes").set_value(param.offsetBits / 8);
+      offsetParm.append_attribute("source_restrict").set_value("0");
+      offsetParm.append_attribute("typename").set_value(offsetType.c_str());
+   }
+   return true;
+}
+
 bool loadXMLModule(pugi::xml_document& doc, const std::string& outdirName)
 {
    const auto arch_filename = outdirName + "/architecture.xml";
