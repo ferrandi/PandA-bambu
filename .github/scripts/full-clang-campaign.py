@@ -46,6 +46,7 @@ Writes are printed instead of performed with --dry-run.
 """
 
 import argparse
+import datetime
 import glob
 import json
 import os
@@ -202,6 +203,12 @@ EXAMPLE_SHARDS = {
 # Task timeout in minutes: twice the target, so that a shard that hangs fails
 # the task instead of holding its runner.
 SHARD_TIMEOUT = 120
+# The whole Ramulator long suite ran in 295 minutes in December 2026, so one suite
+# fits well in this timeout.
+RAMULATOR_TIMEOUT = 360
+# Tasks with a longer timeout hold a runner for hours: at most --max-long-tasks of
+# them run at once (default 1), so that the other runners stay free for pull requests.
+LONG_TASK_MINUTES = 180
 GRS_ARGS = "-c=--simulator=VERILATOR -t150m"
 SDC_ARGS = GRS_ARGS + " -c=--speculative-sdc-scheduling --skip-list 20040705-1,20040705-2,20040629-1"
 VHDL_ARGS = "-c=--simulator=MODELSIM -c=-wH"
@@ -256,7 +263,8 @@ def task_list():
                                   "timeout": SHARD_TIMEOUT if vendor != "altera" else 180,
                                   "known-issues": "true" if known_issues else "false"})
     for suite in RAMULATOR_SUITES:
-        tasks.append({"id": f"ramulator/{suite}", "kind": "ramulator", "suite": suite})
+        tasks.append({"id": f"ramulator/{suite}", "kind": "ramulator", "suite": suite,
+                      "timeout": RAMULATOR_TIMEOUT})
     for name, script, extra in GRS_SCRIPTS:
         for compiler in GRS_COMPILERS:
             for task_id, task_args in shards(f"grs-vhdl/{name}/{short_compiler(compiler)}",
@@ -438,7 +446,7 @@ def ci_problem_issue(task_id, sha, attempt, what, url):
         "",
         f"- Last run: {url}",
         "",
-        f"The campaign starts no new task while an issue labelled `{LABEL}` is open.",
+        f"The campaign of this commit starts no new task while this issue is open.",
         "Once the cause is fixed, run the task again on the same commit:",
         "",
         "```",
@@ -466,6 +474,23 @@ def previous_campaign(sha):
     return ""
 
 
+def removable_package(sha):
+    """The previous campaign commit, whose package the build task removes, unless task runs
+    of that campaign are still active (after a manual restart): they still need the package,
+    which is then left on the storage server."""
+    previous = previous_campaign(sha)
+    if not previous:
+        return ""
+    for run in active_runs():
+        match = TASK_TITLE.match(run.get("display_title") or "")
+        if match and match.group(2).startswith(previous):
+            # Not on stdout, which is the GITHUB_OUTPUT of the step.
+            print(f"Task runs of the campaign at {previous} are still active; leaving its package "
+                  f"{PACKAGE_PREFIX}{previous} on the storage server", file=sys.stderr)
+            return ""
+    return previous
+
+
 def cmd_spec(args):
     task = find_task(args.task)
     sha = os.environ["GITHUB_SHA"]
@@ -484,7 +509,7 @@ def cmd_spec(args):
         "post-mortem": task.get("post-mortem", "false"),
         "pre": task.get("pre", ""),
         "outname": task["id"].replace("/", "_"),
-        "previous": previous_campaign(sha) if task["kind"] == "build" else "",
+        "previous": removable_package(sha) if task["kind"] == "build" else "",
     }
     for key, value in out.items():
         print(f"{key}={value}")
@@ -560,6 +585,11 @@ def record_result(task, args):
     post_status(sha, context, state, text, run_url())
     title = issue_title(task["id"], sha)
     existing = [i for i in open_failure_issues() if i["title"] == title]
+    if state != "success" and branch_sha(CAMPAIGN_BRANCH) != sha:
+        # A restart moved the campaign on while this task ran: the new campaign runs the
+        # task again, and an issue here would only point at an abandoned commit.
+        log(f"The campaign has moved on from {sha[:12]}; no issue for {task['id']}")
+        return
     if state == "failure" and not existing:
         lines = [
             f"Task `{task['id']}` of the full regression campaign failed on {sha} ({DEV_BRANCH}).",
@@ -580,7 +610,7 @@ def record_result(task, args):
                 lines.append(f"... and {total - len(names)} more.")
         lines += [
             "",
-            f"The campaign starts no new task while an issue labelled `{LABEL}` is open.",
+            f"The campaign of this commit starts no new task while this issue is open.",
             f"Fix this in a pull request to `{DEV_BRANCH}` whose description says `Fixes #<this issue>`:",
             "when it is merged, this issue is closed and a new campaign starts from the head of",
             f"`{DEV_BRANCH}`. If the failure was not a regression, re-run the failed jobs of the run above:",
@@ -698,9 +728,15 @@ def campaign_task_ids(sha):
     return ids
 
 
-def prune_campaign_refs(campaign, task_runs):
-    """Delete the branches of earlier campaigns once none of their task runs is active."""
+ISSUE_SHA = re.compile(r" failed at ([0-9a-f]{12})$")
+
+
+def prune_campaign_refs(campaign, task_runs, issues):
+    """Delete the branches of earlier campaigns once none of their task runs is active and no
+    open issue names their commit: the issue of a task that did not complete tells to run
+    it again on that branch."""
     keep = {campaign_ref(campaign)} | {campaign_ref(sha) for _, sha in task_runs}
+    keep |= {f"{CAMPAIGN_BRANCH}-{m.group(1)}" for m in (ISSUE_SHA.search(i["title"]) for i in issues) if m}
     for ref in api(repo_path(f"git/matching-refs/heads/{CAMPAIGN_BRANCH}-")) or []:
         name = ref["ref"][len("refs/heads/"):]
         if name not in keep:
@@ -723,10 +759,39 @@ def report_exhausted(sha, task_id, status, known_titles):
             "",
             f"- Run: {status['target_url']}",
             "",
-            f"The campaign starts no new task while an issue labelled `{LABEL}` is open.",
+            f"The campaign of this commit starts no new task while this issue is open.",
             f"Fix this in a pull request to `{DEV_BRANCH}` whose description says `Fixes #<this issue>`.",
         ])
     return True
+
+
+def is_long(task_id):
+    """Whether a task holds its runner for hours. Tasks of an older catalog count by name."""
+    task = next((t for t in TASKS if t["id"] == task_id), None)
+    if task is None:
+        return task_id.startswith("ramulator/")
+    return task.get("timeout", SHARD_TIMEOUT) > LONG_TASK_MINUTES
+
+
+def timestamp(value):
+    return datetime.datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp()
+
+
+def stale(run, now, hours):
+    """Whether a run of another workflow has done nothing but wait for a runner (an offline
+    runner, a label no runner has, a pending approval) for more than hours. Such a run
+    would otherwise hold the campaign back for good. A run with a job in progress, or
+    with a job queued more recently, is not stale."""
+    limit = hours * 3600
+    if now - timestamp(run.get("run_started_at") or run["created_at"]) < limit:
+        return False
+    if run["status"] != "in_progress":
+        return True
+    jobs = api_list(repo_path(f"actions/runs/{run['id']}/jobs?filter=latest"), key="jobs")
+    waiting = [j for j in jobs if j["status"] != "completed"]
+    if not waiting or any(j["status"] == "in_progress" for j in waiting):
+        return False
+    return all(now - timestamp(j.get("created_at") or j["started_at"]) >= limit for j in waiting)
 
 
 def step(args, own_workflow):
@@ -822,10 +887,32 @@ def step(args, own_workflow):
     if state["build"] != "success":
         todo = [t for t in todo if t == "build"]
     slots = args.max_tasks - len(task_runs)
-    if not todo or slots <= 0:
-        log("Nothing to start: " + ("no free slot" if todo else "waiting for running tasks"))
+    long_slots = args.max_long_tasks - sum(1 for task_id, _ in task_runs if is_long(task_id))
+    selected = []
+    for task_id in todo:
+        if len(selected) >= slots:
+            break
+        if is_long(task_id):
+            if long_slots <= 0:
+                continue
+            long_slots -= 1
+        selected.append(task_id)
+    if not selected:
+        if not todo:
+            log("Nothing to start: waiting for running tasks")
+        elif slots <= 0:
+            log("Nothing to start: no free slot")
+        else:
+            log(f"Nothing to start: only long tasks are left, and {args.max_long_tasks} already run")
         return "idle"
-    busy = [r for r in runs if r["workflow_id"] != own_workflow]
+    now = time.time()
+    others = [r for r in runs if r["workflow_id"] != own_workflow]
+    stuck = [r for r in others if stale(r, now, args.stale_hours)]
+    if stuck:
+        names = sorted({f"{r['name']} ({r['html_url']})" for r in stuck})
+        log(f"Not waiting for runs that have waited more than {args.stale_hours} h for a runner: "
+            + ", ".join(names))
+    busy = [r for r in others if r not in stuck]
     if busy:
         names = sorted({f"{r['name']} ({r['status']})" for r in busy})
         log("CI is busy: " + ", ".join(names))
@@ -834,8 +921,8 @@ def step(args, own_workflow):
     # meanwhile cannot send these tasks to another commit.
     ref = campaign_ref(campaign)
     ensure_branch(ref, campaign)
-    prune_campaign_refs(campaign, task_runs)
-    for task_id in todo[:slots]:
+    prune_campaign_refs(campaign, task_runs, issues)
+    for task_id in selected:
         log(f"Starting task {task_id}")
         dispatch_workflow(ref, task=task_id)
     # Let the new runs show up before the next dispatcher looks at the campaign.
@@ -844,7 +931,7 @@ def step(args, own_workflow):
             break
         time.sleep(5)
         titles = {TASK_TITLE.match(r.get("display_title") or "") for r in active_runs()}
-        if {m.group(1) for m in titles if m} >= set(todo[:slots]):
+        if {m.group(1) for m in titles if m} >= set(selected):
             break
     return "started"
 
@@ -962,6 +1049,10 @@ def main():
     dispatch = sub.add_parser("dispatch")
     dispatch.add_argument("--max-tasks", type=int, default=3)
     dispatch.add_argument("--wait-minutes", type=int, default=300)
+    dispatch.add_argument("--max-long-tasks", type=int, default=1,
+                          help=f"how many tasks with a timeout over {LONG_TASK_MINUTES} minutes may run at once")
+    dispatch.add_argument("--stale-hours", type=float, default=6,
+                          help="ignore runs of other workflows that have waited this long for a runner")
     sub.add_parser("restart")
     sub.add_parser("release-gate")
     close = sub.add_parser("close-fixed")
