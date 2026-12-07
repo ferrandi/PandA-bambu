@@ -1,195 +1,310 @@
 name: Full Regressions Clang
 
+# The full regression suite runs as a campaign of short tasks on one pinned
+# commit of dev/panda, using runners only while no other CI is active.
+# .github/scripts/full-clang-campaign.py holds the task list and the logic.
+#
+# - Without a task (push to dev/panda, cron, manual dispatch) a run is the
+#   dispatcher: on ubuntu-latest it pins the campaign commit on the branch
+#   full-ci/campaign and starts up to FULL_CLANG_MAX_TASKS (repository
+#   variable, default 3) task runs while no other workflow run is queued or in
+#   progress.
+# - With a task, a run executes that task on the campaign commit and records
+#   its result as the commit status full-clang/<task>. A failure opens an issue
+#   labelled full-ci-failure and stops the campaign; merging a pull request
+#   into dev/panda that says "Fixes #<issue>" closes it, and a new campaign
+#   then starts from the head of dev/panda.
+# - The task list is the one of the campaign script at the campaign commit,
+#   so changes to it on dev/panda apply from the next campaign.
+# - When every task passes, the dispatcher pins the commit on the branch
+#   full-ci/release-<sha12> and opens a pull request from it to main. That pull
+#   request, opened with GITHUB_TOKEN, triggers no workflow: the dispatcher runs
+#   this workflow with release-gate on the branch, whose jobs "build / build" and
+#   "success" are the checks that the protection of main requires. They pass
+#   only if the campaign passed on the commit.
+# - Task runs are dispatched on full-ci/campaign-<sha12>, which stays at the
+#   campaign commit while full-ci/campaign may move.
+# - Dispatcher runs share a concurrency group: one works at a time, and the
+#   latest wake-up waits for it instead of being dropped. Closing the issues
+#   fixed by a push and requesting a restart run outside that group; only
+#   dispatcher runs move full-ci/campaign.
+
+run-name: ${{ inputs.task && format('Full Clang task {0} @ {1}', inputs.task, github.sha) || inputs.release-gate && format('Full Clang release gate @ {0}', github.sha) || 'Full Clang dispatcher' }}
+
 on:
-  pull_request:
+  push:
     branches:
-      - main
-    paths-ignore:
-      - "documentation/**"
-
+      - dev/panda
+  schedule:
+    # Backup tick: task runs wake the dispatcher when they end, and so does
+    # every push to dev/panda. GitHub runs it only from the default branch
+    # (main), so it starts with the first release; until then the dispatcher
+    # retries API errors itself and hands over to a new run instead of stopping.
+    - cron: "23 */2 * * *"
   workflow_dispatch:
+    inputs:
+      task:
+        description: "Campaign task to run on the selected ref (empty: run the dispatcher)"
+        required: false
+        type: string
+        default: ""
+      restart:
+        description: "Dispatcher: start a new campaign from the head of dev/panda"
+        required: false
+        type: boolean
+        default: false
+      release-gate:
+        description: "Report the checks main requires: pass if the campaign passed on the selected ref"
+        required: false
+        type: boolean
+        default: false
 
-concurrency:
-  group: full-clang-${{ github.head_ref }}
-  cancel-in-progress: true
+permissions:
+  contents: read
 
 env:
-  dist-dir: panda_dist
+  campaign: .github/scripts/full-clang-campaign.py
 
 jobs:
+  restart:
+    if: ${{ !inputs.task && inputs.restart }}
+    runs-on: ubuntu-latest
+    permissions:
+      actions: write
+      contents: write
+    steps:
+      - name: Checkout the campaign scripts of dev/panda
+        uses: actions/checkout@v5
+        with:
+          ref: dev/panda
+          sparse-checkout: .github/scripts
+          persist-credentials: false
+      - name: Ask the dispatcher for a new campaign from the head of dev/panda
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 "$campaign" restart
+
+  close-fixed:
+    # Outside the dispatcher's concurrency group, so that a waiting dispatcher
+    # replaced by a later wake-up never drops the issues this push fixes.
+    if: ${{ github.event_name == 'push' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      issues: write
+      pull-requests: read
+    steps:
+      - name: Checkout the campaign scripts of dev/panda
+        uses: actions/checkout@v5
+        with:
+          ref: dev/panda
+          sparse-checkout: .github/scripts
+          persist-credentials: false
+      - name: Close failure issues fixed by this push
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BEFORE: ${{ github.event.before }}
+          AFTER: ${{ github.sha }}
+        run: python3 "$campaign" close-fixed "$BEFORE" "$AFTER"
+
+  dispatch:
+    # After close-fixed, when it runs, so the dispatcher sees the issues it closed.
+    needs: [close-fixed]
+    if: ${{ always() && !inputs.task && !inputs.restart && !inputs.release-gate }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 330
+    # One dispatcher at a time; a wake-up that arrives meanwhile waits (the
+    # newest one replaces an older waiting one, which would do the same).
+    concurrency:
+      group: full-clang-dispatcher
+      cancel-in-progress: false
+    permissions:
+      actions: write
+      contents: write
+      issues: write
+      pull-requests: write
+      statuses: write
+    steps:
+      - name: Checkout the campaign scripts of dev/panda
+        uses: actions/checkout@v5
+        with:
+          ref: dev/panda
+          sparse-checkout: .github/scripts
+          persist-credentials: false
+      - name: Start campaign tasks
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MAX_TASKS: ${{ vars.FULL_CLANG_MAX_TASKS || '3' }}
+          MAX_LONG_TASKS: ${{ vars.FULL_CLANG_MAX_LONG_TASKS || '1' }}
+          STALE_HOURS: ${{ vars.FULL_CLANG_STALE_HOURS || '6' }}
+        run: |
+          python3 "$campaign" dispatch --max-tasks "$MAX_TASKS" --max-long-tasks "$MAX_LONG_TASKS" \
+            --stale-hours "$STALE_HOURS" --wait-minutes 300
+
+  # The release gate: the protection of main requires GitHub Actions checks named
+  # "build / build" and "success" on the head of a pull request. The release pull
+  # request contains exactly the commit the campaign tested, so both jobs check the
+  # campaign result instead of building and testing it again. Each job checks it on
+  # its own (a job skipped after a failed need would report success), and the names
+  # are the required ones only in a release gate run: a job skipped by its condition
+  # still reports a check, which would otherwise count as passed on every commit
+  # that another run of this workflow touches. The name uses the same condition as
+  # the if, so a job named as a required check always runs.
+  release-build:
+    if: ${{ inputs.release-gate && !inputs.task }}
+    name: ${{ inputs.release-gate && !inputs.task && 'build / build' || 'release gate (build)' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      statuses: read
+    steps:
+      - name: Checkout the campaign scripts
+        uses: actions/checkout@v5
+        with:
+          sparse-checkout: .github/scripts
+          persist-credentials: false
+      - name: Check that the full regression campaign passed on this commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 "$campaign" release-gate
+
+  release-success:
+    if: ${{ inputs.release-gate && !inputs.task }}
+    name: ${{ inputs.release-gate && !inputs.task && 'success' || 'release gate (success)' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      statuses: read
+    steps:
+      - name: Checkout the campaign scripts
+        uses: actions/checkout@v5
+        with:
+          sparse-checkout: .github/scripts
+          persist-credentials: false
+      - name: Check that the full regression campaign passed on this commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 "$campaign" release-gate
+
+  setup:
+    if: ${{ inputs.task }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      statuses: write
+    outputs:
+      kind: ${{ steps.spec.outputs.kind }}
+      package: ${{ steps.spec.outputs.package }}
+      runs-on: ${{ steps.spec.outputs.runs-on }}
+      script: ${{ steps.spec.outputs.script }}
+      args: ${{ steps.spec.outputs.args }}
+      timeout: ${{ steps.spec.outputs.timeout }}
+      submodules: ${{ steps.spec.outputs.submodules }}
+      compiler: ${{ steps.spec.outputs.compiler }}
+      suite: ${{ steps.spec.outputs.suite }}
+      batch: ${{ steps.spec.outputs.batch }}
+      known-issues: ${{ steps.spec.outputs.known-issues }}
+      post-mortem: ${{ steps.spec.outputs.post-mortem }}
+      pre: ${{ steps.spec.outputs.pre }}
+      outname: ${{ steps.spec.outputs.outname }}
+      previous: ${{ steps.spec.outputs.previous }}
+    steps:
+      - name: Checkout the campaign scripts
+        uses: actions/checkout@v5
+        with:
+          sparse-checkout: .github/scripts
+          persist-credentials: false
+      - name: Read the task and mark it running
+        id: spec
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TASK: ${{ inputs.task }}
+        # No pipe: a failing spec must fail the step (bash -e does not see through tee).
+        run: |
+          python3 "$campaign" spec "$TASK" > "$RUNNER_TEMP/spec"
+          tee -a "$GITHUB_OUTPUT" < "$RUNNER_TEMP/spec"
+          python3 "$campaign" start "$TASK"
+
   build:
+    needs: [setup]
+    if: ${{ needs.setup.outputs.kind == 'build' }}
     uses: ./.github/workflows/build-panda.yml
     with:
-      package-name: bambu-clang-full
+      package-name: ${{ needs.setup.outputs.package }}
       compilers: clang-4.0,clang-5.0,clang-6.0,clang-7,clang-8,clang-9,clang-10,clang-11,clang-12,clang-13,clang-16,clang-19
       configure: --enable-opt --with-opt-level=2 --enable-release
     secrets: inherit
 
-  simulate-all:
-    needs: [build]
-    runs-on: [self-hosted, long, mentor]
-    env:
-      report-dir: test-reports
-      args: -c=--simulator=MODELSIM -c=--assert-debug
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - outname: all_clang_softfloat-tests
-            script: all_clang_softfloat-tests.sh
-          - outname: all_clang_CHStone-frontend
-            script: all_clang_CHStone-frontend.sh
-          - outname: all_clang_softfloat-tests-vhdl
-            script: all_clang_softfloat-tests.sh -c=-wH
-          - outname: all_clang_CHStone-frontend-vhdl
-            script: all_clang_CHStone-frontend.sh -c=-wH
+  remove-previous-package:
+    needs: [setup, build]
+    if: ${{ needs.build.result == 'success' && needs.setup.outputs.previous != '' }}
+    runs-on: [self-hosted]
+    steps:
+      - name: Remove the distribution of the previous campaign
+        env:
+          STORAGE_URL: ${{ secrets.CI_STORAGE_URL }}
+          STORAGE_USER: ${{ secrets.CI_STORAGE_USER }}
+          STORAGE_TOKEN: ${{ secrets.CI_STORAGE_TOKEN }}
+          PACKAGE: bambu-clang-full-${{ needs.setup.outputs.previous }}
+        run: |
+          auth=()
+          if [[ -n "$STORAGE_USER" ]]; then
+            auth=(-u "$STORAGE_USER:$STORAGE_TOKEN")
+          fi
+          for file in "$PACKAGE.gh.pkg" "$PACKAGE.gh.pkg.nfo"; do
+            curl -sS -L -X DELETE "${auth[@]}" "$STORAGE_URL/$file" || true
+          done
+
+  script:
+    needs: [setup]
+    if: ${{ needs.setup.outputs.kind == 'script' }}
+    name: ${{ inputs.task }}
+    runs-on: ${{ fromJSON(needs.setup.outputs.runs-on) }}
+    timeout-minutes: ${{ fromJSON(needs.setup.outputs.timeout) }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v5
         with:
-          submodules: "true"
+          submodules: ${{ needs.setup.outputs.submodules }}
       - name: Download PandA distribution
         uses: ./.github/actions/storage-download
         with:
-          name: ${{needs.build.outputs.package-name}}
-          storage-url: "${{secrets.CI_STORAGE_URL}}"
-          username: "${{secrets.CI_STORAGE_USER}}"
-          password: "${{secrets.CI_STORAGE_TOKEN}}"
+          name: ${{ needs.setup.outputs.package }}
+          storage-url: "${{ secrets.CI_STORAGE_URL }}"
+          username: "${{ secrets.CI_STORAGE_USER }}"
+          password: "${{ secrets.CI_STORAGE_TOKEN }}"
       - name: Launch test suite
         id: suite
         shell: bash
+        env:
+          SCRIPT: ${{ needs.setup.outputs.script }}
+          ARGS: ${{ needs.setup.outputs.args }}
         run: |
-          source ${{env.dist-dir}}/settings.sh
-          mkdir ${{env.report-dir}}
-          out_dir="$PWD/${{env.report-dir}}"
-          echo "test-reports-dir=$out_dir" >> $GITHUB_OUTPUT
-          ./panda_regressions/hls/${{matrix.script}} --returnfail --junitdir="$out_dir" --summary="$out_dir/perf.xml" ${{env.args}} ${{matrix.args}}
+          source panda_dist/settings.sh
+          out_dir="$PWD/test-reports"
+          mkdir "$out_dir"
+          echo "test-reports-dir=$out_dir" >> "$GITHUB_OUTPUT"
+          # ARGS is a list of options from the campaign task table.
+          # shellcheck disable=SC2086
+          "./panda_regressions/hls/$SCRIPT" --returnfail --junitdir="$out_dir" --summary="$out_dir/perf.xml" $ARGS
       - name: Upload test reports
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && steps.suite.outputs.test-reports-dir != '' }}
         uses: actions/upload-artifact@v6
         with:
-          name: ${{matrix.outname}}
-          path: ${{steps.suite.outputs.test-reports-dir}}
+          name: ${{ needs.setup.outputs.outname }}
+          path: ${{ steps.suite.outputs.test-reports-dir }}
 
-  grs:
-    needs: [build, simulate-all]
-    strategy:
-      fail-fast: false
-      matrix:
-        compiler:
-          [
-            I386_CLANG4,
-            I386_CLANG5,
-            I386_CLANG6,
-            I386_CLANG7,
-            I386_CLANG8,
-            I386_CLANG9,
-            I386_CLANG10,
-            I386_CLANG11,
-            I386_CLANG12,
-            I386_CLANG13,
-            I386_CLANG16,
-          ]
-    name: "GRS (Compiler: ${{matrix.compiler}})"
-    uses: ./.github/workflows/reusable-grs.yml
-    with:
-      package-name: ${{needs.build.outputs.package-name}}
-      compiler: ${{matrix.compiler}}
-      additional-args: -c=--simulator=VERILATOR -t150m
-    secrets: inherit
-
-  grs-sdc:
-    needs: [build, grs]
-    strategy:
-      fail-fast: false
-      matrix:
-        compiler:
-          [
-            I386_CLANG4,
-            I386_CLANG5,
-            I386_CLANG6,
-            I386_CLANG7,
-            I386_CLANG8,
-            I386_CLANG9,
-            I386_CLANG10,
-            I386_CLANG11,
-            I386_CLANG12,
-            I386_CLANG13,
-            I386_CLANG16,
-          ]
-    name: "GRS SDC (Compiler: ${{matrix.compiler}})"
-    uses: ./.github/workflows/reusable-grs.yml
-    with:
-      package-name: ${{needs.build.outputs.package-name}}
-      compiler: ${{matrix.compiler}}
-      additional-args: -c=--simulator=VERILATOR -t150m -c=--speculative-sdc-scheduling --skip-list 20040705-1,20040705-2,20040629-1
-    secrets: inherit
-
-  grs-vhdl:
-    needs: [build, grs]
-    uses: ./.github/workflows/reusable-grs-vhdl.yml
-    with:
-      package-name: ${{needs.build.outputs.package-name}}
-      test-compilers: I386_CLANG4,I386_CLANG5,I386_CLANG6,I386_CLANG7,I386_CLANG8,I386_CLANG9,I386_CLANG10,I386_CLANG11,I386_CLANG12,I386_CLANG13,I386_CLANG16
-    secrets: inherit
-
-  examples:
-    needs: [build, simulate-all]
-    uses: ./.github/workflows/reusable-examples.yml
-    with:
-      package-name: ${{needs.build.outputs.package-name}}
-      test-compiler: I386_CLANG16
-    secrets: inherit
-
-  openmp:
-    needs: [build, simulate-all]
-    strategy:
-      fail-fast: false
-      matrix:
-        compiler:
-          [
-            I386_CLANG4,
-            I386_CLANG5,
-            I386_CLANG6,
-            I386_CLANG7,
-            I386_CLANG8,
-            I386_CLANG9,
-            I386_CLANG10,
-            I386_CLANG11,
-            I386_CLANG12,
-            I386_CLANG13,
-          ]
-    uses: ./.github/workflows/reusable-openmp.yml
-    with:
-      package-name: ${{needs.build.outputs.package-name}}
-      test-compiler: ${{matrix.compiler}}
-    secrets: inherit  
-
-  openmp-task:
-    needs: [build, simulate-all]
-    uses: ./.github/workflows/reusable-openmp-task.yml
-    with:
-      package-name: ${{needs.build.outputs.package-name}}
-    secrets: inherit
-
-  openmp-complex:
-    needs: [build, simulate-all]
-    uses: ./.github/workflows/reusable-openmp-complex.yml
-    with:
-      package-name: ${{needs.build.outputs.package-name}}
-      test-compiler: I386_CLANG13
-    secrets: inherit
-
-  ramulator-long:
-    name: Ramulator long benchmarks
-    needs: [build]
+  ramulator:
+    needs: [setup]
+    if: ${{ needs.setup.outputs.kind == 'ramulator' }}
+    name: ${{ inputs.task }}
     runs-on: [self-hosted, long]
-    timeout-minutes: 1440
-    permissions:
-      contents: read
+    timeout-minutes: ${{ fromJSON(needs.setup.outputs.timeout) }}
     defaults:
       run:
         shell: bash
+    env:
+      RESULTS: ramulator-${{ needs.setup.outputs.suite }}-results-${{ github.run_id }}-${{ github.run_attempt }}
     steps:
       - name: Checkout Bambu
         uses: actions/checkout@v5
@@ -204,7 +319,7 @@ jobs:
       - name: Download matching Bambu distribution
         uses: ./.github/actions/storage-download
         with:
-          name: ${{ needs.build.outputs.package-name }}
+          name: ${{ needs.setup.outputs.package }}
           storage-url: ${{ secrets.CI_STORAGE_URL }}
           username: ${{ secrets.CI_STORAGE_USER }}
           password: ${{ secrets.CI_STORAGE_TOKEN }}
@@ -219,12 +334,15 @@ jobs:
         run: |
           bash .devcontainer/library-scripts/compiler-download.sh \
             "$PWD/panda_dist/compilers" clang-13 "${LOCAL_COMPILERS_BACKUP:-}"
-      - name: Run all Ramulator benchmark suites
+      - name: Run the Ramulator benchmark suite
         env:
           RAMULATOR_BUILD_JOBS: '4'
-        run: >
-          bash .github/scripts/run-ramulator-ci.sh long
-          "$RUNNER_TEMP/ramulator-long-results-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          RAMULATOR_LONG_SUITE: ${{ needs.setup.outputs.suite }}
+          TIMEOUT: ${{ needs.setup.outputs.timeout }}
+        run: |
+          # The container of a killed job stops when the job's timeout has passed.
+          export RAMULATOR_CONTAINER_LIFETIME=$(( TIMEOUT * 60 ))
+          bash .github/scripts/run-ramulator-ci.sh long "$RUNNER_TEMP/$RESULTS"
       - name: Remove the benchmark container
         if: ${{ always() && hashFiles('.github/scripts/run-ramulator-ci.sh') != '' }}
         run: bash .github/scripts/run-ramulator-ci.sh --cleanup long
@@ -232,25 +350,87 @@ jobs:
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@v6
         with:
-          name: ramulator-long-results-${{ github.run_id }}-${{ github.run_attempt }}
+          name: ${{ env.RESULTS }}
           include-hidden-files: true
           if-no-files-found: warn
-          path: ${{ runner.temp }}/ramulator-long-results-${{ github.run_id }}-${{ github.run_attempt }}/
+          path: ${{ runner.temp }}/${{ env.RESULTS }}/
 
-  success:
-    if: ${{ !cancelled() }}
-    needs: [grs, grs-vhdl, examples, ramulator-long]
-    runs-on: [self-hosted]
+  batch:
+    needs: [setup]
+    if: ${{ needs.setup.outputs.kind == 'batch' }}
+    name: ${{ inputs.task }}
+    runs-on: ${{ fromJSON(needs.setup.outputs.runs-on) }}
+    timeout-minutes: ${{ fromJSON(needs.setup.outputs.timeout) }}
     steps:
-      - name: Check GCC Regression Simple status
-        if: ${{ needs.grs.result != 'success' }}
-        run: exit 1
-      - name: Check GCC Regression Simple VHDL status
-        if: ${{ needs.grs-vhdl.result != 'success' }}
-        run: exit 1
-      - name: Check Examples status
-        if: ${{ needs.examples.result != 'success' }}
-        run: exit 1
-      - name: Check Ramulator long benchmarks status
-        if: ${{ needs['ramulator-long'].result != 'success' }}
-        run: exit 1
+      - name: Checkout repository
+        uses: actions/checkout@v5
+        with:
+          submodules: ${{ needs.setup.outputs.submodules }}
+      - name: Check priority encoder implementations
+        if: ${{ needs.setup.outputs.pre == 'priority-encoder' }}
+        shell: bash
+        run: |
+          if command -v verilator >/dev/null 2>&1; then
+            python3 panda_regressions/verilog/priority_encoder/test_priority_encoders.py
+          else
+            echo "::warning::Priority encoder regression skipped: Verilator is unavailable"
+          fi
+      - name: Download PandA distribution
+        uses: ./.github/actions/storage-download
+        with:
+          name: ${{ needs.setup.outputs.package }}
+          storage-url: "${{ secrets.CI_STORAGE_URL }}"
+          username: "${{ secrets.CI_STORAGE_USER }}"
+          password: "${{ secrets.CI_STORAGE_TOKEN }}"
+      - name: Launch test batch
+        id: batch
+        # Lattice examples with known issues do not fail the task.
+        continue-on-error: ${{ needs.setup.outputs.known-issues == 'true' }}
+        shell: bash
+        env:
+          OPENMP_BATCH_SCRIPT: ${{ needs.setup.outputs.script }}
+          OPENMP_BATCH_CONFIGURATIONS: ${{ needs.setup.outputs.batch }}
+          OPENMP_BATCH_COMPILER: ${{ needs.setup.outputs.compiler }}
+          OPENMP_EXTRA_ARGS: ${{ needs.setup.outputs.args }}
+          OPENMP_REPORT_DIR: test-reports
+          OPENMP_DIST_DIR: panda_dist
+        run: bash .github/scripts/run-openmp-batch.sh
+      - name: Collect post-mortem data
+        if: ${{ failure() && needs.setup.outputs.post-mortem == 'true' }}
+        shell: bash
+        run: bash .github/scripts/collect-post-mortem.sh test-reports "$GITHUB_JOB" "" panda_dist
+      - name: Upload test reports
+        if: ${{ !cancelled() && steps.batch.outputs.test-reports-dir != '' }}
+        uses: actions/upload-artifact@v6
+        with:
+          name: ${{ needs.setup.outputs.outname }}
+          path: ${{ steps.batch.outputs.test-reports-dir }}
+
+  finish:
+    needs: [setup, build, script, batch, ramulator]
+    if: ${{ always() && inputs.task }}
+    runs-on: ubuntu-latest
+    permissions:
+      actions: write
+      contents: read
+      issues: write
+      statuses: write
+    steps:
+      - name: Checkout the campaign scripts
+        uses: actions/checkout@v5
+        with:
+          sparse-checkout: .github/scripts
+          persist-credentials: false
+      - name: Download test reports
+        if: ${{ contains(needs.*.result, 'failure') }}
+        continue-on-error: true
+        uses: actions/download-artifact@v6
+        with:
+          path: reports
+      - name: Record the result and wake the dispatcher
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TASK: ${{ inputs.task }}
+          # The task passes only if setup and the job of the task's kind succeeded.
+          NEEDS: ${{ toJSON(needs) }}
+        run: python3 "$campaign" finish "$TASK" --reports reports
