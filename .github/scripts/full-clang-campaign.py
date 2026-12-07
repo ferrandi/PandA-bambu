@@ -877,7 +877,9 @@ def step(args, own_workflow):
 
     A release gate that could not be run fails the pass, so that cmd_dispatch retries it,
     unless the pass started tasks, waits for idle runners (cmd_dispatch looks again), or a
-    task run is active (it wakes a dispatcher when it ends): then a later pass tends it."""
+    task run is active and has not posted its result yet (its finish wakes a dispatcher):
+    then a later pass tends it. A run whose finish has already posted its result may have
+    woken this very dispatcher, so it promises no further wake-up."""
     gates = {}
     outcome = campaign_pass(args, own_workflow, gates)
     if not gates.get("tended", True) and not gates.get("task_runs") and \
@@ -894,8 +896,6 @@ def campaign_pass(args, own_workflow, gates):
     runs = active_runs()
     issues = open_failure_issues()
     gates["tended"] = tend_release_gates(runs)
-    gates["task_runs"] = any(r["workflow_id"] == own_workflow and TASK_TITLE.match(r.get("display_title") or "")
-                             for r in runs)
     if campaign is None:
         if issues:
             log(f"No campaign; waiting for {len(issues)} open {LABEL} issue(s)")
@@ -922,6 +922,8 @@ def campaign_pass(args, own_workflow, gates):
                 status["target_url"] == run_url(run["id"], run.get("run_attempt")):
             continue
         task_runs.append((task_id, sha))
+    # Only these runs will still wake a dispatcher: step() relies on them for a failed gate.
+    gates["task_runs"] = bool(task_runs)
     in_flight = {task_id for task_id, sha in task_runs if sha == campaign}
 
     task_ids = campaign_task_ids(campaign)
@@ -1021,8 +1023,11 @@ def campaign_pass(args, own_workflow, gates):
     unsure, rejected, errors = {}, set(), []
     dispatched_at = time.time()
     # The runs that exist before the dispatch: an earlier run of the same task has the same
-    # title, so a failed dispatch is matched only against runs that are not among these.
-    earlier = {r["id"] for r in task_runs_since(campaign, dispatched_at)}
+    # title, so a dispatch is matched only against runs that are not among these. They are
+    # the recent runs of the campaign, and the runs active at the start of this pass: a run
+    # whose finish has posted its result is still listed as active for a while, and may have
+    # been created more than two minutes ago.
+    earlier = {r["id"] for r in task_runs_since(campaign, dispatched_at)} | {r["id"] for r in runs}
     for task_id in selected:
         # Count the attempt before the run exists: a run that ends before start (cancelled
         # while queued, or failing in setup) and before finish leaves no status of its own.
@@ -1041,14 +1046,15 @@ def campaign_pass(args, own_workflow, gates):
                 restore_status(campaign, context, current.get(context))
             else:
                 unsure[task_id] = description  # the run may exist all the same
-    # Let the new runs show up before the next dispatcher looks at the campaign. Every run
-    # seen counts, also one that has ended by the last look.
+    # Let the new runs show up before the next dispatcher looks at the campaign. Every new
+    # run seen counts, also one that has ended by the last look; an earlier run of the
+    # same task, still listed while it ends, is not the run of this dispatch.
     seen, expected = set(), set(selected) - rejected
     for _ in range(12):
         if DRY_RUN:
             break
         time.sleep(5)
-        titles = {TASK_TITLE.match(r.get("display_title") or "") for r in active_runs()}
+        titles = {TASK_TITLE.match(r.get("display_title") or "") for r in active_runs() if r["id"] not in earlier}
         seen |= {m.group(1) for m in titles if m and m.group(2) == campaign}
         if seen >= expected:
             break
