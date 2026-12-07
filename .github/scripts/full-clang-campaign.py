@@ -89,7 +89,10 @@ RELEASE_CHECKS = ("build / build", "success")
 ACTIONS_APP_ID = 15368  # the GitHub Actions app, which main's required checks name
 # gh failures worth retrying: server errors, rate limits and network trouble.
 TRANSIENT = re.compile(r"HTTP (?:5\d\d|429)|rate limit|timeout|timed out|connection (?:reset|refused)|"
-                       r"unexpected EOF|TLS handshake|temporary failure", re.IGNORECASE)
+                       r"\bEOF\b|TLS handshake|temporary failure", re.IGNORECASE)
+# A dispatch that GitHub answered with a client error created no run. Any other failure
+# (a server error, a broken connection, no answer at all) may have created one.
+REJECTED = re.compile(r"HTTP 4(?!08|29)\d\d")
 RETRY_DELAYS = (10, 30, 90)
 # Pause of the dispatcher before it retries a pass that failed on a GitHub API error.
 ERROR_PAUSE = 300
@@ -728,18 +731,22 @@ def open_release_prs():
 def tend_release_gates(runs):
     """Run the release gate of every open release pull request that still lacks the checks
     of main, whichever campaign is current: a restart must not leave an earlier release
-    waiting for a gate that nobody runs again. An error here does not stop the pass: the
-    next pass tries again, and the tasks still start."""
+    waiting for a gate that nobody runs again. An error here does not stop the pass, so
+    the tasks still start; step() retries the pass when nothing else would. Returns
+    whether every gate was tended."""
     try:
         prs = open_release_prs()
     except RuntimeError as failure:
         log(f"Cannot list the release pull requests: {failure}")
-        return
+        return False
+    tended = True
     for pr in prs:
         try:
             ensure_release_gate(pr["head"]["ref"], pr["head"]["sha"], runs)
         except RuntimeError as failure:
             log(f"Cannot run the release gate of #{pr['number']}: {failure}")
+            tended = False
+    return tended
 
 
 def release_checks_passed(sha):
@@ -866,14 +873,29 @@ def stale(run, now, hours):
 
 
 def step(args, own_workflow):
-    """One pass over the campaign. Returns 'busy' when tasks wait for idle runners."""
+    """One pass over the campaign. Returns 'busy' when tasks wait for idle runners.
+
+    A release gate that could not be run fails the pass, so that cmd_dispatch retries it,
+    unless the pass started tasks, waits for idle runners (cmd_dispatch looks again), or a
+    task run is active (it wakes a dispatcher when it ends): then a later pass tends it."""
+    gates = {}
+    outcome = campaign_pass(args, own_workflow, gates)
+    if not gates.get("tended", True) and not gates.get("task_runs") and \
+            outcome not in ("started", "busy", "restart"):
+        raise RuntimeError("A release gate could not be run, and no task run will wake the dispatcher")
+    return outcome
+
+
+def campaign_pass(args, own_workflow, gates):
     if serve_restart():
         return "restart"
     dev_head = branch_sha(DEV_BRANCH)
     campaign = branch_sha(CAMPAIGN_BRANCH)
     runs = active_runs()
     issues = open_failure_issues()
-    tend_release_gates(runs)
+    gates["tended"] = tend_release_gates(runs)
+    gates["task_runs"] = any(r["workflow_id"] == own_workflow and TASK_TITLE.match(r.get("display_title") or "")
+                             for r in runs)
     if campaign is None:
         if issues:
             log(f"No campaign; waiting for {len(issues)} open {LABEL} issue(s)")
@@ -998,6 +1020,9 @@ def step(args, own_workflow):
     prune_campaign_refs(campaign, task_runs, issues)
     unsure, rejected, errors = {}, set(), []
     dispatched_at = time.time()
+    # The runs that exist before the dispatch: an earlier run of the same task has the same
+    # title, so a failed dispatch is matched only against runs that are not among these.
+    earlier = {r["id"] for r in task_runs_since(campaign, dispatched_at)}
     for task_id in selected:
         # Count the attempt before the run exists: a run that ends before start (cancelled
         # while queued, or failing in setup) and before finish leaves no status of its own.
@@ -1011,11 +1036,11 @@ def step(args, own_workflow):
         except RuntimeError as failure:
             log(f"Dispatching {task_id} failed: {failure}")
             errors.append(failure)
-            if TRANSIENT.search(str(failure)):
-                unsure[task_id] = description  # the run may exist all the same
-            else:
+            if REJECTED.search(str(failure)):
                 rejected.add(task_id)  # GitHub refused it: no run exists
                 restore_status(campaign, context, current.get(context))
+            else:
+                unsure[task_id] = description  # the run may exist all the same
     # Let the new runs show up before the next dispatcher looks at the campaign. Every run
     # seen counts, also one that has ended by the last look.
     seen, expected = set(), set(selected) - rejected
@@ -1030,7 +1055,7 @@ def step(args, own_workflow):
     for task_id, description in unsure.items():
         if task_id in seen or DRY_RUN:
             continue
-        if dispatch_left_a_trace(campaign, task_id, description, dispatched_at):
+        if dispatch_left_a_trace(campaign, task_id, description, dispatched_at, earlier):
             continue
         log(f"No run of {task_id} showed up: the dispatch did not count as an attempt")
         restore_status(campaign, f"{CONTEXT}/{task_id}", current.get(f"{CONTEXT}/{task_id}"))
@@ -1039,20 +1064,26 @@ def step(args, own_workflow):
     return "started"
 
 
-def dispatch_left_a_trace(campaign, task_id, description, since):
+def task_runs_since(campaign, since):
+    """The dispatched runs on the campaign commit created since since, finished or not. The
+    window opens two minutes early, in case the clocks of the runner and GitHub differ."""
+    created = datetime.datetime.fromtimestamp(since - 120, datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    return api_list(repo_path(f"actions/workflows/{WORKFLOW}/runs?head_sha={campaign}&event=workflow_dispatch"
+                              f"&created={urllib.parse.quote('>=' + created)}"), key="workflow_runs", limit=300)
+
+
+def dispatch_left_a_trace(campaign, task_id, description, since, earlier):
     """Whether a dispatch that failed with an ambiguous error created a run after all: the
     task's latest status is no longer the Dispatched one this run posted, or a run of the
-    task exists, finished or not, created since the dispatch. A read error propagates, and
-    the Dispatched status then stays: the attempt counts rather than a result being lost."""
+    task exists, finished or not, that was not among the runs listed before the dispatch
+    (earlier). A read error propagates, and the Dispatched status then stays: the attempt
+    counts rather than a result being lost."""
     latest = statuses(campaign).get(f"{CONTEXT}/{task_id}")
     if not latest or latest["description"] != description or latest["target_url"] != run_url():
         log(f"Task {task_id} has posted a status since its dispatch; leaving it")
         return True
-    created = datetime.datetime.fromtimestamp(since - 120, datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     title = f"Full Clang task {task_id} @ {campaign}"
-    runs = api_list(repo_path(f"actions/workflows/{WORKFLOW}/runs?head_sha={campaign}&event=workflow_dispatch"
-                              f"&created={urllib.parse.quote('>=' + created)}"), key="workflow_runs", limit=300)
-    found = [r for r in runs if r.get("display_title") == title]
+    found = [r for r in task_runs_since(campaign, since) if r.get("display_title") == title and r["id"] not in earlier]
     if found:
         log(f"Task {task_id} has a run since its dispatch: {found[0]['html_url']}")
         return True
