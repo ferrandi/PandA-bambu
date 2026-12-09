@@ -47,6 +47,7 @@
 #include <llvm/Analysis/ConstantFolding.h>
 #include <llvm/Analysis/InstructionSimplify.h>
 #include <llvm/Analysis/LazyValueInfo.h>
+#include <llvm/Analysis/LoopInfo.h>
 #include <llvm/Analysis/LoopPass.h>
 #include <llvm/Analysis/TargetLibraryInfo.h>
 #include <llvm/Analysis/TargetTransformInfo.h>
@@ -4687,6 +4688,34 @@ namespace llvm
       stream << "\n";
    }
 
+   void DumpBambuIR::serialize_loop_metadata(Loop* L)
+   {
+      MDNode* LoopMD = L->getLoopID();
+      if(!LoopMD)
+         return;
+
+      // First operand should refer to the metadata node itself, for legacy reasons.
+      assert(LoopMD->getNumOperands() > 0 && "requires at least one operand");
+      assert(LoopMD->getOperand(0) == LoopMD && "invalid loop id");
+
+      unsigned PipelineII = 0;
+      auto it = std::find_if(LoopMD->op_begin(), LoopMD->op_end(), [](const MDOperand& MDO) -> bool {
+         MDNode* MD = dyn_cast<MDNode>(MDO);
+         if(!MD || MD->getNumOperands() < 2)
+            return false;
+         MDString* S = dyn_cast<MDString>(MD->getOperand(0));
+         return S && S->getString() == "bambu.pipeline.ii";
+      });
+
+      if(it != LoopMD->op_end())
+      {
+         MDNode* MDPipeline = cast<MDNode>(*it);
+         ConstantAsMetadata* CMD = cast<ConstantAsMetadata>(MDPipeline->getOperand(1));
+         PipelineII = cast<ConstantInt>(CMD->getValue())->getZExtValue();
+         serialize_int("pipeline_II", PipelineII);
+      }
+   }
+
    void DumpBambuIR::dequeue_and_serialize_statement(const void* t)
    {
       assert(llvm2index.find(t) != llvm2index.end());
@@ -4743,7 +4772,9 @@ namespace llvm
          }
          else
          {
-            serialize_int("loop_id", loopLabes.find(LI.getLoopFor(&BB))->second);
+            Loop* L = LI.getLoopFor(&BB);
+            serialize_int("loop_id", loopLabes.find(L)->second);
+            serialize_loop_metadata(L);
          }
          if(llvm::pred_begin(&BB) == llvm::pred_end(&BB))
          {

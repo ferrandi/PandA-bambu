@@ -651,6 +651,7 @@ void ir_node_factory::operator()(const bloc* obj, unsigned int& mask)
    ir_node_mask::operator()(obj, mask);
    // WRITE_UFIELD(os, obj->number);
    SET_BLOC_VALUE_OPT(TOK_LOOP_ID, loop_id);
+   SET_BLOC_VALUE_OPT(TOK_PIPELINE_II, pipeline_conf);
    IR_NOT_YET_IMPLEMENTED(TOK_PRED);
    // std::vector<int>::const_iterator vend1 = obj->list_of_pred.end();
    // for (std::vector<int>::const_iterator i = obj->list_of_pred.begin(); i != vend1; i++)
