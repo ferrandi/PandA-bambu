@@ -16,3 +16,5 @@ dataflow_const_weights_widths.cpp --benchmark-name=dataflow_const_weights_widths
 dataflow_const_arg_two_files.cpp BENCHMARKS_ROOT/dataflow_const_arg_two_files_b.cpp --top-fname=dataflow_const_arg_two_files --bambu-parameter=enable_CUSTOM-SROA=1 --generate-tb=BENCHMARKS_ROOT/tb_dataflow_const_arg_two_files.cpp --simulate
 sepconv2d_function_pipeline.cpp --top-fname=sepconv2d_function_pipeline -DSEPCONV_PAD=0 --generate-tb=BENCHMARKS_ROOT/tb_sepconv2d_function_pipeline.cpp --simulate --benchmark-name=sepconv2d_function_pipeline_valid
 sepconv2d_function_pipeline.cpp --top-fname=sepconv2d_function_pipeline -DSEPCONV_PAD=1 --generate-tb=BENCHMARKS_ROOT/tb_sepconv2d_function_pipeline.cpp --simulate --benchmark-name=sepconv2d_function_pipeline_same
+ac_channel_static_buffer.cpp --top-fname=static_buffer --generate-tb=BENCHMARKS_ROOT/ac_channel_static_buffer_tb.cpp --simulate --max-sim-cycles=200 --benchmark-name=ac_channel_static_buffer
+ac_channel_static_buffer.cpp --top-fname=static_buffer -DPOINTER_BUFFER --generate-tb=BENCHMARKS_ROOT/ac_channel_static_buffer_tb.cpp --simulate --benchmark-name=ac_channel_static_buffer_pointer
