@@ -1,3 +1,5 @@
+//
+// Author: Fabrizio Ferrandi <fabrizio.ferrandi@polimi.it>
 #include "ac_channel_cond_struct.h"
 
 #include <cstdio>

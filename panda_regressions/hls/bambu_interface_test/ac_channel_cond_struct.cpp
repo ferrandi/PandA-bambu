@@ -1,6 +1,8 @@
 // A stream loop that reads its input only on some iterations (as a padded convolution does) and writes an output
 // only on others (once its window is complete). The read and the write of the channels, with the payload copies
 // around them, are predicated: the body of the loop becomes a single basic block.
+//
+// Author: Fabrizio Ferrandi <fabrizio.ferrandi@polimi.it>
 #include "ac_channel_cond_struct.h"
 
 void cond_struct(ac_channel<pixel_t>& in, ac_channel<result_t>& out)
