@@ -44,7 +44,8 @@
 const unsigned int bloc::ENTRY_BLOCK_ID = BB_ENTRY;
 const unsigned int bloc::EXIT_BLOCK_ID = BB_EXIT;
 
-bloc::bloc(unsigned int _number) : updated_ssa_uses(false), number(_number), loop_id(0)
+bloc::bloc(unsigned int _number)
+    : updated_ssa_uses(false), number(_number), loop_id(0), pipeline_conf{PipelineMode::None, 0}
 {
 }
 
@@ -577,4 +578,34 @@ std::string bloc::ToString() const
    }
 
    return res;
+}
+
+const std::string bloc::get_pipeline_to_string() const
+{
+   switch (pipeline_conf.mode)
+   {
+   case PipelineMode::None:
+      return "-1";
+   case PipelineMode::Auto:
+      return "0";
+   case PipelineMode::Fixed:
+      return STR(pipeline_conf.ii);
+   default:
+      break;
+   }
+   return "";
+}
+
+std::istream& operator>>(std::istream& is, bloc::PipelineConf& conf)
+{
+   std::string s;
+   is >> s;
+   if (s == "-1")
+      conf = { .mode = bloc::PipelineMode::None, .ii = 0 };
+   else if (s == "0")
+      conf = { .mode = bloc::PipelineMode::Auto, .ii = 0 };
+   else
+      conf = { .mode = bloc::PipelineMode::Fixed, .ii = static_cast<unsigned>(stoul(s)) };
+
+   return is;
 }

@@ -129,7 +129,7 @@ REF_FORWARD_DECL(IRFlexLexer);
  * @param value is the value used to set the field member.
 */
 #define NBV(obj_node, field, value) \
-  assign_value_to_member<obj_node, blocRef, unsigned int>(data->curr_blocRef, &obj_node::field, value);
+  assign_value_to_member<obj_node, blocRef, decltype(value)>(data->curr_blocRef, &obj_node::field, value);
 
 /**
  * Create the empty ir_node and set the curr_ir_nodeRef.
@@ -395,7 +395,7 @@ bool pred;
 %token TOK_BISON_REAL TOK_BISON_IMAG
 %token TOK_BISON_BASES TOK_BISON_PUB TOK_BISON_PROT TOK_BISON_PRIV
 %token TOK_BISON_UID TOK_BISON_OLD_UID TOK_BISON_INIT TOK_BISON_FINI
-%token TOK_BISON_PRED TOK_BISON_SUCC TOK_BISON_LOOP_ID TOK_BISON_ATTRIBUTES TOK_BISON_PHI
+%token TOK_BISON_PRED TOK_BISON_SUCC TOK_BISON_LOOP_ID TOK_BISON_PIPELINE_II TOK_BISON_ATTRIBUTES TOK_BISON_PHI
 %token TOK_BISON_RES TOK_BISON_DEF TOK_BISON_EDGE TOK_BISON_VAR TOK_BISON_DEF_STMT TOK_BISON_ADDR_STMT TOK_BISON_USE_STMT
 %token TOK_BISON_VERS TOK_BISON_CNST TOK_BISON_CLAS TOK_BISON_DECL
 %token TOK_BISON_CLNP TOK_BISON_LAB TOK_BISON_TRY TOK_BISON_EX
@@ -1148,8 +1148,20 @@ bool pred;
       //loc_info: TOK_BISON_IR_LOCINFO^ TOK_BISON_STRING TOK_BISON_NUMBER;
        wloc_info_opt     : /*empty*/| TOK_BISON_IR_LOCINFO string_id{NSV_LOCINFO(include_name, data->curr_string)} number_id{NSV_LOCINFO(line_number, static_cast<unsigned>(std::stoul(data->curr_string_number)))} number_id{NSV_LOCINFO(column_number, static_cast<unsigned>(std::stoul(data->curr_string_number)))};
 
+   pipeline_ii_opt: /* empty */
+                    {bloc::PipelineConf conf = {.mode = bloc::PipelineMode::None, .ii = 0}; NBV(bloc, pipeline_conf, conf)}  /* default value */
+                  | TOK_BISON_PIPELINE_II number_id
+                    {
+                      int ii = std::stoi(data->curr_string_number);
+                      bloc::PipelineConf conf;
+                      conf.mode = ii == -1 ? bloc::PipelineMode::None : (ii == 0 ? bloc::PipelineMode::Auto : bloc::PipelineMode::Fixed);
+                      conf.ii = ii == -1 ? 0 : ii;
+                      NBV(bloc, pipeline_conf, conf)
+                    }
+                  ;
+
    wloop_id:  /* empty */
-           | TOK_BISON_LOOP_ID number_id{NBV(bloc, loop_id, static_cast<unsigned>(std::stoul(data->curr_string_number)))}
+           | TOK_BISON_LOOP_ID number_id{NBV(bloc, loop_id, static_cast<unsigned>(std::stoul(data->curr_string_number)))} pipeline_ii_opt
            ;
 
    wpred_star : /* emptyr */

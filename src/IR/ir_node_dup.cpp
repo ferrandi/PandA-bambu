@@ -894,6 +894,7 @@ void ir_node_dup::operator()(const bloc* obj, unsigned int& mask)
    ir_node_mask::operator()(obj, mask);
 
    curr_bloc->loop_id = get_loop_id(source_bloc->loop_id);
+   curr_bloc->pipeline_conf = source_bloc->pipeline_conf;
    std::transform(source_bloc->list_of_pred.cbegin(), source_bloc->list_of_pred.cend(),
                   std::back_inserter(curr_bloc->list_of_pred), [&](const unsigned int& bbi) { return get_bbi(bbi); });
    std::transform(source_bloc->list_of_succ.cbegin(), source_bloc->list_of_succ.cend(),
