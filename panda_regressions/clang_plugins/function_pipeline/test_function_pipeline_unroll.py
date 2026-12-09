@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# Author: Fabrizio Ferrandi <fabrizio.ferrandi@polimi.it>
 """Check that a function-scope '#pragma HLS pipeline' asks for the full unrolling of the loops of the function.
 
 The ASTAnalyzer plugin gives each loop of a function pipelined as a whole the hint of

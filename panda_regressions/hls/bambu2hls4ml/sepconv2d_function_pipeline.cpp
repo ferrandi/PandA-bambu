@@ -11,6 +11,8 @@
 //
 // What this test pins down: depthwise_product_latency is pipelined as a whole, and its Accum1/Accum2 loops have no
 // unroll pragma of their own. The pipeline pragma alone must have them fully unrolled.
+//
+// Author: Fabrizio Ferrandi <fabrizio.ferrandi@polimi.it>
 #include "ap_fixed.h"
 #include "ap_int.h"
 #include "ap_shift_reg.h"

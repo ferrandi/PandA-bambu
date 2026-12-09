@@ -1,6 +1,8 @@
 // Feeds an 8x8x2 image to sepconv2d_function_pipeline and compares every output pixel with a direct computation of
 // the separable convolution on the same fixed-point types (no rounding happens in the accumulations, so the results
 // must be identical).
+//
+// Author: Fabrizio Ferrandi <fabrizio.ferrandi@polimi.it>
 #include "sepconv2d_function_pipeline.h"
 
 #include <cstdio>
