@@ -544,6 +544,19 @@ if(BUILD_TESTING AND TARGET clang_plugin_19_opt_openmp AND PANDA_CLANG19_EXE AND
    set_tests_properties(openmp_parallel_passes PROPERTIES LABELS "frontend;openmp" TIMEOUT 180)
 endif()
 
+# A function-scope '#pragma HLS pipeline' makes the ASTAnalyzer plugin request the full unrolling of the loops of the
+# function: checked on the IR CodeGen emits, before any LLVM pass, with every LLVM version.
+foreach(_ver RANGE 4 30)
+   if(BUILD_TESTING AND TARGET clang_plugin_${_ver}_ast AND PANDA_CLANG${_ver}_EXE)
+      add_test(NAME function_pipeline_unroll_clang${_ver}
+         COMMAND "${Python3_EXECUTABLE}"
+                 "${CMAKE_SOURCE_DIR}/panda_regressions/clang_plugins/function_pipeline/test_function_pipeline_unroll.py"
+                 --clang "${PANDA_CLANG${_ver}_EXE}" --plugin "$<TARGET_FILE:clang_plugin_${_ver}_ast>")
+      set_tests_properties(function_pipeline_unroll_clang${_ver} PROPERTIES
+         LABELS "frontend;function_pipeline;clang-${_ver}" TIMEOUT 60)
+   endif()
+endforeach()
+
 # DFConstArgPass run alone on small IR cases, one test per case and LLVM version (the pass needs LLVM >= 13).
 file(GLOB _dfconstarg_cases CONFIGURE_DEPENDS "${CMAKE_SOURCE_DIR}/etc/clang_plugin/test_DFConstArgPass/*.ll")
 foreach(_ver RANGE 13 30)

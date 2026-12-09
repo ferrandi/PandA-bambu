@@ -290,6 +290,9 @@ struct pragma_line_t
    // attribute map is intentionally keyed by name and therefore only keeps
    // the last spelling of a duplicate; O/D need occurrence-level validation.
    std::vector<std::pair<key_loc_t, std::string>> axi_profile_attrs;
+   // Function whose body was being parsed when the pragma was read, if any. The bodies of the member functions defined
+   // in a class are parsed after the class: the pragmas inside them have no owner.
+   const FunctionDecl* owner = nullptr;
 
    pragma_line_t(Preprocessor* _PP, const SourceLocation& _pragmaLoc, const std::string& _id,
                  const SourceLocation& _loc)
@@ -399,6 +402,7 @@ class HLSPragmaHandler : public PragmaHandler
  private:
    const HLSPragmaParserSet& _parsers;
    std::list<pragma_line_t>& _pragmas;
+   CompilerInstance& _CI;
 
    inline void Report(Preprocessor& PP, const SourceLocation& loc, DiagnosticsEngine::Level level, StringRef msg) const
    {
@@ -406,8 +410,9 @@ class HLSPragmaHandler : public PragmaHandler
    }
 
  public:
-   HLSPragmaHandler(StringRef name, const HLSPragmaParserSet& parsers, std::list<pragma_line_t>& pragmas)
-       : PragmaHandler(name), _parsers(parsers), _pragmas(pragmas)
+   HLSPragmaHandler(StringRef name, const HLSPragmaParserSet& parsers, std::list<pragma_line_t>& pragmas,
+                    CompilerInstance& CI)
+       : PragmaHandler(name), _parsers(parsers), _pragmas(pragmas), _CI(CI)
    {
    }
 
@@ -433,6 +438,10 @@ class HLSPragmaHandler : public PragmaHandler
             return;
          }
          pragma_line_t p(&PP, pragmaLoc, pragma_class, Tok.getLocation());
+         if(_CI.hasSema())
+         {
+            p.owner = _CI.getSema().getCurFunctionDecl();
+         }
          for(PP.Lex(Tok); Tok.isNot(tok::eod);)
          {
             if(Tok.isOneOf(tok::identifier, tok::raw_identifier, tok::kw_register))
@@ -574,8 +583,112 @@ class HLSPragmaAnalyzer
    }
 };
 
+/// True when the attributes of a loop already carry an unroll request: '#pragma clang loop unroll(...)',
+/// '#pragma unroll'/'#pragma nounroll' or '#pragma HLS unroll', with or without a factor.
+static bool HasUnrollHint(ArrayRef<const Attr*> attrs)
+{
+   for(const auto* attr : attrs)
+   {
+      if(const auto* hint = dyn_cast<LoopHintAttr>(attr))
+      {
+         if(hint->getOption() == LoopHintAttr::Unroll || hint->getOption() == LoopHintAttr::UnrollCount)
+         {
+            return true;
+         }
+      }
+   }
+   return false;
+}
+
+static bool IsLoop(const Stmt* S)
+{
+   return isa<ForStmt>(S) || isa<WhileStmt>(S) || isa<DoStmt>(S) || isa<CXXForRangeStmt>(S);
+}
+
+static LoopHintAttr* CreateFullUnrollHint(ASTContext& ctx)
+{
+#if PANDA_LLVM_CLANG_MAJOR >= 10
+   return LoopHintAttr::CreateImplicit(ctx, LoopHintAttr::Unroll, LoopHintAttr::Full, nullptr);
+#else
+   return LoopHintAttr::CreateImplicit(ctx, LoopHintAttr::Pragma_clang_loop, LoopHintAttr::Unroll, LoopHintAttr::Full,
+                                       nullptr);
+#endif
+}
+
+/// Gives every loop below the statement held in slot, nested loops included, the hint that
+/// '#pragma clang loop unroll(full)' produces, unless the loop already carries an unroll request: that one is the
+/// user's choice and is kept. The loop is wrapped in an AttributedStmt that replaces it in its parent, so CodeGen
+/// emits llvm.loop.unroll.full and the LLVM unroller replicates the loop when its trip count is a compile-time
+/// constant. Lambdas and blocks are separate functions and are not entered.
+static void RequestFullUnroll(ASTContext& ctx, Stmt*& slot)
+{
+   auto* S = slot;
+   if(!S || isa<LambdaExpr>(S) || isa<BlockExpr>(S))
+   {
+      return;
+   }
+   auto* AS = dyn_cast<AttributedStmt>(S);
+   auto* loop = AS ? AS->getSubStmt() : S;
+   if(!IsLoop(loop))
+   {
+      for(auto& child : S->children())
+      {
+         RequestFullUnroll(ctx, child);
+      }
+      return;
+   }
+   // The nested loops first: the loop statement itself stays in place, only its parent slot changes.
+   for(auto& child : loop->children())
+   {
+      RequestFullUnroll(ctx, child);
+   }
+   if(AS)
+   {
+      if(!HasUnrollHint(AS->getAttrs()))
+      {
+         SmallVector<const Attr*, 4> attrs(AS->getAttrs().begin(), AS->getAttrs().end());
+         attrs.push_back(CreateFullUnrollHint(ctx));
+         slot = AttributedStmt::Create(ctx, AS->getAttrLoc(), attrs, loop);
+      }
+      return;
+   }
+   const Attr* attrs[] = {CreateFullUnrollHint(ctx)};
+   slot = AttributedStmt::Create(ctx,
+#if PANDA_LLVM_CLANG_MAJOR >= 7
+                                 S->getBeginLoc(),
+#else
+                                 S->getLocStart(),
+#endif
+                                 attrs, S);
+}
+
 class PipelineHLSPragmaHandler : public HLSPragmaAnalyzer, public HLSPragmaParser
 {
+   int _parseAction;
+
+   /// Requests found in function templates, by pattern: they are applied to each instantiation in finalize().
+   std::map<const FunctionDecl*, attr_map_t> _templateRequests;
+
+   /// A function pipelined as a whole is scheduled as one acyclic body that starts a new invocation every II cycles,
+   /// so its loops are fully unrolled.
+   void unrollLoops(FunctionDecl* FD) const
+   {
+      if(!(_parseAction & ParseAction_Optimize))
+      {
+         return;
+      }
+      if(auto* body = FD->getBody())
+      {
+         RequestFullUnroll(FD->getASTContext(), body);
+      }
+   }
+
+   static bool isPipelineOff(const attr_map_t& attrs)
+   {
+      const auto it = attrs.find(key_loc_t("pipeline_style", SourceLocation()));
+      return it != attrs.end() && it->second == "off";
+   }
+
    bool isFunctionScope(const FunctionDecl* FD, const clang::SourceLocation& pragmaLoc) const
    {
       for(const auto& stmt : FD->getBody()->children())
@@ -600,8 +713,9 @@ class PipelineHLSPragmaHandler : public HLSPragmaAnalyzer, public HLSPragmaParse
    }
 
  public:
-   PipelineHLSPragmaHandler(ASTContext& ctx, PrintingPolicy& pp, std::map<std::string, func_attr_t>& func_attributes)
-       : HLSPragmaAnalyzer(ctx, pp, func_attributes), HLSPragmaParser()
+   PipelineHLSPragmaHandler(ASTContext& ctx, PrintingPolicy& pp, int ParseAction,
+                            std::map<std::string, func_attr_t>& func_attributes)
+       : HLSPragmaAnalyzer(ctx, pp, func_attributes), HLSPragmaParser(), _parseAction(ParseAction)
    {
    }
    ~PipelineHLSPragmaHandler() = default;
@@ -613,7 +727,9 @@ class PipelineHLSPragmaHandler : public HLSPragmaAnalyzer, public HLSPragmaParse
          ReportError(p.pragmaLoc, "Loop pipelining pragma not supported.");
          return;
       }
-      auto& func_attr = GetFuncAttr(FD).attrs;
+      // The pragma of a function template belongs to the template: it is kept here and applied to every
+      // instantiation, instead of waiting in the pragma list for the next function that is not a template.
+      auto& func_attr = FD->isDependentContext() ? _templateRequests[FD->getCanonicalDecl()] : GetFuncAttr(FD).attrs;
       for(const auto& attr : p.attrs)
       {
          if(iequals(attr.first.id, "style"))
@@ -625,9 +741,12 @@ class PipelineHLSPragmaHandler : public HLSPragmaAnalyzer, public HLSPragmaParse
          }
          else if(iequals(attr.first.id, "II"))
          {
-            if(std::stoi(attr.second) <= 0)
+            char* end = nullptr;
+            const auto ii = std::strtol(attr.second.c_str(), &end, 10);
+            if(attr.second.empty() || *end != '\0' || ii <= 0)
             {
                ReportError(attr.first.loc, "Pipelining initiation interval must be a positive integer value");
+               continue;
             }
          }
          else if(iequals(attr.first.id, "off"))
@@ -653,6 +772,39 @@ class PipelineHLSPragmaHandler : public HLSPragmaAnalyzer, public HLSPragmaParse
       }
       func_attr.emplace(key_loc_t("pipeline_ii", p.loc), "1");
       func_attr.emplace(key_loc_t("pipeline_style", p.loc), "frp");
+      if(!isPipelineOff(func_attr))
+      {
+         unrollLoops(FD);
+      }
+   }
+
+   bool allowDependentFunctionDecl() const override
+   {
+      return true;
+   }
+
+   void finalize(FunctionDecl* FD) override
+   {
+      if(FD->isDependentContext() || !FD->isTemplateInstantiation())
+      {
+         return;
+      }
+      const auto* pattern = FD->getTemplateInstantiationPattern();
+      const auto it = pattern ? _templateRequests.find(pattern->getCanonicalDecl()) : _templateRequests.end();
+      if(it == _templateRequests.end())
+      {
+         return;
+      }
+      auto& func_attr = GetFuncAttr(FD).attrs;
+      for(const auto& attr : it->second)
+      {
+         func_attr.emplace(attr);
+      }
+      // The instantiations made after the pattern was analyzed already carry the hints: RequestFullUnroll keeps them.
+      if(!isPipelineOff(func_attr))
+      {
+         unrollLoops(FD);
+      }
    }
 
    static const char* PragmaKeyword;
@@ -2391,6 +2543,33 @@ class HLSASTConsumer : public ASTConsumer
       return false;
    }
 
+   /// True when the pragma was written in the body of a function other than FD (or than the template FD is an
+   /// instance of). The functions do not reach the analyzer in source order (the member functions defined in a class
+   /// come before the function templates of the enclosing namespace, an instantiation comes at the end of the
+   /// translation unit), so the position alone would hand such a pragma to the first analyzed function that ends
+   /// after it.
+   bool belongsToAnotherFunction(const pragma_line_t& p, const FunctionDecl* FD) const
+   {
+      if(!p.owner)
+      {
+         return false;
+      }
+      const auto* owner = p.owner->getCanonicalDecl();
+      const auto* pattern = FD->getTemplateInstantiationPattern();
+      if(owner == FD->getCanonicalDecl() || (pattern && owner == pattern->getCanonicalDecl()))
+      {
+         return false;
+      }
+      // A pragma read right after the closing brace of a function is not in its body.
+      const auto* body = p.owner->getBody();
+      return body &&
+#if PANDA_LLVM_CLANG_MAJOR >= 7
+             !isBefore(p.loc, body->getBeginLoc()) && isBefore(p.loc, body->getEndLoc());
+#else
+             !isBefore(p.loc, body->getLocStart()) && isBefore(p.loc, body->getLocEnd());
+#endif
+   }
+
    bool isSelectedTopFunction(const FunctionDecl* FD) const
    {
       return _topFunctionNames.find(FD->getNameAsString()) != _topFunctionNames.end() ||
@@ -2491,7 +2670,11 @@ class HLSASTConsumer : public ASTConsumer
       {
          for(auto it = _pragmas.begin(); it != _pragmas.end();)
          {
-            if(isBefore(it->loc, fd_end))
+            if(belongsToAnotherFunction(*it, FD))
+            {
+               ++it;
+            }
+            else if(isBefore(it->loc, fd_end))
             {
                const auto analyzer_it = _analyzers.find(it->id);
                if(analyzer_it != _analyzers.end() && analyzer_it->second->allowDependentFunctionDecl())
@@ -2533,7 +2716,11 @@ class HLSASTConsumer : public ASTConsumer
       }
       for(auto it = _pragmas.begin(); it != _pragmas.end();)
       {
-         if(isBefore(it->loc, fd_end))
+         if(belongsToAnotherFunction(*it, FD))
+         {
+            ++it;
+         }
+         else if(isBefore(it->loc, fd_end))
          {
             const pragma_line_t pragma_line = *it;
             it = _pragmas.erase(it);
@@ -2632,7 +2819,7 @@ class HLSASTConsumer : public ASTConsumer
 
       if(_pa & ParseAction_Analyze)
       {
-         ADD_HANDLER(PipelineHLSPragmaHandler, ctx, _PP, _func_attributes);
+         ADD_HANDLER(PipelineHLSPragmaHandler, ctx, _PP, _pa, _func_attributes);
          ADD_HANDLER(CacheHLSPragmaHandler, ctx, _PP, _func_attributes);
          ADD_HANDLER(BusHLSPragmaHandler, ctx, _PP, _func_attributes);
       }
@@ -2662,9 +2849,9 @@ class HLSASTConsumer : public ASTConsumer
 
    void addPragmaHandler(Preprocessor& PP)
    {
-      PP.AddPragmaHandler(new HLSPragmaHandler("HLS", _parsers, _pragmas));
-      PP.AddPragmaHandler(new HLSPragmaHandler("hls", _parsers, _pragmas));
-      PP.AddPragmaHandler(new HLSPragmaHandler("bambu", _parsers, _pragmas));
+      PP.AddPragmaHandler(new HLSPragmaHandler("HLS", _parsers, _pragmas, _CI));
+      PP.AddPragmaHandler(new HLSPragmaHandler("hls", _parsers, _pragmas, _CI));
+      PP.AddPragmaHandler(new HLSPragmaHandler("bambu", _parsers, _pragmas, _CI));
    }
 
    bool HandleTopLevelDecl(DeclGroupRef DG) override

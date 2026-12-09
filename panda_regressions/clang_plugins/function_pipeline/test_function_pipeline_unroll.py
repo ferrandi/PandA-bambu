@@ -1,0 +1,220 @@
+#!/usr/bin/env python3
+"""Check that a function-scope '#pragma HLS pipeline' asks for the full unrolling of the loops of the function.
+
+The ASTAnalyzer plugin gives each loop of a function pipelined as a whole the hint of
+'#pragma clang loop unroll(full)'. The source below is compiled with the plugin, without running any LLVM pass, and
+the unroll requests found on the loops of every function are compared with the expected ones.
+"""
+import argparse
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import tempfile
+
+SOURCE = r'''
+// Nested loops and a while loop: three full unroll requests.
+int pipelined(int x)
+{
+#pragma HLS pipeline
+   int acc = 0;
+   for(int i = 0; i < 2; ++i)
+   {
+      for(int j = 0; j < 4; ++j)
+      {
+         acc += x * j;
+      }
+   }
+   int k = 0;
+   while(k < 3)
+   {
+      acc ^= k;
+      ++k;
+   }
+   return acc;
+}
+
+// No pragma: the loop is left alone.
+int plain(int x)
+{
+   int s = 0;
+   for(int k = 0; k < 4; ++k)
+   {
+      s += x;
+   }
+   return s;
+}
+
+// Pipelining switched off: the loop is left alone.
+int pipelined_off(int x)
+{
+#pragma HLS pipeline off
+   int s = 0;
+   for(int k = 0; k < 4; ++k)
+   {
+      s += x;
+   }
+   return s;
+}
+
+// A loop that already carries an unroll request keeps it, the labelled one gets the full unroll request.
+int keep_user(int x)
+{
+#pragma HLS pipeline II=2
+   int s = 0;
+#pragma clang loop unroll(disable)
+   for(int k = 0; k < 4; ++k)
+   {
+      s += x;
+   }
+Second:
+   for(int k = 0; k < 3; ++k)
+   {
+      s *= x;
+   }
+   return s;
+}
+
+// The pragma of a template is applied to every instantiation (hls4ml kernels are templates).
+template <int N>
+int tmpl(int x)
+{
+#pragma HLS pipeline
+   int s = 0;
+   for(int k = 0; k < N; ++k)
+   {
+      s += x;
+   }
+   return s;
+}
+
+// Defined after the template: its loop must not be taken for one of the template.
+int after_tmpl(int x)
+{
+   int s = tmpl<3>(x) + tmpl<5>(x);
+   for(int k = 0; k < 4; ++k)
+   {
+      s -= x;
+   }
+   return s;
+}
+
+// The hls4ml layout: a kernel template, then a class template whose member function, defined in the class, calls it.
+// The member function reaches the analyzer before the kernel and must not take the pragma of the kernel.
+namespace ns
+{
+   template <int N>
+   int kernel(int x)
+   {
+#pragma HLS pipeline
+      int s = 0;
+      for(int k = 0; k < N; ++k)
+      {
+         s += x * k;
+      }
+      return s;
+   }
+
+   template <int N>
+   struct Wrapper
+   {
+      static int run(int x)
+      {
+#pragma HLS inline
+         return kernel<N>(x);
+      }
+   };
+} // namespace ns
+
+int use_wrapper(int x)
+{
+   return ns::Wrapper<4>::run(x);
+}
+'''
+
+# mangled function name -> (number of loops with llvm.loop.unroll.full, number with llvm.loop.unroll.disable)
+EXPECTED = {
+    '_Z9pipelinedi': (3, 0),
+    '_Z5plaini': (0, 0),
+    '_Z13pipelined_offi': (0, 0),
+    '_Z9keep_useri': (1, 1),
+    '_Z4tmplILi3EEii': (1, 0),
+    '_Z4tmplILi5EEii': (1, 0),
+    '_Z10after_tmpli': (0, 0),
+    '_ZN2ns6kernelILi4EEEii': (1, 0),
+}
+
+
+def loop_requests(ir):
+    """Return {function: [unroll requests of each loop ID]} for the functions defined in ir."""
+    metadata = dict(re.findall(r'^!(\d+) = (?:distinct )?!\{(.*)\}$', ir, re.M))
+
+    def strings(node, seen):
+        if node in seen or node not in metadata:
+            return []
+        seen.add(node)
+        found = re.findall(r'!"([^"]+)"', metadata[node])
+        for ref in re.findall(r'!(\d+)', metadata[node]):
+            found += strings(ref, seen)
+        return found
+
+    result = {}
+    for name, body in re.findall(r'^define [^@]*@"?([\w.$]+)"?\(.*?\{\n(.*?)^\}', ir, re.M | re.S):
+        ids = sorted(set(re.findall(r'!llvm\.loop !(\d+)', body)))
+        result[name] = [[s for s in strings(i, set()) if s.startswith('llvm.loop.unroll.')] for i in ids]
+    return result
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--clang', required=True)
+    parser.add_argument('--plugin', required=True, type=Path)
+    args = parser.parse_args()
+
+    with tempfile.TemporaryDirectory(prefix='function-pipeline-unroll-') as tmp:
+        work = Path(tmp)
+        source = work / 'function_pipeline.cpp'
+        source.write_text(SOURCE)
+        out_ir = work / 'function_pipeline.ll'
+        plugin_arg = ['-Xclang', '-plugin-arg-ASTAnalyzer', '-Xclang']
+        cmd = [args.clang, '-fplugin=' + str(args.plugin.resolve()), '-Xclang', '-add-plugin', '-Xclang', 'ASTAnalyzer']
+        cmd += plugin_arg + ['-action'] + plugin_arg + ['analyze'] + plugin_arg + ['-action'] + plugin_arg + ['optimize']
+        cmd += plugin_arg + ['-outputdir'] + plugin_arg + [str(work)]
+        cmd += ['-O2', '-Xclang', '-disable-llvm-passes', '-S', '-emit-llvm', str(source), '-o', str(out_ir)]
+        result = subprocess.run(cmd, cwd=work, text=True, capture_output=True,
+                                env=dict(os.environ, TMPDIR=tmp))
+        if result.returncode:
+            print(' '.join(cmd))
+            print(result.stderr)
+            return 1
+        ir = out_ir.read_text()
+        requests = loop_requests(ir)
+        failures = []
+        for name, expected in EXPECTED.items():
+            if name not in requests:
+                failures.append(f'{name}: not defined in the IR')
+                continue
+            loops = requests[name]
+            got = (sum('llvm.loop.unroll.full' in r for r in loops), sum('llvm.loop.unroll.disable' in r for r in loops))
+            if got != expected:
+                failures.append(f'{name}: (full, disable) loops = {got}, expected {expected}')
+        arch = (work / 'architecture.xml').read_text()
+        for symbol in ('_Z9pipelinedi', '_Z9keep_useri', '_Z4tmplILi3EEii', '_Z4tmplILi5EEii', '_ZN2ns6kernelILi4EEEii'):
+            if not re.search(r'pipeline_style="frp"[^>]*symbol="' + re.escape(symbol) + r'"', arch) and \
+               not re.search(r'symbol="' + re.escape(symbol) + r'"[^>]*pipeline_style="frp"', arch):
+                failures.append(f'architecture.xml: {symbol} is not pipelined')
+        for symbol in ('_Z10after_tmpli', '_ZN2ns7WrapperILi4EE3runEi', '_Z11use_wrapperi'):
+            if re.search(r'<function [^>]*pipeline_style="frp"[^>]*symbol="' + re.escape(symbol) + r'"', arch):
+                failures.append(f'architecture.xml: {symbol} took a pipeline pragma of another function')
+        if failures:
+            print('\n'.join(failures))
+            print(ir)
+            print(arch)
+            return 1
+    print('function pipeline unroll: passed')
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())
