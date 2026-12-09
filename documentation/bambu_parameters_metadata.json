@@ -503,6 +503,13 @@
       "category": "frontend_analysis"
     },
     {
+      "name": "implicit-copy-unroll-max-elements",
+      "type": "UInt",
+      "default_value": "64",
+      "description": "Largest copy, in elements, made by a copy or move constructor or assignment that the compiler generates (for example for a struct holding an array of ac_fixed) that the frontend fully unrolls when it cannot remove the copy. Larger copies stay loops; 0 never unrolls them. Inside a function pipelined with #pragma HLS pipeline all the loops are unrolled anyway.",
+      "category": "wrapper"
+    },
+    {
       "name": "is_single_write_memory",
       "type": "Bool",
       "default_value": "0",
