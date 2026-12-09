@@ -469,6 +469,29 @@ namespace
          {
             return std::nullopt;
          }
+         if(c0)
+         {
+            // "cst OP var" is "var OP' cst" with the comparison mirrored: 5 > n is n < 5, not n > 5.
+            switch(op)
+            {
+               case SimpleCond::Op::LT:
+                  op = SimpleCond::Op::GT;
+                  break;
+               case SimpleCond::Op::LE:
+                  op = SimpleCond::Op::GE;
+                  break;
+               case SimpleCond::Op::GT:
+                  op = SimpleCond::Op::LT;
+                  break;
+               case SimpleCond::Op::GE:
+                  op = SimpleCond::Op::LE;
+                  break;
+               case SimpleCond::Op::EQ:
+               case SimpleCond::Op::NE:
+               default:
+                  break;
+            }
+         }
 
          auto canonVar = range_analysis::castTraverseSSA(varOp);
          if(!canonVar || canonVar->get_kind() != ssa_node_K)
