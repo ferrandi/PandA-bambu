@@ -3592,6 +3592,22 @@ namespace llvm
          serialize_child("vdef", vdef);
       }
       auto isMemDefVal = startingMA->getValueID() == llvm::Value::MemoryDefVal;
+      /// A lifetime marker only concerns its own local object: it is ordered with the accesses of that object, not
+      /// with every memory operation (a channel call at the end of the iteration would otherwise reach, through the
+      /// markers, the accesses of the object in the next iteration).
+      const auto* lifetime = llvm::dyn_cast<llvm::IntrinsicInst>(inst);
+      if(lifetime && (lifetime->getIntrinsicID() == llvm::Intrinsic::lifetime_start ||
+                      lifetime->getIntrinsicID() == llvm::Intrinsic::lifetime_end))
+      {
+#if PANDA_LLVM_CLANG_MAJOR >= 12
+         const auto Loc = llvm::MemoryLocation::getBeforeOrAfter(lifetime->getArgOperand(1));
+#else
+         const auto Loc = llvm::MemoryLocation(lifetime->getArgOperand(1));
+#endif
+         serialize_ir_aliased_reaching_defs(startingMA, MSSA, visited, inst->getFunction(), isMemDefVal, &Loc, nullptr,
+                                            nullptr);
+         return;
+      }
       auto isSimpleDefUse = isa<llvm::CallInst>(inst) || isa<llvm::InvokeInst>(inst) || isa<llvm::FenceInst>(inst);
       if(isSimpleDefUse)
       {
@@ -3704,8 +3720,19 @@ namespace llvm
       /// defs, unknown or indirect calls, software bodies - is conservatively kept.
       auto* od = llvm::dyn_cast<llvm::MemoryUseOrDef>(defMemAcc);
       auto* di = od ? od->getMemoryInst() : nullptr;
-      const auto* defCall = llvm::dyn_cast_or_null<llvm::CallInst>(di);
-      if(di == origin || !defCall)
+      if(di == origin || !di)
+      {
+         return false;
+      }
+      /// A plain load or store of internal memory the seam call cannot touch (a static or local object that is not
+      /// passed to it: the seam declarations only access their argument pointees), or the lifetime marker of such a
+      /// local object, is not ordered with it either.
+      if(llvm::isa<llvm::LoadInst>(di) || llvm::isa<llvm::StoreInst>(di) || llvm::isa<llvm::IntrinsicInst>(di))
+      {
+         return bambu_ac_channel_primitives::callAndInternalAccessIndependent(origin, di, AA);
+      }
+      const auto* defCall = llvm::dyn_cast<llvm::CallInst>(di);
+      if(!defCall)
       {
          return false;
       }
