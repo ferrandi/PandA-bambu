@@ -2,8 +2,7 @@
 #
 #   cmake -DOPT=<opt> -DPLUGIN=<opt_plugin_customSROA.so> -DCASE=<dir>/<name>.ll -DWORK=<dir> -P run_case.cmake
 #
-# <name>.xml is copied to WORK/architecture.xml and <name>.implicit_copies.txt to WORK/implicit_copies.txt before
-# the run, when they exist. Directives, as comments in <name>.ll:
+# <name>.xml, when it exists, is copied to WORK/architecture.xml before the run. Directives, as comments in <name>.ll:
 #   ; PASSES: <opt pipeline>   default: dfConstArg,verify
 #   ; ARGS: <extra opt arguments>
 #   ; EXPECT: <text>          the output IR contains <text>
@@ -26,9 +25,6 @@ file(REMOVE_RECURSE "${WORK}")
 file(MAKE_DIRECTORY "${WORK}")
 if(EXISTS "${_dir}/${_name}.xml")
    configure_file("${_dir}/${_name}.xml" "${WORK}/architecture.xml" COPYONLY)
-endif()
-if(EXISTS "${_dir}/${_name}.implicit_copies.txt")
-   configure_file("${_dir}/${_name}.implicit_copies.txt" "${WORK}/implicit_copies.txt" COPYONLY)
 endif()
 
 # The directives start with ';', the CMake list separator: replace it before splitting the lines.

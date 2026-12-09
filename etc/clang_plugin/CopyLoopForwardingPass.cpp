@@ -47,8 +47,9 @@
 #include "llvm/Support/raw_ostream.h"
 
 #include <algorithm>
-#include <fstream>
 #include <map>
+#include <pugixml.hpp>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -1000,12 +1001,15 @@ PreservedAnalyses CopyLoopForwardingPass::run(Function& F, FunctionAnalysisManag
 PreservedAnalyses ImplicitCopyLoopMarkPass::run(Module& M, ModuleAnalysisManager&)
 {
    std::set<std::string> symbols;
-   std::ifstream list(outdirName + "/" + implicitCopyListFile);
-   for(std::string line; std::getline(list, line);)
+   pugi::xml_document doc;
+   if(doc.load_file((outdirName + "/architecture.xml").c_str()))
    {
-      if(!line.empty())
+      for(const auto& f : doc.child("module").children("function"))
       {
-         symbols.insert(line);
+         if(f.attribute("implicit_copy").as_bool())
+         {
+            symbols.insert(f.attribute("symbol").value());
+         }
       }
    }
    if(symbols.empty())
