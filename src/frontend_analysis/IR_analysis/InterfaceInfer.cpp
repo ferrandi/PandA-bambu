@@ -114,6 +114,10 @@ namespace
       {
          return false;
       }
+      if(ga->op1->get_kind() == ssa_node_K)
+      {
+         return ga->op1->index == pointer->index;
+      }
       if(ga->op1->get_kind() == bitcast_node_K || ga->op1->get_kind() == nop_node_K)
       {
          return GetPointerS<const unary_node>(ga->op1)->op->index == pointer->index;
@@ -2204,7 +2208,11 @@ void InterfaceInfer::setReadInterface(ir_nodeRef stmt, const std::string& arg_na
                   }
                   const auto replacement =
                       ir_man->create_assign_stmt(user_ga->op0, cast_expr, fd->index, BUILTIN_LOCINFO);
-                  load_bb->Replace(used_stmt, replacement, true, AppM);
+                  // The field is now extracted from the value returned by the channel read: the replacement does not
+                  // access memory and must not inherit the virtual uses of the load, otherwise it stays anchored to the
+                  // memory accesses around it and cannot be moved (e.g. predicated together with the read).
+                  const auto load_defines_memory = user_ga->vdef || user_ga->memdef;
+                  load_bb->Replace(used_stmt, replacement, load_defines_memory, AppM);
                }
                if(valid_var)
                {
@@ -2668,7 +2676,7 @@ void InterfaceInfer::setWriteInterface(ir_nodeRef stmt, const std::string& arg_n
                INDENT_DBG_MEX(DEBUG_LEVEL_PEDANTIC, debug_level, "--- STORE to be removed " + used_stmt->ToString());
                const auto user_ga = GetPointerS<const assign_stmt>(used_stmt);
                const auto fragment_size = ir_helper::Size(user_ga->op1);
-               const auto fragment_type = ir_man->GetCustomIntegerType(fragment_size, false);
+               const auto fragment_type = ir_man->GetCustomIntegerType(fragment_size, true);
                std::vector<ir_nodeRef> intermediate_stmts;
                const auto fragment_expr =
                    createInterfaceCast(user_ga->op1, fragment_type, ir_man, fd->index, intermediate_stmts, arg_name);
