@@ -704,6 +704,11 @@ void CompilerWrapper::CompileFile(std::string& input_filename, const std::string
       {
          append_arg("-panda-lock-csroa");
       }
+      if(Param->IsParameter("implicit-copy-unroll-max-elements"))
+      {
+         append_arg("-panda-implicit-copy-unroll-max=" +
+                    STR(Param->GetParameter<unsigned int>("implicit-copy-unroll-max-elements")));
+      }
       if(cm & CM_PARTIAL_MODULE)
       {
          append_arg("-panda-csroa-partial-module");
