@@ -1,0 +1,20 @@
+name: Checkout submodules
+description: >-
+  Check out the repository with its submodules, after removing the submodule clones that a
+  cancelled job left broken in the reused workspace (see .github/scripts/repair-submodule-clones.sh).
+  Use it after a checkout without submodules, which provides this action.
+inputs:
+  submodules:
+    description: The submodules input of actions/checkout.
+    required: false
+    default: "true"
+runs:
+  using: "composite"
+  steps:
+    - name: Remove broken submodule clones
+      shell: bash
+      run: bash "$GITHUB_WORKSPACE/.github/scripts/repair-submodule-clones.sh" "$GITHUB_WORKSPACE"
+    - name: Checkout repository with submodules
+      uses: actions/checkout@v5
+      with:
+        submodules: ${{ inputs.submodules }}
