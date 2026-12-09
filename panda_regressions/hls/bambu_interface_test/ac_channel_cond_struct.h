@@ -1,3 +1,5 @@
+//
+// Author: Fabrizio Ferrandi <fabrizio.ferrandi@polimi.it>
 #ifndef AC_CHANNEL_COND_STRUCT_H
 #define AC_CHANNEL_COND_STRUCT_H
 
