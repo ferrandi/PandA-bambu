@@ -183,8 +183,9 @@ def main():
         cmd += plugin_arg + ['-action'] + plugin_arg + ['analyze'] + plugin_arg + ['-action'] + plugin_arg + ['optimize']
         cmd += plugin_arg + ['-outputdir'] + plugin_arg + [str(work)]
         cmd += ['-O2', '-Xclang', '-disable-llvm-passes', '-S', '-emit-llvm', str(source), '-o', str(out_ir)]
-        result = subprocess.run(cmd, cwd=work, text=True, capture_output=True,
-                                env=dict(os.environ, TMPDIR=tmp))
+        # Python 3.5 (the CI container): no capture_output/text arguments.
+        result = subprocess.run(cmd, cwd=str(work), universal_newlines=True, stdout=subprocess.PIPE,
+                                stderr=subprocess.PIPE, env=dict(os.environ, TMPDIR=tmp))
         if result.returncode:
             print(' '.join(cmd))
             print(result.stderr)
@@ -194,20 +195,20 @@ def main():
         failures = []
         for name, expected in EXPECTED.items():
             if name not in requests:
-                failures.append(f'{name}: not defined in the IR')
+                failures.append('{}: not defined in the IR'.format(name))
                 continue
             loops = requests[name]
             got = (sum('llvm.loop.unroll.full' in r for r in loops), sum('llvm.loop.unroll.disable' in r for r in loops))
             if got != expected:
-                failures.append(f'{name}: (full, disable) loops = {got}, expected {expected}')
+                failures.append('{}: (full, disable) loops = {}, expected {}'.format(name, got, expected))
         arch = (work / 'architecture.xml').read_text()
         for symbol in ('_Z9pipelinedi', '_Z9keep_useri', '_Z4tmplILi3EEii', '_Z4tmplILi5EEii', '_ZN2ns6kernelILi4EEEii'):
             if not re.search(r'pipeline_style="frp"[^>]*symbol="' + re.escape(symbol) + r'"', arch) and \
                not re.search(r'symbol="' + re.escape(symbol) + r'"[^>]*pipeline_style="frp"', arch):
-                failures.append(f'architecture.xml: {symbol} is not pipelined')
+                failures.append('architecture.xml: {} is not pipelined'.format(symbol))
         for symbol in ('_Z10after_tmpli', '_ZN2ns7WrapperILi4EE3runEi', '_Z11use_wrapperi'):
             if re.search(r'<function [^>]*pipeline_style="frp"[^>]*symbol="' + re.escape(symbol) + r'"', arch):
-                failures.append(f'architecture.xml: {symbol} took a pipeline pragma of another function')
+                failures.append('architecture.xml: {} took a pipeline pragma of another function'.format(symbol))
         if failures:
             print('\n'.join(failures))
             print(ir)
