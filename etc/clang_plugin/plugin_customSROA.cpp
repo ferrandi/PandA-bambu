@@ -55,6 +55,7 @@
 // #undef NDEBUG
 #include "ArrPart.hpp"
 #include "CopyLoopForwardingPass.hpp"
+#include "StaticStatePromotionPass.hpp"
 #include "DFConstArgPass.hpp"
 #include "ScalarizeArrayOfFifo.hpp"
 #include "GEPChainFoldPass.hpp"
@@ -4123,6 +4124,19 @@ llvm::PassPluginLibraryInfo getCustomSROAInfo()
                  MPM.addPass(llvm::ScalarizeSingletonBanksPass());
                  MPM.addPass(llvm::createModuleToFunctionPassAdaptor(llvm::PromotePass()));
                  MPM.addPass(llvm::VerifierPass());
+
+                 // The statics of the inlined kernels are a memory recurrence across the iterations of the loop that
+                 // now holds them: the position counters of a line buffer, and the banks of its window once CSROA
+                 // has partitioned it. Carry them in registers across the innermost loops: here the kernel loops
+                 // are unrolled, so the streaming loop is the innermost one, and the callees that referenced the
+                 // statics are gone.
+                 {
+                    FunctionPassManager FPM_Static;
+                    FPM_Static.addPass(llvm::LoopSimplifyPass());
+                    FPM_Static.addPass(llvm::StaticStatePromotionPass());
+                    MPM.addPass(llvm::createModuleToFunctionPassAdaptor(std::move(FPM_Static)));
+                    MPM.addPass(llvm::VerifierPass());
+                 }
 #if PANDA_LLVM_CLANG_MAJOR >= 16
                  MPM.addPass(llvm::ScalarizeFifoArrayPass(topFunctionName_CSROA));
                  MPM.addPass(llvm::VerifierPass());
@@ -4163,6 +4177,12 @@ llvm::PassPluginLibraryInfo getCustomSROAInfo()
                  if(Name == "copyLoopForwarding")
                  {
                     FPM.addPass(llvm::CopyLoopForwardingPass(implicitCopyUnrollMax));
+                    return true;
+                 }
+                 // Alone, for the IR cases in etc/clang_plugin/test_StaticStatePromotion.
+                 if(Name == "staticStatePromotion")
+                 {
+                    FPM.addPass(llvm::StaticStatePromotionPass());
                     return true;
                  }
                  return false;

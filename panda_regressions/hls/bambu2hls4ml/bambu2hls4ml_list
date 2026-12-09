@@ -21,3 +21,4 @@ ac_channel_static_buffer.cpp --top-fname=static_buffer -DPOINTER_BUFFER --genera
 ac_channel_local_memory.cpp --top-fname=local_memory --generate-tb=BENCHMARKS_ROOT/ac_channel_local_memory_tb.cpp --simulate --max-sim-cycles=270 --benchmark-name=ac_channel_local_memory_struct
 ac_channel_local_memory.cpp --top-fname=local_memory -DLOCAL_MEMORY_NB_READ --generate-tb=BENCHMARKS_ROOT/ac_channel_local_memory_tb.cpp --simulate --max-sim-cycles=430 --benchmark-name=ac_channel_local_memory_nb_read
 ac_channel_local_memory.cpp --top-fname=local_memory -DLOCAL_MEMORY_WAR --generate-tb=BENCHMARKS_ROOT/ac_channel_local_memory_tb.cpp --simulate --max-sim-cycles=1110 --benchmark-name=ac_channel_local_memory_war
+ac_channel_static_state.cpp --top-fname=static_state --generate-tb=BENCHMARKS_ROOT/ac_channel_static_state_tb.cpp --simulate --max-sim-cycles=165 --benchmark-name=ac_channel_static_state
