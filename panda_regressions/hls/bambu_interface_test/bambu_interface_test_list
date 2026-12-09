@@ -164,3 +164,5 @@ ac_channel_struct16_65bit.cpp --benchmark-name=reduce16_65bit --top-fname=reduce
 ac_channel_struct16_64bit.cpp --benchmark-name=reduce16_64bit --top-fname=reduce16_64bit --generate-tb=BENCHMARKS_ROOT/ac_channel_struct16_64bit_tb.cpp
 ac_channel_struct16_multi.cpp --benchmark-name=ac_channel_struct16_multi --top-fname=top --generate-tb=BENCHMARKS_ROOT/ac_channel_struct16_multi_tb.cpp
 ac_channel_nb_struct.cpp --top-fname=nb_struct --generate-tb=BENCHMARKS_ROOT/ac_channel_nb_struct.cpp --benchmark-name=ac_channel_nb_struct --max-sim-cycles=1000
+hls_stream_ap_fixed_padding.cpp --top-fname=stream_ap_fixed_padding --generate-tb=BENCHMARKS_ROOT/hls_stream_ap_fixed_padding_tb.cpp --benchmark-name=hls_stream_ap_fixed_padding --max-sim-cycles=1000
+hls_stream_ap_fixed_struct_padding.cpp --top-fname=stream_ap_fixed_struct_padding --generate-tb=BENCHMARKS_ROOT/hls_stream_ap_fixed_struct_padding_tb.cpp --benchmark-name=hls_stream_ap_fixed_struct_padding --max-sim-cycles=1000
