@@ -2622,6 +2622,39 @@ DesignFlowStep_Status parametric_list_based::InternalExec()
          }
       }
    }
+   /// a loop the user asked to pipeline (#pragma HLS loop_pipeline) must not be silently left out of LPBB
+   for(const auto& loop : FB->getLoops()->getList())
+   {
+      if(!loop->isReducible() || LPBB.count(loop->getHeader()))
+      {
+         continue;
+      }
+      const auto& block = bbg.CGetNodeInfo(loop->getHeader()).block;
+      if(block->pipeline_conf.mode == bloc::PipelineMode::None)
+      {
+         continue;
+      }
+      const auto request =
+          "Loop pipelining" +
+          (block->pipeline_conf.mode == bloc::PipelineMode::Fixed ? " with II=" + STR(block->pipeline_conf.ii) : "") +
+          " requested by the user for loop (BB" + STR(block->number) + ")";
+      if(HLS->Param->isOption(OPT_discrepancy) && HLS->Param->getOption<bool>(OPT_discrepancy))
+      {
+         THROW_WARNING(request + " ignored: loop pipelining is not supported with --discrepancy");
+      }
+      else if(!loop->isInnermost())
+      {
+         THROW_ERROR(request + " not possible: the loop contains nested loops");
+      }
+      else if(loop->numBlocks() != 1)
+      {
+         THROW_ERROR(request + " not possible: the loop body has " + STR(loop->numBlocks()) + " basic blocks");
+      }
+      else
+      {
+         THROW_WARNING(request + " ignored: the loop is not in LP-BB-list");
+      }
+   }
    if(FB->is_function_pipelined() && vertices.size() != 3)
    {
       FB->disable_function_pipelining();
@@ -2649,6 +2682,8 @@ DesignFlowStep_Status parametric_list_based::InternalExec()
       auto isLPBB = LPBB.find(vi) != LPBB.end();
       OpVertexSet operations(&FB->GetOpGraphsCollection());
       const auto& BBI = bbg.CGetNodeInfo(vi);
+      const bloc::PipelineMode LPMode = BBI.block->pipeline_conf.mode;
+      const unsigned userII = BBI.block->pipeline_conf.ii;
       auto bb_operations = BBI.statements_list;
       for(auto& bb_operation : bb_operations)
       {
@@ -2689,6 +2724,12 @@ DesignFlowStep_Status parametric_list_based::InternalExec()
          std::vector<std::pair<OpGraph::vertex_descriptor, OpGraph::vertex_descriptor>> toBeScheduled;
          auto doLP = false;
          doLP = compute_minmaxII(bb_operations, operations, ctrl_steps, BBI.block->number, minII, maxII, toBeScheduled);
+         /// false when minII >= maxII: pipelining cannot beat the plain schedule
+         if(!doLP && LPMode != bloc::PipelineMode::None && !FB->is_function_pipelined())
+         {
+            THROW_ERROR("Useless loop pipelining requested by the user for loop (BB" + STR(BBI.block->number) +
+                        "): minII=" + STR(minII) + " >= maxII=" + STR(maxII));
+         }
          if(FB->is_function_pipelined())
          {
             if(!doLP && FB->get_initiation_time() != maxII)
@@ -2715,9 +2756,18 @@ DesignFlowStep_Status parametric_list_based::InternalExec()
          {
             doLP = false;
             CustomUnorderedMap<OpGraph::vertex_descriptor, unsigned> tabu_table;
-            for(unsigned II = minII; II < maxII; ++II)
+            if(LPMode == bloc::PipelineMode::Fixed)
             {
-               PRINT_DBG_MEX(DEBUG_LEVEL_VERBOSE, debug_level, "  .trying II=" + STR(II));
+               if(userII < minII)
+               {
+                  THROW_ERROR("Loop pipelining not possible with II=" + STR(userII) + " requested by the user (minII=" + STR(minII) + ")");
+               }
+               if(userII >= maxII)
+               {
+                  THROW_ERROR("Useless loop pipelining with II=" + STR(userII) + " requested by the user (maxII=" + STR(maxII) + ")");
+               }
+               unsigned II = userII;
+               PRINT_DBG_MEX(DEBUG_LEVEL_VERBOSE, debug_level, "Fixed Loop Pipelining .trying II=" + STR(II));
                bool res_sched = false;
                do
                {
@@ -2731,15 +2781,44 @@ DesignFlowStep_Status parametric_list_based::InternalExec()
                {
                   doLP = true;
                   INDENT_OUT_MEX(
-                      OUTPUT_LEVEL_MINIMUM, output_level,
-                      "---  II=" + STR(II) + " solution found" +
-                          (FB->is_function_pipelined() ? "" : (" for loop (BB" + STR(BBI.block->number) + ")")));
+                     OUTPUT_LEVEL_MINIMUM, output_level,
+                     "---  II=" + STR(II) + " solution found" +
+                        (FB->is_function_pipelined() ? "" : (" for loop (BB" + STR(BBI.block->number) + ")")));
                   HLS->Rsch->AddLoopPipelinedInfor(BBI.block->number, II);
-                  break;
                }
                else
                {
-                  clean_sched();
+                  THROW_ERROR("Loop pipelining with II=" + STR(userII) + " requested by the user not possible");
+               }
+            }
+            else
+            {
+               for(unsigned II = minII; II < maxII; ++II)
+               {
+                  PRINT_DBG_MEX(DEBUG_LEVEL_VERBOSE, debug_level, "  .trying II=" + STR(II));
+                  bool res_sched = false;
+                  do
+                  {
+                     res_sched = exec<true>(operations, ctrl_steps, II, toBeScheduled, maxII, tabu_table);
+                     if(!res_sched && !tabu_table.empty())
+                     {
+                        clean_sched();
+                     }
+                  } while(!res_sched && !tabu_table.empty());
+                  if(res_sched)
+                  {
+                     doLP = true;
+                     INDENT_OUT_MEX(
+                         OUTPUT_LEVEL_MINIMUM, output_level,
+                         "---  II=" + STR(II) + " solution found" +
+                             (FB->is_function_pipelined() ? "" : (" for loop (BB" + STR(BBI.block->number) + ")")));
+                     HLS->Rsch->AddLoopPipelinedInfor(BBI.block->number, II);
+                     break;
+                  }
+                  else
+                  {
+                     clean_sched();
+                  }
                }
             }
             if(!doLP)
@@ -2747,6 +2826,10 @@ DesignFlowStep_Status parametric_list_based::InternalExec()
                if(FB->is_function_pipelined())
                {
                   THROW_ERROR("Function pipelining not possible with II=" + STR(minII));
+               }
+               if(LPMode == bloc::PipelineMode::Auto)
+               {
+                  THROW_ERROR("Loop pipelining not possible");
                }
                INDENT_OUT_MEX(OUTPUT_LEVEL_MINIMUM, output_level,
                               "---  Loop pipelining not possible for loop (BB" + STR(BBI.block->number) + ")");

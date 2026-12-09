@@ -84,6 +84,7 @@ namespace llvm
    class GEPOperator;
    class LazyValueInfo;
    class LoopInfo;
+   class Loop;
    class MemoryAccess;
    class MemoryLocation;
    class MemoryPhi;
@@ -701,6 +702,8 @@ namespace llvm
       void SerializeFunctionHeader(const void* obj);
 
       void SerializeGlobalIRNode(const void* obj);
+
+      void serialize_loop_metadata(Loop* L);
 
       void dequeue_and_serialize_ir(const void* t);
       void dequeue_and_serialize_statement(const void* t);

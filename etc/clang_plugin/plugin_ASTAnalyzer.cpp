@@ -659,6 +659,167 @@ class PipelineHLSPragmaHandler : public HLSPragmaAnalyzer, public HLSPragmaParse
 };
 const char* PipelineHLSPragmaHandler::PragmaKeyword = "pipeline";
 
+class LoopPipelineHLSPragmaHandler : public HLSPragmaAnalyzer, public HLSPragmaParser
+{
+ public:
+   LoopPipelineHLSPragmaHandler(ASTContext& ctx, PrintingPolicy& pp,
+                                std::map<std::string, func_attr_t>& func_attributes)
+       : HLSPragmaAnalyzer(ctx, pp, func_attributes), HLSPragmaParser()
+   {
+   }
+
+   ~LoopPipelineHLSPragmaHandler() = default;
+
+   bool HandlePragma(Preprocessor& PP,
+#if PANDA_LLVM_CLANG_MAJOR >= 9
+                     PragmaIntroducer
+#else
+                     PragmaIntroducerKind
+#endif
+                         Introducer,
+                     Token& PragmaTok, Token& LoopTok) override
+   {
+      Token Tok;
+      Token IITok;
+      IITok.startToken();
+      std::string id;
+
+      for(PP.Lex(Tok); Tok.isNot(tok::eod);)
+      {
+         id = PP.getSpelling(Tok);
+         if(iequals(id, "II"))
+         {
+            PP.Lex(Tok);
+            if(Tok.is(tok::equal))
+            {
+               PP.Lex(Tok);
+               if(Tok.is(tok::numeric_constant))
+               {
+                  IITok = Tok;
+                  PP.Lex(Tok);
+                  continue;
+               }
+            }
+         }
+         ReportError(Tok.getLocation(), "Unexpected token");
+         return true;
+      }
+
+      /// This is done to support both #pragma HLS loop_pipeline and #pragma HLS loop_pipeline II=<numeric_constant>
+      std::string Annot = "pipeline";
+      if(IITok.is(tok::numeric_constant))
+      {
+         Annot += ";II=" + PP.getSpelling(IITok);
+      }
+      llvm::SmallVector<Token, 12> Toks;
+      auto& identTable = PP.getIdentifierTable();
+      auto MakeIdent = [&](llvm::StringRef Name) {
+         Token T;
+         T.startToken();
+         IdentifierInfo* IInfo = PP.getIdentifierInfo(Name);
+         T.setIdentifierInfo(IInfo);
+         T.setKind(IInfo->getTokenID());
+         T.setLocation(PragmaTok.getLocation());
+         return T;
+      };
+
+      auto MakePunct = [&](tok::TokenKind K) {
+         Token T;
+         T.startToken();
+         T.setKind(K);
+         T.setLocation(PragmaTok.getLocation());
+         return T;
+      };
+
+      auto MakeString = [&](llvm::StringRef Str) {
+         llvm::SmallString<64> Quoted;
+         Quoted += '"';
+         Quoted += Str;
+         Quoted += '"';
+         Token T;
+         T.startToken();
+         T.setKind(tok::string_literal);
+         PP.CreateString(Quoted, T);
+         T.setLocation(PragmaTok.getLocation());
+         return T;
+      };
+
+      // int
+      Toks.push_back(MakeIdent("int"));
+      // __pipeline_annot__
+      Toks.push_back(MakeIdent("__pipeline_annot__"));
+      // __attribute__
+      Toks.push_back(MakeIdent("__attribute__"));
+      // ((
+      Toks.push_back(MakePunct(tok::l_paren));
+      Toks.push_back(MakePunct(tok::l_paren));
+      // annotate
+      Toks.push_back(MakeIdent("annotate"));
+      // (
+      Toks.push_back(MakePunct(tok::l_paren));
+      // "pipeline;II=1"
+      Toks.push_back(MakeString(Annot));
+      // )))
+      Toks.push_back(MakePunct(tok::r_paren));
+      Toks.push_back(MakePunct(tok::r_paren));
+      Toks.push_back(MakePunct(tok::r_paren));
+      // ;
+      Toks.push_back(MakePunct(tok::semi));
+
+      auto Buffer = make_unique<Token[]>(Toks.size());
+      std::copy(Toks.begin(), Toks.end(), Buffer.get());
+
+      PP.EnterTokenStream(std::move(Buffer), Toks.size(),
+                          /*DisableMacroExpansion=*/true
+#if PANDA_LLVM_CLANG_MAJOR >= 9
+                          ,
+                          /*IsReinject=*/false
+#endif
+      );
+
+      return true;
+   }
+
+   static const char* PragmaKeyword;
+};
+const char* LoopPipelineHLSPragmaHandler::PragmaKeyword = "loop_pipeline";
+
+/// #pragma HLS loop_pipeline is expanded into the declaration of __pipeline_annot__. Outside a { } block (e.g., an
+/// unbraced loop or if body) that declaration becomes the whole body and pushes the user's statement out of it.
+class LoopPipelinePlacementChecker : public RecursiveASTVisitor<LoopPipelinePlacementChecker>
+{
+   DiagnosticsEngine& _D;
+
+ public:
+   explicit LoopPipelinePlacementChecker(DiagnosticsEngine& D) : _D(D)
+   {
+   }
+
+   bool VisitStmt(Stmt* S)
+   {
+      if(isa<CompoundStmt>(S))
+      {
+         return true;
+      }
+      for(auto* child : S->children())
+      {
+         if(auto* DS = dyn_cast_or_null<DeclStmt>(child))
+         {
+            for(auto* decl : DS->decls())
+            {
+               auto* VD = dyn_cast<VarDecl>(decl);
+               if(VD && VD->getName() == "__pipeline_annot__")
+               {
+                  Report(_D, VD->getLocation(), DiagnosticsEngine::Error,
+                         "#pragma HLS loop_pipeline must be placed inside a braced { } loop body");
+               }
+            }
+         }
+      }
+      return true;
+   }
+};
+
 class InlineHLSPragmaHandler : public HLSPragmaAnalyzer, public HLSPragmaParser
 {
  public:
@@ -2642,6 +2803,7 @@ class HLSASTConsumer : public ASTConsumer
          ADD_HANDLER(InlineHLSPragmaHandler, ctx, _PP, _func_attributes);
          ADD_HANDLER(UnrollHLSPragmaHandler, ctx, _PP, _func_attributes);
          ADD_HANDLER(ArrayPartitionHLSPragmaHandler, ctx, _PP, _func_attributes);
+         ADD_HANDLER(LoopPipelineHLSPragmaHandler, ctx, _PP, _func_attributes);
       }
 
 #undef ADD_HANDLER
@@ -2723,8 +2885,10 @@ class HLSASTConsumer : public ASTConsumer
    //    AnalyzeFunctionDecl(FD);
    // }
 
-   void HandleTranslationUnit(ASTContext&) override
+   void HandleTranslationUnit(ASTContext& ctx) override
    {
+      LoopPipelinePlacementChecker(_D).TraverseDecl(ctx.getTranslationUnitDecl());
+
       while(_pragmas.size())
       {
          const pragma_line_t p = _pragmas.front();
