@@ -30,6 +30,7 @@
 #if LLVM_VERSION_MAJOR >= 13
 #include "llvm/ADT/APInt.h"
 #include "llvm/ADT/SmallVector.h"
+#include "llvm/Analysis/ValueTracking.h"
 #include "llvm/IR/Constants.h"
 #include "llvm/IR/DataLayout.h"
 #include "llvm/IR/DerivedTypes.h"
@@ -39,6 +40,7 @@
 #include "llvm/IR/Operator.h"
 #include "llvm/Support/Alignment.h"
 #include "llvm/Support/CommandLine.h"
+#include "llvm/Support/ErrorHandling.h"
 #include "llvm/Support/raw_ostream.h"
 
 #include <algorithm>
@@ -67,6 +69,9 @@ namespace
    {
       Type* container;
       SmallVector<Value*, 2> addends;
+      /// The position was reached through a positive byte offset: its address is also one past the end of the element
+      /// before it, maybe in another field, so moving back from it may leave the object it names.
+      bool boundary = false;
 
       bool isStruct() const
       {
@@ -221,13 +226,14 @@ namespace
             {
                return true;
             }
+            const auto boundary = !P.empty() && P.back().boundary;
             if(const auto ST = dyn_cast<StructType>(cur))
             {
                if(ST->isOpaque() || ST->getNumElements() == 0)
                {
                   return false;
                }
-               P.push_back(Step{ST, {ConstantInt::get(Type::getInt32Ty(ST->getContext()), 0)}});
+               P.push_back(Step{ST, {ConstantInt::get(Type::getInt32Ty(ST->getContext()), 0)}, boundary});
             }
             else if(const auto AT = dyn_cast<ArrayType>(cur))
             {
@@ -235,7 +241,7 @@ namespace
                {
                   return false;
                }
-               P.push_back(Step{AT, {ConstantInt::get(index_type, 0)}});
+               P.push_back(Step{AT, {ConstantInt::get(index_type, 0)}, boundary});
             }
             else
             {
@@ -247,6 +253,7 @@ namespace
       /// Moves P down by a constant number of bytes, which must stay inside the object P is at.
       bool descendByOffset(Position& P, uint64_t offset) const
       {
+         const auto moved = offset != 0;
          while(offset)
          {
             const auto cur = typeAt(root, P, P.size());
@@ -276,6 +283,93 @@ namespace
                offset %= size;
             }
             else
+            {
+               return false;
+            }
+         }
+         if(moved)
+         {
+            P.back().boundary = true;
+         }
+         return true;
+      }
+
+      /// True when the index is known not to be negative.
+      bool nonNegative(const Value* index) const
+      {
+#if LLVM_VERSION_MAJOR >= 18
+         return isKnownNonNegative(index, SimplifyQuery(DL));
+#else
+         return isKnownNonNegative(index, DL);
+#endif
+      }
+
+      /// True when an element of type T can end right before the array that the last step of Q enters: T is the type of
+      /// the object before it, or of the last element or field of that object, and so on down. LLVM folds pointer
+      /// arithmetic across such a boundary into an index of the later array: the constant folder turns s.a + 4, one
+      /// past the end of s.a, into &s.b[0], and (s.a + 4)[-k], which reads s.a[4 - k], becomes s.b[-k].
+      bool precededByElementOfType(const Position& Q, Type* T) const
+      {
+         const auto endsWith = [&](Type* X) {
+            for(;;)
+            {
+               if(X == T)
+               {
+                  return true;
+               }
+               if(const auto AT = dyn_cast<ArrayType>(X); AT && AT->getNumElements() != 0)
+               {
+                  X = AT->getElementType();
+               }
+               else if(const auto ST = dyn_cast<StructType>(X); ST && !ST->isOpaque() && ST->getNumElements() != 0)
+               {
+                  X = ST->getElementType(ST->getNumElements() - 1);
+               }
+               else
+               {
+                  return false;
+               }
+            }
+         };
+         for(size_t k = Q.size() - 1; k-- > 0;)
+         {
+            const auto& step = Q[k];
+            if(step.isStruct())
+            {
+               if(step.field() != 0)
+               {
+                  return endsWith(cast<StructType>(step.container)->getElementType(step.field() - 1));
+               }
+               continue;
+            }
+            // An element before the current one of the array; a variable index may also be 0, so the search goes on.
+            const auto index = step.constantIndex();
+            if(index > 0)
+            {
+               return endsWith(step.element());
+            }
+            if(index < 0 && endsWith(step.element()))
+            {
+               return true;
+            }
+         }
+         // The array starts the global: a negative index would leave the object.
+         return false;
+      }
+
+      /// An index of the array entered by the last step of Q, which a folded pointer arithmetic may have made
+      /// negative to reach an earlier field: it must be known not to be negative.
+      bool indexStaysInArray(const Position& Q) const
+      {
+         const auto& step = Q.back();
+         if(step.constantIndex() >= 0 || !precededByElementOfType(Q, step.element()))
+         {
+            return true;
+         }
+         for(const auto addend : step.addends)
+         {
+            const auto C = dyn_cast<ConstantInt>(addend);
+            if(C ? C->isNegative() : !nonNegative(addend))
             {
                return false;
             }
@@ -314,13 +408,16 @@ namespace
          if(const auto first = dyn_cast<ConstantInt>(*it); !first || !first->isZero())
          {
             // Pointer arithmetic over the elements of the array that holds the object. A variable byte offset is
-            // generic address arithmetic, not an index into an array of bytes.
-            if(Q.empty() || Q.back().isStruct() || Q.back().element() != SE || (!first && SE->isIntegerTy(8)))
+            // generic address arithmetic, not an index into an array of bytes. From a position reached through a
+            // byte offset, a step back may be meant for the element before it (one past the end of s.a is the start
+            // of s.b): only an index known not to be negative is unambiguous there.
+            if(Q.empty() || Q.back().isStruct() || Q.back().element() != SE || (!first && SE->isIntegerTy(8)) ||
+               (Q.back().boundary && !nonNegative(*it)))
             {
                return false;
             }
             Q.back().addends.push_back(*it);
-            if(!Q.back().inRange())
+            if(!Q.back().inRange() || !indexStaysInArray(Q))
             {
                return false;
             }
@@ -335,13 +432,14 @@ namespace
                {
                   return false;
                }
-               Q.push_back(Step{ST, {CI}});
+               Q.push_back(Step{ST, {CI}, !Q.empty() && Q.back().boundary && CI->isZero()});
                cur = ST->getElementType(static_cast<unsigned>(CI->getZExtValue()));
             }
             else if(const auto AT = dyn_cast<ArrayType>(cur); AT && AT->getNumElements() != 0)
             {
-               Q.push_back(Step{AT, {*it}});
-               if(!Q.back().inRange())
+               const auto zero = isa<ConstantInt>(*it) && cast<ConstantInt>(*it)->isZero();
+               Q.push_back(Step{AT, {*it}, !Q.empty() && Q.back().boundary && zero});
+               if(!Q.back().inRange() || !indexStaysInArray(Q))
                {
                   return false;
                }
@@ -532,13 +630,22 @@ namespace
       {
          return ConstantInt::get(index_type, static_cast<uint64_t>(C));
       }
-      if(step.addends.size() == 1)
+      // The zero indices of the GEPs that only reached the element add nothing.
+      SmallVector<Value*, 2> addends;
+      for(const auto addend : step.addends)
       {
-         return step.addends.front();
+         if(!isa<ConstantInt>(addend) || !cast<ConstantInt>(addend)->isZero())
+         {
+            addends.push_back(addend);
+         }
+      }
+      if(addends.size() == 1)
+      {
+         return addends.front();
       }
       // A GEP sign-extends or truncates each index to the index width of the pointer before adding it.
       Value* sum = nullptr;
-      for(const auto addend : step.addends)
+      for(const auto addend : addends)
       {
          const auto value = B.CreateSExtOrTrunc(addend, index_type);
          sum = sum ? B.CreateAdd(sum, value) : value;
@@ -759,7 +866,7 @@ namespace
       }
       else
       {
-         errs() << "static-field-split: " << G.getName() << " keeps " << G.getNumUses() << " uses after the split\n";
+         report_fatal_error("StaticFieldSplitPass: " + G.getName() + " keeps uses after the split");
       }
       return true;
    }
