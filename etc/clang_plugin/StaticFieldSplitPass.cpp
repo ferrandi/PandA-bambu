@@ -1,0 +1,729 @@
+/*
+ *
+ *        _/_/_/    _/_/   _/    _/ _/_/_/    _/_/
+ *       _/   _/ _/    _/ _/_/  _/ _/   _/ _/    _/
+ *      _/_/_/  _/_/_/_/ _/  _/_/ _/   _/ _/_/_/_/
+ *     _/      _/    _/ _/    _/ _/   _/ _/    _/
+ *    _/      _/    _/ _/    _/ _/_/_/  _/    _/
+ *
+ *  ***********************************************
+ *                   PandA Project
+ *   URL: https://github.com/ferrandi/PandA-bambu
+ *            Politecnico di Milano - DEIB
+ *             System Architectures Group
+ *  ***********************************************
+ *   Copyright (C) 2026 Politecnico di Milano
+ *
+ * Part of the PandA Project, under the Apache License v2.0 with LLVM Exceptions.
+ * SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+ *
+ */
+/**
+ * @file StaticFieldSplitPass.cpp
+ * @brief Split of the internal aggregates of structs into one object per field.
+ *
+ * @author Fabrizio Ferrandi <fabrizio.ferrandi@polimi.it>
+ *
+ */
+#include "StaticFieldSplitPass.hpp"
+
+#if LLVM_VERSION_MAJOR >= 13
+#include "llvm/ADT/APInt.h"
+#include "llvm/ADT/SmallVector.h"
+#include "llvm/IR/Constants.h"
+#include "llvm/IR/DataLayout.h"
+#include "llvm/IR/DerivedTypes.h"
+#include "llvm/IR/GlobalVariable.h"
+#include "llvm/IR/IRBuilder.h"
+#include "llvm/IR/Instructions.h"
+#include "llvm/IR/Operator.h"
+#include "llvm/Support/CommandLine.h"
+#include "llvm/Support/raw_ostream.h"
+
+#include <algorithm>
+#include <map>
+#include <set>
+#include <string>
+#include <vector>
+
+using namespace llvm;
+
+static cl::opt<bool> StaticFieldSplit("panda-static-field-split", cl::init(true),
+                                      cl::desc("Split the internal globals of structs into one global per field "
+                                               "(StaticFieldSplitPass)"));
+static cl::opt<bool> StaticFieldSplitReport("panda-static-field-split-report", cl::init(false),
+                                            cl::desc("Report the globals split by StaticFieldSplitPass"));
+static cl::opt<unsigned> StaticFieldSplitMaxScalars(
+    "panda-static-field-split-max-scalars", cl::init(64),
+    cl::desc("Largest number of elements of a scalar field accessed only with constant indices that "
+             "StaticFieldSplitPass splits into one global per element"));
+
+namespace
+{
+   /// One step from an aggregate into one of its elements. The index of an array step is the sum of its addends: a
+   /// GEP whose first index moves a pointer to an array element adds that index to the one that reached the element.
+   struct Step
+   {
+      Type* container;
+      SmallVector<Value*, 2> addends;
+
+      bool isStruct() const
+      {
+         return container->isStructTy();
+      }
+
+      unsigned field() const
+      {
+         return static_cast<unsigned>(cast<ConstantInt>(addends.front())->getZExtValue());
+      }
+
+      Type* element() const
+      {
+         return isStruct() ? cast<StructType>(container)->getElementType(field()) :
+                             cast<ArrayType>(container)->getElementType();
+      }
+
+      /// The index when it is a constant, -1 otherwise.
+      int64_t constantIndex() const
+      {
+         int64_t sum = 0;
+         for(const auto addend : addends)
+         {
+            const auto C = dyn_cast<ConstantInt>(addend);
+            if(!C)
+            {
+               return -1;
+            }
+            sum += C->getSExtValue();
+         }
+         return sum;
+      }
+   };
+   using Position = SmallVector<Step, 8>;
+   /// The fields chosen along the first steps of a position: the field of a struct step, -1 for an array step.
+   using Slot = std::vector<int>;
+
+   Type* typeAt(Type* root, const Position& P, size_t n)
+   {
+      return n == 0 ? root : P[n - 1].element();
+   }
+
+   Slot slotOf(const Position& P, size_t n)
+   {
+      Slot slot;
+      for(size_t i = 0; i < n; ++i)
+      {
+         slot.push_back(P[i].isStruct() ? static_cast<int>(P[i].field()) : -1);
+      }
+      return slot;
+   }
+
+   bool containsStruct(Type* T)
+   {
+      if(T->isStructTy())
+      {
+         return true;
+      }
+      if(const auto AT = dyn_cast<ArrayType>(T))
+      {
+         return containsStruct(AT->getElementType());
+      }
+      return false;
+   }
+
+   /// The pointee of a typed pointer, null for an opaque pointer.
+   Type* pointeeType(Type* T)
+   {
+#if LLVM_VERSION_MAJOR >= 17
+      (void)T;
+      return nullptr;
+#else
+      const auto PT = dyn_cast<PointerType>(T);
+      if(!PT || PT->isOpaque())
+      {
+         return nullptr;
+      }
+#if LLVM_VERSION_MAJOR >= 15
+      return PT->getNonOpaquePointerElementType();
+#else
+      return PT->getElementType();
+#endif
+#endif
+   }
+
+   struct Access
+   {
+      Instruction* I;
+      Position position;
+      bool inbounds;
+      /// The steps of the position up to the object the access ends in, after the split.
+      size_t depth = 0;
+   };
+
+   /// The uses of one global, mapped onto positions of its type.
+   class GlobalUses
+   {
+      const DataLayout& DL;
+      Type* root;
+      IntegerType* index_type;
+
+    public:
+      std::vector<Access> accesses;
+      /// Positions read or written as a whole: nothing inside them is split.
+      std::set<Slot> whole;
+      /// The GEP and cast instructions derived from the global, parents first.
+      std::vector<Instruction*> chain;
+
+      GlobalUses(const DataLayout& _DL, Type* _root, IntegerType* _index_type)
+          : DL(_DL), root(_root), index_type(_index_type)
+      {
+      }
+
+      Type* rootType() const
+      {
+         return root;
+      }
+
+      IntegerType* indexType() const
+      {
+         return index_type;
+      }
+
+      /// Moves P down through zero-offset elements until it reaches an object of type target.
+      bool descendTo(Position& P, Type* target) const
+      {
+         for(;;)
+         {
+            const auto cur = typeAt(root, P, P.size());
+            if(cur == target)
+            {
+               return true;
+            }
+            if(const auto ST = dyn_cast<StructType>(cur))
+            {
+               if(ST->isOpaque() || ST->getNumElements() == 0)
+               {
+                  return false;
+               }
+               P.push_back(Step{ST, {ConstantInt::get(Type::getInt32Ty(ST->getContext()), 0)}});
+            }
+            else if(const auto AT = dyn_cast<ArrayType>(cur))
+            {
+               if(AT->getNumElements() == 0)
+               {
+                  return false;
+               }
+               P.push_back(Step{AT, {ConstantInt::get(index_type, 0)}});
+            }
+            else
+            {
+               return false;
+            }
+         }
+      }
+
+      /// Moves P down by a constant number of bytes, which must stay inside the object P is at.
+      bool descendByOffset(Position& P, uint64_t offset) const
+      {
+         while(offset)
+         {
+            const auto cur = typeAt(root, P, P.size());
+            if(const auto ST = dyn_cast<StructType>(cur))
+            {
+               if(ST->isOpaque())
+               {
+                  return false;
+               }
+               const auto SL = DL.getStructLayout(ST);
+               if(offset >= static_cast<uint64_t>(SL->getSizeInBytes()))
+               {
+                  return false;
+               }
+               const auto field = SL->getElementContainingOffset(offset);
+               offset -= static_cast<uint64_t>(SL->getElementOffset(field));
+               P.push_back(Step{ST, {ConstantInt::get(Type::getInt32Ty(ST->getContext()), field)}});
+            }
+            else if(const auto AT = dyn_cast<ArrayType>(cur))
+            {
+               const auto size = static_cast<uint64_t>(DL.getTypeAllocSize(AT->getElementType()));
+               if(size == 0 || offset / size >= AT->getNumElements())
+               {
+                  return false;
+               }
+               P.push_back(Step{AT, {ConstantInt::get(index_type, offset / size)}});
+               offset %= size;
+            }
+            else
+            {
+               return false;
+            }
+         }
+         return true;
+      }
+
+      /// Moves P to the position the GEP computes from it: through its typed indices when its source type is an
+      /// object at P, through its byte offset when it is constant.
+      bool applyGEP(const GEPOperator& GEP, Position& P) const
+      {
+         if(GEP.getNumIndices() == 0)
+         {
+            return true;
+         }
+         Position Q = P;
+         if(descendTo(Q, GEP.getSourceElementType()))
+         {
+            auto it = GEP.idx_begin();
+            bool ok = true;
+            if(const auto first = dyn_cast<ConstantInt>(*it); !first || !first->isZero())
+            {
+               // Pointer arithmetic over the elements of the array that holds the object.
+               ok = !Q.empty() && !Q.back().isStruct() && Q.back().element() == GEP.getSourceElementType();
+               if(ok)
+               {
+                  Q.back().addends.push_back(*it);
+               }
+            }
+            auto cur = GEP.getSourceElementType();
+            for(++it; ok && it != GEP.idx_end(); ++it)
+            {
+               if(const auto ST = dyn_cast<StructType>(cur))
+               {
+                  const auto CI = dyn_cast<ConstantInt>(*it);
+                  ok = CI != nullptr;
+                  if(ok)
+                  {
+                     Q.push_back(Step{ST, {CI}});
+                     cur = ST->getElementType(static_cast<unsigned>(CI->getZExtValue()));
+                  }
+               }
+               else if(const auto AT = dyn_cast<ArrayType>(cur); AT && AT->getNumElements() != 0)
+               {
+                  Q.push_back(Step{AT, {*it}});
+                  cur = AT->getElementType();
+               }
+               else
+               {
+                  ok = false;
+               }
+            }
+            if(ok)
+            {
+               P = Q;
+               return true;
+            }
+         }
+         APInt offset(DL.getIndexTypeSizeInBits(GEP.getType()), 0);
+         if(!GEP.accumulateConstantOffset(DL, offset) || offset.isNegative())
+         {
+            return false;
+         }
+         Q = P;
+         if(!descendByOffset(Q, offset.getZExtValue()))
+         {
+            return false;
+         }
+         P = Q;
+         return true;
+      }
+
+      bool addAccess(Instruction& I, Type* type, const Position& P, bool inbounds)
+      {
+         Position Q = P;
+         if(!descendTo(Q, type))
+         {
+            return false;
+         }
+         whole.insert(slotOf(Q, Q.size()));
+         accesses.push_back(Access{&I, Q, inbounds});
+         return true;
+      }
+
+      /// Maps every use of V, at position P, onto the type of the global. False when one of them is not a load, a
+      /// store, a GEP or a pointer cast, or cannot be mapped.
+      bool visit(Value& V, const Position& P, bool inbounds)
+      {
+         for(auto& U : V.uses())
+         {
+            const auto user = U.getUser();
+            if(const auto LI = dyn_cast<LoadInst>(user))
+            {
+               if(!LI->isSimple() || !addAccess(*LI, LI->getType(), P, inbounds))
+               {
+                  return false;
+               }
+            }
+            else if(const auto SI = dyn_cast<StoreInst>(user))
+            {
+               if(!SI->isSimple() || U.getOperandNo() != SI->getPointerOperandIndex() ||
+                  !addAccess(*SI, SI->getValueOperand()->getType(), P, inbounds))
+               {
+                  return false;
+               }
+            }
+            else if(const auto GEP = dyn_cast<GEPOperator>(user))
+            {
+               Position Q = P;
+               if(GEP->getPointerOperand() != &V || !applyGEP(*GEP, Q))
+               {
+                  return false;
+               }
+               if(const auto I = dyn_cast<Instruction>(user))
+               {
+                  chain.push_back(I);
+               }
+               if(!visit(*user, Q, inbounds && GEP->isInBounds()))
+               {
+                  return false;
+               }
+            }
+            else if(isa<BitCastOperator>(user))
+            {
+               // A cast between opaque pointers does not move the position; one between typed pointers moves it to
+               // the object of the new pointee type at the same address.
+               const auto pointee = pointeeType(user->getType());
+               Position Q = P;
+               if(!user->getType()->isPointerTy() || (pointee && !descendTo(Q, pointee)) ||
+                  (!pointee && pointeeType(V.getType())))
+               {
+                  return false;
+               }
+               if(const auto I = dyn_cast<Instruction>(user))
+               {
+                  chain.push_back(I);
+               }
+               if(!visit(*user, Q, inbounds))
+               {
+                  return false;
+               }
+            }
+            else
+            {
+               return false;
+            }
+         }
+         return true;
+      }
+
+      /// The number of steps of P up to the object it ends in once the global is split: the first position, from the
+      /// root, that is accessed as a whole or holds no struct to split.
+      size_t leafDepth(const Position& P) const
+      {
+         for(size_t i = 0; i < P.size(); ++i)
+         {
+            if(whole.count(slotOf(P, i)) || !containsStruct(typeAt(root, P, i)))
+            {
+               return i;
+            }
+         }
+         return P.size();
+      }
+   };
+
+   /// One object of the split global: a field with the array dimensions above it, or one element of a scalar field.
+   struct Piece
+   {
+      Slot slot;
+      std::vector<int64_t> element;
+      bool operator<(const Piece& other) const
+      {
+         return slot != other.slot ? slot < other.slot : element < other.element;
+      }
+   };
+
+   /// The array dimensions of the steps of P before depth around the type of the object at depth.
+   Type* pieceType(Type* root, const Position& P, size_t depth, bool scalar)
+   {
+      auto T = typeAt(root, P, depth);
+      if(scalar)
+      {
+         return T;
+      }
+      for(size_t i = depth; i-- > 0;)
+      {
+         if(!P[i].isStruct())
+         {
+            T = ArrayType::get(T, cast<ArrayType>(P[i].container)->getNumElements());
+         }
+      }
+      return T;
+   }
+
+   /// The initial value of a piece, from the initializer of the global; null when it cannot be read.
+   Constant* pieceInit(Constant* C, Type* T, const Slot& slot, size_t i, const std::vector<int64_t>& element, size_t e)
+   {
+      if(!C)
+      {
+         return nullptr;
+      }
+      if(i == slot.size())
+      {
+         return C;
+      }
+      if(slot[i] >= 0)
+      {
+         const auto ST = cast<StructType>(T);
+         return pieceInit(C->getAggregateElement(static_cast<unsigned>(slot[i])),
+                          ST->getElementType(static_cast<unsigned>(slot[i])), slot, i + 1, element, e);
+      }
+      const auto AT = cast<ArrayType>(T);
+      if(AT->getNumElements() == 0)
+      {
+         return nullptr;
+      }
+      if(e < element.size())
+      {
+         return pieceInit(C->getAggregateElement(static_cast<unsigned>(element[e])), AT->getElementType(), slot, i + 1,
+                          element, e + 1);
+      }
+      std::vector<Constant*> elements;
+      Type* element_type = nullptr;
+      for(uint64_t k = 0; k < AT->getNumElements(); ++k)
+      {
+         const auto init =
+             pieceInit(C->getAggregateElement(static_cast<unsigned>(k)), AT->getElementType(), slot, i + 1, element, e);
+         if(!init)
+         {
+            return nullptr;
+         }
+         element_type = init->getType();
+         elements.push_back(init);
+      }
+      return ConstantArray::get(ArrayType::get(element_type, AT->getNumElements()), elements);
+   }
+
+   Value* materializeIndex(const Step& step, IRBuilder<>& B, IntegerType* index_type)
+   {
+      if(step.isStruct())
+      {
+         return ConstantInt::get(Type::getInt32Ty(step.container->getContext()), step.field());
+      }
+      const auto C = step.constantIndex();
+      if(C >= 0)
+      {
+         return ConstantInt::get(index_type, static_cast<uint64_t>(C));
+      }
+      if(step.addends.size() == 1)
+      {
+         return step.addends.front();
+      }
+      unsigned width = 0;
+      for(const auto addend : step.addends)
+      {
+         width = std::max(width, addend->getType()->getIntegerBitWidth());
+      }
+      const auto T = B.getIntNTy(width);
+      Value* sum = nullptr;
+      for(const auto addend : step.addends)
+      {
+         const auto value = B.CreateSExtOrTrunc(addend, T);
+         sum = sum ? B.CreateAdd(sum, value) : value;
+      }
+      return sum;
+   }
+
+   MaybeAlign accessAlignment(const Instruction& I)
+   {
+      if(const auto LI = dyn_cast<LoadInst>(&I))
+      {
+         return LI->getAlign();
+      }
+      return cast<StoreInst>(I).getAlign();
+   }
+
+   std::string pieceName(const GlobalVariable& G, const Piece& piece)
+   {
+      std::string name = G.getName().str() + ".f";
+      bool first = true;
+      for(const auto field : piece.slot)
+      {
+         if(field >= 0)
+         {
+            name += (first ? "" : "_") + std::to_string(field);
+            first = false;
+         }
+      }
+      for(const auto index : piece.element)
+      {
+         name += "." + std::to_string(index);
+      }
+      return name;
+   }
+
+   bool candidate(const GlobalVariable& G)
+   {
+      return G.hasLocalLinkage() && !G.isThreadLocal() && !G.isExternallyInitialized() && !G.hasSection() &&
+             G.hasInitializer() && G.getName().substr(0, 5) != "llvm." && containsStruct(G.getValueType());
+   }
+
+   bool splitGlobal(GlobalVariable& G)
+   {
+      auto& M = *G.getParent();
+      const auto& DL = M.getDataLayout();
+      G.removeDeadConstantUsers();
+      GlobalUses uses(DL, G.getValueType(), cast<IntegerType>(DL.getIndexType(G.getType())));
+      if(!uses.visit(G, Position(), true) || uses.accesses.empty())
+      {
+         return false;
+      }
+      const auto root = uses.rootType();
+
+      // The pieces: one per field slot, and one per element for the scalar fields accessed with constant indices.
+      std::map<Slot, bool> scalar_slot;
+      for(auto& access : uses.accesses)
+      {
+         access.depth = uses.leafDepth(access.position);
+         const auto slot = slotOf(access.position, access.depth);
+         const auto T = typeAt(root, access.position, access.depth);
+         bool scalar =
+             (T->isIntegerTy() || T->isFloatingPointTy() || T->isPointerTy()) && access.depth == access.position.size();
+         uint64_t elements = 1;
+         for(size_t i = 0; scalar && i < access.depth; ++i)
+         {
+            const auto& step = access.position[i];
+            if(!step.isStruct())
+            {
+               const auto n = cast<ArrayType>(step.container)->getNumElements();
+               const auto index = step.constantIndex();
+               elements *= n;
+               scalar = index >= 0 && static_cast<uint64_t>(index) < n && elements <= StaticFieldSplitMaxScalars;
+            }
+         }
+         const auto it = scalar_slot.find(slot);
+         scalar_slot[slot] = it == scalar_slot.end() ? scalar : it->second && scalar;
+      }
+      std::map<Piece, std::vector<Access*>> pieces;
+      for(auto& access : uses.accesses)
+      {
+         Piece piece{slotOf(access.position, access.depth), {}};
+         if(scalar_slot.at(piece.slot))
+         {
+            for(size_t i = 0; i < access.depth; ++i)
+            {
+               if(!access.position[i].isStruct())
+               {
+                  piece.element.push_back(access.position[i].constantIndex());
+               }
+            }
+         }
+         pieces[piece].push_back(&access);
+      }
+      // Only a split of a struct is worth it: the arrays without structs are left to the array partitioning.
+      if(scalar_slot.size() < 2)
+      {
+         return false;
+      }
+
+      // Every initial value first: nothing changes when one of them cannot be read.
+      std::map<Piece, Constant*> inits;
+      for(const auto& [piece, accesses] : pieces)
+      {
+         const auto& P = accesses.front()->position;
+         const auto depth = accesses.front()->depth;
+         const auto T = pieceType(root, P, depth, !piece.element.empty() || scalar_slot.at(piece.slot));
+         auto init = G.getInitializer();
+         Constant* value = nullptr;
+         if(init->isNullValue())
+         {
+            value = Constant::getNullValue(T);
+         }
+         else if(isa<UndefValue>(init))
+         {
+            value = UndefValue::get(T);
+         }
+         else
+         {
+            value = pieceInit(init, root, piece.slot, 0, piece.element, 0);
+         }
+         if(!value || value->getType() != T)
+         {
+            return false;
+         }
+         inits[piece] = value;
+      }
+
+      for(auto& [piece, accesses] : pieces)
+      {
+         const auto init = inits.at(piece);
+         auto alignment = G.getAlign().valueOrOne();
+         for(const auto access : accesses)
+         {
+            alignment = std::max(alignment, accessAlignment(*access->I).valueOrOne());
+         }
+         const auto NG = new GlobalVariable(M, init->getType(), G.isConstant(), G.getLinkage(), init,
+                                            pieceName(G, piece), &G, G.getThreadLocalMode(), G.getAddressSpace());
+         NG->setUnnamedAddr(G.getUnnamedAddr());
+         NG->setAlignment(alignment);
+         const auto scalar = scalar_slot.at(piece.slot);
+         for(const auto access : accesses)
+         {
+            Value* pointer = NG;
+            if(!scalar)
+            {
+               IRBuilder<> B(access->I);
+               SmallVector<Value*, 8> indices{ConstantInt::get(uses.indexType(), 0)};
+               for(size_t i = 0; i < access->position.size(); ++i)
+               {
+                  const auto& step = access->position[i];
+                  if(i >= access->depth || !step.isStruct())
+                  {
+                     indices.push_back(materializeIndex(step, B, uses.indexType()));
+                  }
+               }
+               if(indices.size() > 1)
+               {
+                  pointer = access->inbounds ? B.CreateInBoundsGEP(NG->getValueType(), NG, indices) :
+                                               B.CreateGEP(NG->getValueType(), NG, indices);
+               }
+            }
+            const auto operand =
+                isa<LoadInst>(access->I) ? LoadInst::getPointerOperandIndex() : StoreInst::getPointerOperandIndex();
+            access->I->setOperand(operand, pointer);
+         }
+         if(StaticFieldSplitReport)
+         {
+            errs() << "static-field-split: " << G.getName() << " -> " << NG->getName() << " : " << *NG->getValueType()
+                   << ", " << accesses.size() << " accesses\n";
+         }
+      }
+      for(auto it = uses.chain.rbegin(); it != uses.chain.rend(); ++it)
+      {
+         if((*it)->use_empty())
+         {
+            (*it)->eraseFromParent();
+         }
+      }
+      G.removeDeadConstantUsers();
+      if(G.use_empty())
+      {
+         G.eraseFromParent();
+      }
+      else
+      {
+         errs() << "static-field-split: " << G.getName() << " keeps " << G.getNumUses() << " uses after the split\n";
+      }
+      return true;
+   }
+} // namespace
+
+PreservedAnalyses StaticFieldSplitPass::run(Module& M, ModuleAnalysisManager&)
+{
+   if(!StaticFieldSplit)
+   {
+      return PreservedAnalyses::all();
+   }
+   std::vector<GlobalVariable*> globals;
+   for(auto& G : M.globals())
+   {
+      if(candidate(G))
+      {
+         globals.push_back(&G);
+      }
+   }
+   bool changed = false;
+   for(const auto G : globals)
+   {
+      changed |= splitGlobal(*G);
+   }
+   return changed ? PreservedAnalyses::none() : PreservedAnalyses::all();
+}
+#endif
