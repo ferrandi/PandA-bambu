@@ -20,7 +20,7 @@
  */
 /**
  * @file StaticStatePromotionPass.cpp
- * @brief Promotion to registers of the internal static scalars accessed in an innermost loop.
+ * @brief Promotion to registers of the internal static scalars accessed in a loop nest.
  *
  * @author Fabrizio Ferrandi <fabrizio.ferrandi@polimi.it>
  *
@@ -51,7 +51,7 @@
 using namespace llvm;
 
 static cl::opt<bool> StaticStatePromotion("panda-static-state-promotion", cl::init(true),
-                                          cl::desc("Promote the internal static scalars of innermost loops to "
+                                          cl::desc("Promote the internal static scalars of loop nests to "
                                                    "registers (StaticStatePromotionPass)"));
 static cl::opt<bool> StaticStateReport("panda-static-state-report", cl::init(false),
                                        cl::desc("Report the statics promoted by StaticStatePromotionPass"));
@@ -265,9 +265,10 @@ namespace
              CB.onlyAccessesInaccessibleMemOrArgMem();
    }
 
+   /// A loop, with the loops nested in it, across which a static can be carried in registers.
    bool isPromotableLoop(const Loop& L, bool one_instance)
    {
-      if(!L.isInnermost() || !L.getLoopPreheader() || !L.hasDedicatedExits())
+      if(!L.getLoopPreheader() || !L.hasDedicatedExits())
       {
          return false;
       }
@@ -419,9 +420,8 @@ namespace
       cfg_changed |= promoter.split_exits;
       if(StaticStateReport)
       {
-         errs() << "static-state-promotion: " << G.getName() << " in " << preheader->getParent()->getName()
-                << ", loop " << L.getHeader()->getName() << ": " << in_loop.size() << " accesses, " << exits.size()
-                << " exits\n";
+         errs() << "static-state-promotion: " << G.getName() << " in " << preheader->getParent()->getName() << ", loop "
+                << L.getHeader()->getName() << ": " << in_loop.size() << " accesses, " << exits.size() << " exits\n";
       }
       return true;
    }
@@ -442,12 +442,25 @@ PreservedAnalyses StaticStatePromotionPass::run(Function& F, FunctionAnalysisMan
    const auto one_instance = runsAsOneInstance(F, partial_module);
    bool changed = false;
    bool cfg_changed = false;
-   for(const auto L : LI.getLoopsInPreorder())
+   // The outermost loops of each nest that qualify: a static is loaded before the whole nest and stored back after it,
+   // so no store is left between the loops of the nest (it would keep the nest from being flattened), and a static
+   // accessed only in an inner loop is still carried across all the iterations of the nest.
+   SmallVector<Loop*, 8> worklist(LI.begin(), LI.end());
+   SmallVector<Loop*, 8> nests;
+   while(!worklist.empty())
    {
-      if(!isPromotableLoop(*L, one_instance))
+      const auto L = worklist.pop_back_val();
+      if(isPromotableLoop(*L, one_instance))
       {
-         continue;
+         nests.push_back(L);
       }
+      else
+      {
+         worklist.append(L->begin(), L->end());
+      }
+   }
+   for(const auto L : nests)
+   {
       for(auto& [G, info] : candidates)
       {
          if(info.type && promoteInLoop(*L, *G, info, LI, cfg_changed))

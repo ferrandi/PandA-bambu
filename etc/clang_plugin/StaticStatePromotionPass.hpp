@@ -20,7 +20,7 @@
  */
 /**
  * @file StaticStatePromotionPass.hpp
- * @brief Promotion to registers of the internal static scalars accessed in an innermost loop.
+ * @brief Promotion to registers of the internal static scalars accessed in a loop nest.
  *
  * @author Fabrizio Ferrandi <fabrizio.ferrandi@polimi.it>
  *
@@ -45,7 +45,7 @@ namespace llvm
    /// LICM's scalar promotion does not apply: the stores are conditional, and LICM promotes a conditional store
    /// only for an object no other thread can see, never for a global.
    ///
-   /// This pass promotes such a static across an innermost loop: it is loaded once in the preheader, carried from one
+   /// This pass promotes such a static across a loop nest: it is loaded once in the preheader, carried from one
    /// iteration to the next in registers (the SSA updater adds the phis, so the value of an iteration that skips a
    /// store is the one it had, as G = c ? v : G), and stored back on the exits reached after a store: a flag carried
    /// the same way says whether the path stored, and an exit that may be reached either way gets a conditional
@@ -62,17 +62,20 @@ namespace llvm
    ///   array partitioned by CSROA keeps the element in singleton wrappers ([1 x %class.ac_fixed]), and the window of a
    ///   line buffer (kernel_data in hls4ml) is such a set of banks, shifted at every pixel;
    /// - the loop stores it at least once.
-   /// A loop qualifies when it is innermost, in simplified form (preheader and dedicated exits), has no fence and no
-   /// atomic instruction, and every call in it can only access argument or inaccessible memory, or no memory at all,
-   /// and does not unwind: the channel seams (memory(argmem: ...)) and the intrinsics. Such a call cannot reach a
-   /// global whose address is never taken, and the loop is left only through its exits. A call must also be nosync,
-   /// since a lock only touches its argument, except the intrinsics that copy or mark memory and, when the function
-   /// runs as one instance, the channel seams: the other end of a channel is then another process, which cannot access
-   /// a static used only by this function. The function runs as one instance when it has no caller in the module (the
-   /// top function), or one call site in a function that runs as one instance, and its address is never taken: two
-   /// call sites may be two concurrent processes of a dataflow region, which would share the static and could
-   /// synchronize through a channel. The array partitioning requests (__bambu_csroa_partition__) are markers, not
-   /// executed.
+   /// The loop is the outermost one of its nest that qualifies, so that the static is stored back once, after the
+   /// whole nest, and not at the end of every iteration of an outer loop: such stores between the loops would keep
+   /// the nest from being flattened (the pixel loop of a line buffer inside the loop over the rows).
+   /// A loop qualifies when it is in simplified form (preheader and dedicated exits), has no fence and no atomic
+   /// instruction, in its nested loops too, and every call in it can only access argument or inaccessible memory, or
+   /// no memory at all, and does not unwind: the channel seams (memory(argmem: ...)) and the intrinsics. Such a call
+   /// cannot reach a global whose address is never taken, and the loop is left only through its exits. A call must
+   /// also be nosync, since a lock only touches its argument, except the intrinsics that copy or mark memory and, when
+   /// the function runs as one instance, the channel seams: the other end of a channel is then another process, which
+   /// cannot access a static used only by this function. The function runs as one instance when it has no caller in
+   /// the module (the top function), or one call site in a function that runs as one instance, and its address is
+   /// never taken: two call sites may be two concurrent processes of a dataflow region, which would share the static
+   /// and could synchronize through a channel. The array partitioning requests (__bambu_csroa_partition__) are
+   /// markers, not executed.
    struct StaticStatePromotionPass : public PassInfoMixin<StaticStatePromotionPass>
    {
       /// partial_module: the module is linked with other files afterwards, which may call its functions.
