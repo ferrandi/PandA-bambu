@@ -240,6 +240,7 @@ function(_panda_add_clang_plugins ver)
       "${_src_base}/loopUnrollArrPartPass.cpp"
       "${_src_base}/ScalarizeArrayOfFifo.cpp"
       "${_src_base}/ScalarizeSingletonBanks.cpp"
+      "${_src_base}/StaticFieldSplitPass.cpp"
       "${_src_base}/StaticStatePromotionPass.cpp"
       "${_src_base}/canonicalizeHLSStreamGEPPass.cpp"
       "${_src_base}/PointerIVToIndexPass.cpp"
