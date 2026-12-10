@@ -37,6 +37,7 @@
 #include "llvm/IR/IRBuilder.h"
 #include "llvm/IR/Instructions.h"
 #include "llvm/IR/Operator.h"
+#include "llvm/Support/Alignment.h"
 #include "llvm/Support/CommandLine.h"
 #include "llvm/Support/raw_ostream.h"
 
@@ -97,6 +98,27 @@ namespace
             sum += C->getSExtValue();
          }
          return sum;
+      }
+
+      /// False when the index of an array step is a constant outside the array: the access would reach another
+      /// element or field of the global, which the split would move.
+      bool inRange() const
+      {
+         if(isStruct())
+         {
+            return true;
+         }
+         int64_t sum = 0;
+         for(const auto addend : addends)
+         {
+            const auto C = dyn_cast<ConstantInt>(addend);
+            if(!C)
+            {
+               return true;
+            }
+            sum += C->getSExtValue();
+         }
+         return sum >= 0 && static_cast<uint64_t>(sum) < cast<ArrayType>(container)->getNumElements();
       }
    };
    using Position = SmallVector<Step, 8>;
@@ -261,66 +283,74 @@ namespace
          return true;
       }
 
-      /// Moves P to the position the GEP computes from it: through its typed indices when its source type is an
-      /// object at P, through its byte offset when it is constant.
+      /// Moves P to the position the GEP computes from it. A constant offset is mapped through the layout, from the
+      /// object at P: the i8 GEPs of LLVM 19 are byte offsets, whatever object their source type happens to match. A
+      /// GEP with variable indices is followed through its typed indices from the object of its source type; its
+      /// first index may move the pointer over the elements of the array that holds that object, within the array.
       bool applyGEP(const GEPOperator& GEP, Position& P) const
       {
          if(GEP.getNumIndices() == 0)
          {
             return true;
          }
-         Position Q = P;
-         if(descendTo(Q, GEP.getSourceElementType()))
+         const auto SE = GEP.getSourceElementType();
+         APInt offset(DL.getIndexTypeSizeInBits(GEP.getType()), 0);
+         const auto constant = GEP.accumulateConstantOffset(DL, offset);
+         if(constant && !offset.isNegative())
          {
-            auto it = GEP.idx_begin();
-            bool ok = true;
-            if(const auto first = dyn_cast<ConstantInt>(*it); !first || !first->isZero())
-            {
-               // Pointer arithmetic over the elements of the array that holds the object.
-               ok = !Q.empty() && !Q.back().isStruct() && Q.back().element() == GEP.getSourceElementType();
-               if(ok)
-               {
-                  Q.back().addends.push_back(*it);
-               }
-            }
-            auto cur = GEP.getSourceElementType();
-            for(++it; ok && it != GEP.idx_end(); ++it)
-            {
-               if(const auto ST = dyn_cast<StructType>(cur))
-               {
-                  const auto CI = dyn_cast<ConstantInt>(*it);
-                  ok = CI != nullptr;
-                  if(ok)
-                  {
-                     Q.push_back(Step{ST, {CI}});
-                     cur = ST->getElementType(static_cast<unsigned>(CI->getZExtValue()));
-                  }
-               }
-               else if(const auto AT = dyn_cast<ArrayType>(cur); AT && AT->getNumElements() != 0)
-               {
-                  Q.push_back(Step{AT, {*it}});
-                  cur = AT->getElementType();
-               }
-               else
-               {
-                  ok = false;
-               }
-            }
-            if(ok)
+            Position Q = P;
+            if(descendByOffset(Q, offset.getZExtValue()))
             {
                P = Q;
                return true;
             }
          }
-         APInt offset(DL.getIndexTypeSizeInBits(GEP.getType()), 0);
-         if(!GEP.accumulateConstantOffset(DL, offset) || offset.isNegative())
+         Position Q = P;
+         if(!descendTo(Q, SE))
          {
             return false;
          }
-         Q = P;
-         if(!descendByOffset(Q, offset.getZExtValue()))
+         auto it = GEP.idx_begin();
+         if(const auto first = dyn_cast<ConstantInt>(*it); !first || !first->isZero())
          {
-            return false;
+            // Pointer arithmetic over the elements of the array that holds the object. A variable byte offset is
+            // generic address arithmetic, not an index into an array of bytes.
+            if(Q.empty() || Q.back().isStruct() || Q.back().element() != SE || (!first && SE->isIntegerTy(8)))
+            {
+               return false;
+            }
+            Q.back().addends.push_back(*it);
+            if(!Q.back().inRange())
+            {
+               return false;
+            }
+         }
+         auto cur = SE;
+         for(++it; it != GEP.idx_end(); ++it)
+         {
+            if(const auto ST = dyn_cast<StructType>(cur))
+            {
+               const auto CI = dyn_cast<ConstantInt>(*it);
+               if(!CI)
+               {
+                  return false;
+               }
+               Q.push_back(Step{ST, {CI}});
+               cur = ST->getElementType(static_cast<unsigned>(CI->getZExtValue()));
+            }
+            else if(const auto AT = dyn_cast<ArrayType>(cur); AT && AT->getNumElements() != 0)
+            {
+               Q.push_back(Step{AT, {*it}});
+               if(!Q.back().inRange())
+               {
+                  return false;
+               }
+               cur = AT->getElementType();
+            }
+            else
+            {
+               return false;
+            }
          }
          P = Q;
          return true;
@@ -506,28 +536,58 @@ namespace
       {
          return step.addends.front();
       }
-      unsigned width = 0;
-      for(const auto addend : step.addends)
-      {
-         width = std::max(width, addend->getType()->getIntegerBitWidth());
-      }
-      const auto T = B.getIntNTy(width);
+      // A GEP sign-extends or truncates each index to the index width of the pointer before adding it.
       Value* sum = nullptr;
       for(const auto addend : step.addends)
       {
-         const auto value = B.CreateSExtOrTrunc(addend, T);
+         const auto value = B.CreateSExtOrTrunc(addend, index_type);
          sum = sum ? B.CreateAdd(sum, value) : value;
       }
       return sum;
    }
 
-   MaybeAlign accessAlignment(const Instruction& I)
+   /// The alignment the address of an access is known to have in the piece: the alignment of the piece, reduced by
+   /// the constant offset and by the stride of every variable index.
+   Align provenAlignment(const DataLayout& DL, const GlobalVariable& NG, ArrayRef<Value*> indices)
+   {
+      auto alignment = NG.getAlign().valueOrOne();
+      uint64_t offset = 0;
+      Type* T = NG.getValueType();
+      for(size_t i = 1; i < indices.size(); ++i)
+      {
+         if(const auto ST = dyn_cast<StructType>(T))
+         {
+            const auto field = static_cast<unsigned>(cast<ConstantInt>(indices[i])->getZExtValue());
+            offset += static_cast<uint64_t>(DL.getStructLayout(ST)->getElementOffset(field));
+            T = ST->getElementType(field);
+            continue;
+         }
+         const auto element = cast<ArrayType>(T)->getElementType();
+         const auto stride = static_cast<uint64_t>(DL.getTypeAllocSize(element));
+         if(const auto C = dyn_cast<ConstantInt>(indices[i]))
+         {
+            offset += C->getZExtValue() * stride;
+         }
+         else if(stride)
+         {
+            alignment = commonAlignment(alignment, stride);
+         }
+         T = element;
+      }
+      return commonAlignment(alignment, offset);
+   }
+
+   void setAccessAlignment(Instruction& I, Align alignment)
    {
       if(const auto LI = dyn_cast<LoadInst>(&I))
       {
-         return LI->getAlign();
+         LI->setAlignment(std::min(LI->getAlign(), alignment));
       }
-      return cast<StoreInst>(I).getAlign();
+      else
+      {
+         const auto SI = cast<StoreInst>(&I);
+         SI->setAlignment(std::min(SI->getAlign(), alignment));
+      }
    }
 
    std::string pieceName(const GlobalVariable& G, const Piece& piece)
@@ -644,11 +704,8 @@ namespace
       for(auto& [piece, accesses] : pieces)
       {
          const auto init = inits.at(piece);
-         auto alignment = G.getAlign().valueOrOne();
-         for(const auto access : accesses)
-         {
-            alignment = std::max(alignment, accessAlignment(*access->I).valueOrOne());
-         }
+         // The accesses keep their alignment only as far as the new layout guarantees it.
+         const auto alignment = std::max(G.getAlign().valueOrOne(), DL.getABITypeAlign(init->getType()));
          const auto NG = new GlobalVariable(M, init->getType(), G.isConstant(), G.getLinkage(), init,
                                             pieceName(G, piece), &G, G.getThreadLocalMode(), G.getAddressSpace());
          NG->setUnnamedAddr(G.getUnnamedAddr());
@@ -657,6 +714,7 @@ namespace
          for(const auto access : accesses)
          {
             Value* pointer = NG;
+            auto proven = NG->getAlign().valueOrOne();
             if(!scalar)
             {
                IRBuilder<> B(access->I);
@@ -674,7 +732,9 @@ namespace
                   pointer = access->inbounds ? B.CreateInBoundsGEP(NG->getValueType(), NG, indices) :
                                                B.CreateGEP(NG->getValueType(), NG, indices);
                }
+               proven = provenAlignment(DL, *NG, indices);
             }
+            setAccessAlignment(*access->I, proven);
             const auto operand =
                 isa<LoadInst>(access->I) ? LoadInst::getPointerOperandIndex() : StoreInst::getPointerOperandIndex();
             access->I->setOperand(operand, pointer);
