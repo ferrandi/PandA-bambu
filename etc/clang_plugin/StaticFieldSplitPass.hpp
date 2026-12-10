@@ -1,0 +1,73 @@
+/*
+ *
+ *        _/_/_/    _/_/   _/    _/ _/_/_/    _/_/
+ *       _/   _/ _/    _/ _/_/  _/ _/   _/ _/    _/
+ *      _/_/_/  _/_/_/_/ _/  _/_/ _/   _/ _/_/_/_/
+ *     _/      _/    _/ _/    _/ _/   _/ _/    _/
+ *    _/      _/    _/ _/    _/ _/_/_/  _/    _/
+ *
+ *  ***********************************************
+ *                   PandA Project
+ *   URL: https://github.com/ferrandi/PandA-bambu
+ *            Politecnico di Milano - DEIB
+ *             System Architectures Group
+ *  ***********************************************
+ *   Copyright (C) 2026 Politecnico di Milano
+ *
+ * Part of the PandA Project, under the Apache License v2.0 with LLVM Exceptions.
+ * SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+ *
+ */
+/**
+ * @file StaticFieldSplitPass.hpp
+ * @brief Split of the internal aggregates of structs into one object per field.
+ *
+ * @author Fabrizio Ferrandi <fabrizio.ferrandi@polimi.it>
+ *
+ */
+#ifndef BAMBU_STATIC_FIELD_SPLIT_PASS_HPP
+#define BAMBU_STATIC_FIELD_SPLIT_PASS_HPP
+
+#include "llvm/Config/llvm-config.h"
+
+#if LLVM_VERSION_MAJOR >= 13
+#include "llvm/IR/Module.h"
+#include "llvm/IR/PassManager.h"
+
+namespace llvm
+{
+   /// An internal global that holds structs is one memory for bambu, whatever field an access reaches. A circular
+   /// buffer { T data[N]; unsigned ptr; } (the ap_shift_reg of the hls4ml line buffers) then puts its head index in
+   /// the memory of its data: every shift loads and stores both in one memory, which bounds the initiation interval
+   /// of the loop that shifts it to the number of accesses over the number of ports, and the head index, which is a
+   /// scalar recurrence, stays in memory instead of a register. The same holds for any array of records whose
+   /// fields are accessed separately (s[i].x, s[j].v): one memory, one set of ports, for independent data.
+   ///
+   /// This pass replaces such a global with one global per field ("struct of arrays"): a field keeps the array
+   /// dimensions of the structs that contain it, so s[i].f becomes s.f[i] and [M x { [N x T], i32 }] becomes
+   /// [M x [N x T]] and [M x i32]. A field that is a scalar and is only accessed with constant indices (the head
+   /// index of an array of line buffers once the loops over them are unrolled) is also split into one global per
+   /// element, up to panda-static-field-split-max-scalars elements, so that StaticStatePromotionPass can carry it in
+   /// a register. A field never accessed is dropped.
+   ///
+   /// A struct is split only when no access reads or writes it as a whole: a struct loaded or stored whole (and so
+   /// everything inside it) stays one object. The global is split only when this gives at least two objects.
+   ///
+   /// A global qualifies when it has local linkage, is not thread-local, not externally initialized, has no section,
+   /// and its address never escapes: every user, through GEPs and pointer casts, is a simple (non-volatile,
+   /// non-atomic) load or store of one position of the aggregate. A call, a phi, a select, a comparison or a store of
+   /// the address, an access that straddles two fields, or a GEP that cannot be mapped onto the type of the global
+   /// leaves the global alone. GEPs with constant offsets are mapped through the data layout, so the byte offsets of
+   /// opaque pointers are accepted as well as the typed indices.
+   ///
+   /// Like the array partitioning of CSROA, the pass relies on the source-level rule that an index into an array
+   /// stays in that array (C and C++ make any other access undefined): a variable index into the array of one field
+   /// never reaches another field.
+   struct StaticFieldSplitPass : public PassInfoMixin<StaticFieldSplitPass>
+   {
+      PreservedAnalyses run(Module& M, ModuleAnalysisManager& AM);
+   };
+} // namespace llvm
+#endif
+
+#endif
