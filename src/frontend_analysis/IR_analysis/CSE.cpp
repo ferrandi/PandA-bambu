@@ -63,6 +63,30 @@
 
 namespace
 {
+   /// The address select created when two accesses are merged points to what either of the two addresses points to.
+   /// A new SSA has no point-to set: without one, memory allocation could not bind the merged access to the memory of
+   /// its base variable and would send it to the bus, which does not reach private memories.
+   void SetMergedPointToSet(const ir_nodeRef& merged_ptr, const ir_nodeConstRef& ptr_a, const ir_nodeConstRef& ptr_b)
+   {
+      const auto& pts_a = ir_helper::GetPointToSet(ptr_a);
+      const auto& pts_b = ir_helper::GetPointToSet(ptr_b);
+      if(!pts_a.is_fully_resolved() || !pts_b.is_fully_resolved())
+      {
+         return;
+      }
+      auto merged_ssa = GetPointerS<ssa_node>(merged_ptr);
+      merged_ssa->use_set = pts_a;
+      merged_ssa->use_set.null |= pts_b.null;
+      for(const auto& var : pts_b.variables)
+      {
+         if(std::find_if(merged_ssa->use_set.variables.begin(), merged_ssa->use_set.variables.end(),
+                         [&](const ir_nodeRef& v) { return v->index == var->index; }) ==
+            merged_ssa->use_set.variables.end())
+         {
+            merged_ssa->use_set.Add(var);
+         }
+      }
+   }
    class predicate_klut_builder
    {
     public:
@@ -887,6 +911,7 @@ DesignFlowStep_Status CSE::InternalExec()
                                                                  select_ptr_expr, function_id, BUILTIN_LOCINFO);
             B->PushBefore(select_ptr_stmt, ref_access.stmt, AppM);
             const auto merged_ptr = GetPointerS<const assign_stmt>(select_ptr_stmt)->op0;
+            SetMergedPointToSet(merged_ptr, ref_ptr, dead_ptr);
             if(schedule)
             {
                schedule->UpdateTime(select_ptr_stmt->index, true);
@@ -988,6 +1013,7 @@ DesignFlowStep_Status CSE::InternalExec()
                                                                  select_ptr_expr, function_id, BUILTIN_LOCINFO);
             B->PushBefore(select_ptr_stmt, ref_access.stmt, AppM);
             const auto merged_ptr = GetPointerS<const assign_stmt>(select_ptr_stmt)->op0;
+            SetMergedPointToSet(merged_ptr, ref_ptr, dead_ptr);
             if(schedule)
             {
                schedule->UpdateTime(select_ptr_stmt->index, true);
@@ -1458,6 +1484,7 @@ DesignFlowStep_Status CSE::InternalExec()
                                                               select_ptr_expr, function_id, BUILTIN_LOCINFO);
          push_before_anchor(select_ptr_stmt);
          const auto merged_ptr = GetPointerS<const assign_stmt>(select_ptr_stmt)->op0;
+         SetMergedPointToSet(merged_ptr, ref_access.ptr, dead_access.ptr);
 
          const auto or_pred = IRman->CreateOrExpr(ref_pred, dead_pred, nullptr, function_id);
          const auto or_stmt = GetPointerS<const ssa_node>(or_pred)->GetDefStmt();
