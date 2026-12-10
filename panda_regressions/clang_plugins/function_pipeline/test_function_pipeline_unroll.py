@@ -167,6 +167,53 @@ def loop_requests(ir):
     return result
 
 
+# II values of '#pragma HLS pipeline II=<value>': (value, initiation interval stored in architecture.xml or None when
+# the pragma must be rejected). The interval is read back as an unsigned, so values above 2^32-1 are errors.
+II_CASES = [
+    ('2', '2'),
+    ('007', '7'),
+    ('4294967295', '4294967295'),
+    ('0', None),
+    ('4294967296', None),
+    ('99999999999999999999', None),
+    ('2x', None),
+]
+
+
+def compile_with_plugin(clang, plugin, work, source, out_ir):
+    plugin_arg = ['-Xclang', '-plugin-arg-ASTAnalyzer', '-Xclang']
+    cmd = [clang, '-fplugin=' + str(plugin.resolve()), '-Xclang', '-add-plugin', '-Xclang', 'ASTAnalyzer']
+    cmd += plugin_arg + ['-action'] + plugin_arg + ['analyze'] + plugin_arg + ['-action'] + plugin_arg + ['optimize']
+    cmd += plugin_arg + ['-outputdir'] + plugin_arg + [str(work)]
+    cmd += ['-O2', '-Xclang', '-disable-llvm-passes', '-S', '-emit-llvm', str(source), '-o', str(out_ir)]
+    # Python 3.5 (the CI container): no capture_output/text arguments.
+    result = subprocess.run(cmd, cwd=str(work), universal_newlines=True, stdout=subprocess.PIPE,
+                            stderr=subprocess.PIPE, env=dict(os.environ, TMPDIR=str(work)))
+    return cmd, result
+
+
+def check_ii_values(clang, plugin, tmp):
+    """Return the failures of the II validation cases."""
+    failures = []
+    for index, (value, expected) in enumerate(II_CASES):
+        work = Path(tmp) / 'ii{}'.format(index)
+        work.mkdir()
+        source = work / 'ii.cpp'
+        source.write_text('int f(int x)\n{\n#pragma HLS pipeline II=' + value + '\n   return x + 1;\n}\n')
+        cmd, result = compile_with_plugin(clang, plugin, work, source, work / 'ii.ll')
+        if expected is None:
+            if not result.returncode or 'initiation interval must be an integer' not in result.stderr:
+                failures.append('II={}: not rejected\n{}\n{}'.format(value, ' '.join(cmd), result.stderr))
+            continue
+        if result.returncode:
+            failures.append('II={}: rejected\n{}\n{}'.format(value, ' '.join(cmd), result.stderr))
+            continue
+        arch = (work / 'architecture.xml').read_text()
+        if not re.search(r'pipeline_ii="' + expected + r'"', arch):
+            failures.append('II={}: pipeline_ii="{}" not found in architecture.xml\n{}'.format(value, expected, arch))
+    return failures
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--clang', required=True)
@@ -178,14 +225,7 @@ def main():
         source = work / 'function_pipeline.cpp'
         source.write_text(SOURCE)
         out_ir = work / 'function_pipeline.ll'
-        plugin_arg = ['-Xclang', '-plugin-arg-ASTAnalyzer', '-Xclang']
-        cmd = [args.clang, '-fplugin=' + str(args.plugin.resolve()), '-Xclang', '-add-plugin', '-Xclang', 'ASTAnalyzer']
-        cmd += plugin_arg + ['-action'] + plugin_arg + ['analyze'] + plugin_arg + ['-action'] + plugin_arg + ['optimize']
-        cmd += plugin_arg + ['-outputdir'] + plugin_arg + [str(work)]
-        cmd += ['-O2', '-Xclang', '-disable-llvm-passes', '-S', '-emit-llvm', str(source), '-o', str(out_ir)]
-        # Python 3.5 (the CI container): no capture_output/text arguments.
-        result = subprocess.run(cmd, cwd=str(work), universal_newlines=True, stdout=subprocess.PIPE,
-                                stderr=subprocess.PIPE, env=dict(os.environ, TMPDIR=tmp))
+        cmd, result = compile_with_plugin(args.clang, args.plugin, work, source, out_ir)
         if result.returncode:
             print(' '.join(cmd))
             print(result.stderr)
@@ -213,6 +253,10 @@ def main():
             print('\n'.join(failures))
             print(ir)
             print(arch)
+            return 1
+        failures = check_ii_values(args.clang, args.plugin, tmp)
+        if failures:
+            print('\n'.join(failures))
             return 1
     print('function pipeline unroll: passed')
     return 0

@@ -732,6 +732,7 @@ class PipelineHLSPragmaHandler : public HLSPragmaAnalyzer, public HLSPragmaParse
       auto& func_attr = FD->isDependentContext() ? _templateRequests[FD->getCanonicalDecl()] : GetFuncAttr(FD).attrs;
       for(const auto& attr : p.attrs)
       {
+         auto value = attr.second;
          if(iequals(attr.first.id, "style"))
          {
             if(!(iequals(attr.second, "stp") || iequals(attr.second, "flp") || iequals(attr.second, "frp")))
@@ -741,13 +742,16 @@ class PipelineHLSPragmaHandler : public HLSPragmaAnalyzer, public HLSPragmaParse
          }
          else if(iequals(attr.first.id, "II"))
          {
-            char* end = nullptr;
-            const auto ii = std::strtol(attr.second.c_str(), &end, 10);
-            if(attr.second.empty() || *end != '\0' || ii <= 0)
+            // The initiation interval is read back as an unsigned: reject what does not fit instead of letting it
+            // saturate or wrap.
+            std::uint32_t ii = 0;
+            if(panda::utility::parse_bounded_ascii_decimal(attr.second, 1U, std::numeric_limits<std::uint32_t>::max(),
+                                                           ii) != panda::utility::bounded_decimal_result::valid)
             {
-               ReportError(attr.first.loc, "Pipelining initiation interval must be a positive integer value");
+               ReportError(attr.first.loc, "Pipelining initiation interval must be an integer in [1,4294967295]");
                continue;
             }
+            value = std::to_string(ii);
          }
          else if(iequals(attr.first.id, "off"))
          {
@@ -763,7 +767,7 @@ class PipelineHLSPragmaHandler : public HLSPragmaAnalyzer, public HLSPragmaParse
             ReportError(attr.first.loc, "Unexpected attribute");
             continue;
          }
-         auto it_new = func_attr.emplace(key_loc_t("pipeline_" + to_lower(attr.first.id), attr.first.loc), attr.second);
+         auto it_new = func_attr.emplace(key_loc_t("pipeline_" + to_lower(attr.first.id), attr.first.loc), value);
          if(!it_new.second)
          {
             ReportDuplicate(attr.first.loc, it_new.first->first.loc,
