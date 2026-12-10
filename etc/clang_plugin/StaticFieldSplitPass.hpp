@@ -57,14 +57,18 @@ namespace llvm
    /// and its address never escapes: every user, through GEPs and pointer casts, is a simple (non-volatile,
    /// non-atomic) load or store of one position of the aggregate. A call, a phi, a select, a comparison or a store of
    /// the address, an access that straddles two fields, or a GEP that cannot be mapped onto the type of the global
-   /// leaves the global alone. A GEP with a constant offset is mapped through the data layout, whatever its source
-   /// type (the byte offsets of opaque pointers), and one with variable indices through its typed indices; a constant
-   /// index outside its array, or a variable byte offset, leaves the global alone. Every rewritten access keeps its
-   /// alignment only as far as the new layout guarantees it.
+   /// leaves the global alone. A GEP with a constant offset is mapped by the address it computes, through the data
+   /// layout, whatever its source type (the byte offsets of opaque pointers); one with variable indices through its
+   /// typed indices, where a constant index outside its array or a variable byte offset leaves the global alone. An
+   /// address reached through a positive byte offset is also one past the end of the element before it (s.a + 4 is
+   /// the start of s.b): from there, a first index not known to be non-negative leaves the global alone too. Every
+   /// rewritten access keeps its alignment only as far as the new layout guarantees it.
    ///
-   /// Like the array partitioning of CSROA, the pass relies on the source-level rule that an index into an array
-   /// stays in that array (C and C++ make any other access undefined): a variable index into the array of one field
-   /// never reaches another field.
+   /// A variable index is assumed to stay in its array, as the source language requires, with one exception that
+   /// the IR does not preserve: LLVM folds pointer arithmetic across the end of an array into an index of what follows
+   /// (s.a + 4 becomes &s.b[0], and (s.a + 4)[-k] becomes s.b[-k]). When an element of the type of an array can end
+   /// right before it in the global, a variable index into it must be known not to be negative, or the global is left
+   /// alone.
    struct StaticFieldSplitPass : public PassInfoMixin<StaticFieldSplitPass>
    {
       PreservedAnalyses run(Module& M, ModuleAnalysisManager& AM);
