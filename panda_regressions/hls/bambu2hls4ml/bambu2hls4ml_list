@@ -23,3 +23,4 @@ ac_channel_local_memory.cpp --top-fname=local_memory -DLOCAL_MEMORY_NB_READ --ge
 ac_channel_local_memory.cpp --top-fname=local_memory -DLOCAL_MEMORY_WAR --generate-tb=BENCHMARKS_ROOT/ac_channel_local_memory_tb.cpp --simulate --max-sim-cycles=1110 --benchmark-name=ac_channel_local_memory_war
 ac_channel_static_state.cpp --top-fname=static_state --generate-tb=BENCHMARKS_ROOT/ac_channel_static_state_tb.cpp --simulate --max-sim-cycles=165 --benchmark-name=ac_channel_static_state
 ac_channel_moving_average.cpp --top-fname=moving_average --generate-tb=BENCHMARKS_ROOT/ac_channel_moving_average_tb.cpp --simulate --max-sim-cycles=450 --benchmark-name=ac_channel_moving_average
+ac_channel_static_nest.cpp --top-fname=static_nest --generate-tb=BENCHMARKS_ROOT/ac_channel_static_nest_tb.cpp --simulate --max-sim-cycles=85 --benchmark-name=ac_channel_static_nest
