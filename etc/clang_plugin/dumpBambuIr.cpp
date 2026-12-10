@@ -3594,8 +3594,8 @@ namespace llvm
       auto isMemDefVal = startingMA->getValueID() == llvm::Value::MemoryDefVal;
       /// A lifetime marker only concerns its own local object: it is ordered with the accesses of that object, not
       /// with every memory operation (a channel call at the end of the iteration would otherwise reach, through the
-      /// markers, the accesses of the object in the next iteration). From LLVM 16 on the markers inside loops are
-      /// removed before the dump (DropLoopLifetimeMarkersPass in plugin_dumpBambuIrSSA.cpp).
+      /// markers, the accesses of the object in the next iteration). From LLVM 16 on the markers are removed
+      /// before the dump (DropLifetimeMarkersPass in plugin_dumpBambuIrSSA.cpp).
       const auto* lifetime = llvm::dyn_cast<llvm::IntrinsicInst>(inst);
       if(lifetime && (lifetime->getIntrinsicID() == llvm::Intrinsic::lifetime_start ||
                       lifetime->getIntrinsicID() == llvm::Intrinsic::lifetime_end))
