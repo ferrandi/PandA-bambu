@@ -47,6 +47,7 @@
 #include <llvm/CodeGen/Passes.h>
 #include <llvm/IR/Attributes.h>
 #include <llvm/IR/Dominators.h>
+#include <llvm/IR/InstIterator.h>
 #include <llvm/IR/IntrinsicInst.h>
 #include <llvm/IR/LegacyPassManager.h>
 #include <llvm/IR/Module.h>
@@ -584,34 +585,26 @@ namespace llvm
    /// bambu gives the lifetime markers no meaning: dumped, they are memory nops whose only effect is to order memory
    /// operations. Inside a loop, the end of the lifetime of a temporary (the payload of a channel write) reaches,
    /// through the memory phi of the loop header, the markers and the accesses of the next iteration, and no
-   /// initiation interval shorter than the iteration is feasible. The markers inside a loop are removed: removing a
-   /// lifetime marker is always correct (the object is live for longer), and the accesses of the object stay ordered
-   /// among themselves. The markers outside the loops are kept: they cost no initiation interval, and without them
-   /// the arrays of CHStone mips (lifetime of the whole function) are simulated wrong, already before this change.
-   struct DropLoopLifetimeMarkersPass : public PassInfoMixin<DropLoopLifetimeMarkersPass>
+   /// initiation interval shorter than the iteration is feasible. Removing a lifetime marker is always correct (the
+   /// object is live for longer), and the accesses of the object stay ordered among themselves, so all the markers
+   /// are removed. Without markers more local arrays become private memories: every access to them must keep a
+   /// resolved point-to set (CSE gives it to the accesses it merges).
+   struct DropLifetimeMarkersPass : public PassInfoMixin<DropLifetimeMarkersPass>
    {
-      PreservedAnalyses run(Function& F, FunctionAnalysisManager& FAM)
+      PreservedAnalyses run(Function& F, FunctionAnalysisManager&)
       {
          if(F.isDeclaration())
          {
             return PreservedAnalyses::all();
          }
-         const auto& LI = FAM.getResult<LoopAnalysis>(F);
          SmallVector<Instruction*, 32> markers;
-         for(auto& BB : F)
+         for(auto& I : instructions(F))
          {
-            if(!LI.getLoopFor(&BB))
+            if(const auto II = dyn_cast<IntrinsicInst>(&I);
+               II && (II->getIntrinsicID() == Intrinsic::lifetime_start ||
+                      II->getIntrinsicID() == Intrinsic::lifetime_end))
             {
-               continue;
-            }
-            for(auto& I : BB)
-            {
-               if(const auto II = dyn_cast<IntrinsicInst>(&I);
-                  II && (II->getIntrinsicID() == Intrinsic::lifetime_start ||
-                         II->getIntrinsicID() == Intrinsic::lifetime_end))
-               {
-                  markers.push_back(II);
-               }
+               markers.push_back(II);
             }
          }
          for(const auto I : markers)
@@ -925,7 +918,7 @@ llvm::PassPluginLibraryInfo getdumpSSAPluginInfo()
              MPM.addPass(llvm::UnreachableDefaultToLastCasePass());
              MPM.addPass(llvm::PointerResolutionPass(llvm::outdir_name));
 #if PANDA_LLVM_CLANG_MAJOR >= 16
-             MPM.addPass(createModuleToFunctionPassAdaptor(llvm::DropLoopLifetimeMarkersPass()));
+             MPM.addPass(createModuleToFunctionPassAdaptor(llvm::DropLifetimeMarkersPass()));
 #endif
              // llvm::FunctionPassManager FPM4;
              // FPM4.addPass(llvm::GVNSinkPass());
