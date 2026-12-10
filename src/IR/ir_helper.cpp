@@ -1457,6 +1457,22 @@ static ir_nodeRef _GetBaseVariable(const ir_nodeRef& node, std::vector<ir_nodeRe
          }
          return _GetBaseVariable(be->op0, field_offset);
       }
+      case select_node_K:
+      {
+         /// a select between two addresses with the same base variable addresses that variable; the offsets of the
+         /// two arms may differ, so the pattern is not supported when they are requested
+         if(field_offset == nullptr)
+         {
+            const auto* se = GetPointerS<const ternary_node>(node);
+            const auto base_true = _GetBaseVariable(se->op1, nullptr);
+            const auto base_false = _GetBaseVariable(se->op2, nullptr);
+            if(base_true && base_false && base_true->index == base_false->index)
+            {
+               return base_true;
+            }
+         }
+         break;
+      }
       case abs_node_K:
       case and_node_K:
       case concat_bit_node_K:
@@ -1464,7 +1480,6 @@ static ir_nodeRef _GetBaseVariable(const ir_nodeRef& node, std::vector<ir_nodeRe
       case not_node_K:
       case xor_node_K:
       case call_node_K:
-      case select_node_K:
       case constructor_node_K:
       case eq_node_K:
       case extract_bit_node_K:

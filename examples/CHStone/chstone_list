@@ -10,5 +10,6 @@ dfsin/dfsin.c --benchmark-name=dfsin_hls_div --hls-div=nr1
 gsm/gsm.c
 jpeg/main.c --benchmark-name=jpeg
 mips/mips.c
+mips/mips.c --benchmark-name=mips_no_lifetime_markers "--extra-cc-options=-Xclang -disable-lifetime-markers"
 motion/mpeg2.c
 sha/sha_driver.c
