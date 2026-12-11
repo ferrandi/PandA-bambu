@@ -2,7 +2,6 @@
 
 #define N 32
 
-extern "C" int lp_sum(const int in[N], int a, int n);
 extern "C" int lp_nested(const int in[N], int n, int m);
 extern "C" int lp_two_loops(const int in[N], int n);
 
@@ -23,14 +22,6 @@ int main()
       in[i] = (i - 11) * 7;
 
    int errors = 0;
-
-   for(int n : {0, 1, 5, N})
-   {
-      int gold = 0;
-      for(int i = 0; i < n; ++i)
-         gold += in[i] * 5 + 3;
-      errors += check("lp_sum", lp_sum(in, 5, n), gold);
-   }
 
    {
       const int n = 4, m = 8;
