@@ -599,6 +599,78 @@ namespace
       return false;
    }
 
+   /// Blocks reachable from the blocks in `worklist` (included) along `next` (successors or predecessors) without
+   /// entering L.
+   template <typename Next>
+   SmallPtrSet<BasicBlock*, 16> reachableAvoiding(SmallVector<BasicBlock*, 16> worklist, const Loop* L, Next next)
+   {
+      SmallPtrSet<BasicBlock*, 16> reached(worklist.begin(), worklist.end());
+      while(!worklist.empty())
+      {
+         auto* BB = worklist.pop_back_val();
+         for(auto* other : next(BB))
+         {
+            if(!L->contains(other) && reached.insert(other).second)
+            {
+               worklist.push_back(other);
+            }
+         }
+      }
+      return reached;
+   }
+
+   /// True when an instruction that may run after the copy loop L, from `start` (the first one after it), and before
+   /// an execution of `read` that does not run the copy again, may modify `loc`. A read in a cycle that avoids L runs
+   /// again on the copy made before its first execution: every instruction of the cycle, the read included, counts.
+   /// The instructions in `ignored` and the lifetime markers are not considered.
+   bool mayModifyBeforeRead(const Loop* L, Instruction* start, Instruction* read, const MemoryLocation& loc,
+                            AAResults& AA, const SmallPtrSetImpl<const Instruction*>& ignored)
+   {
+      const auto modifies = [&](BasicBlock::iterator first, BasicBlock::iterator last) {
+         for(auto it = first; it != last; ++it)
+         {
+            auto& I = *it;
+            if(!ignored.count(&I) && I.mayWriteToMemory() && !isLifetimeMarker(&I) && !isa<DbgInfoIntrinsic>(&I) &&
+               isModSet(AA.getModRefInfo(&I, loc)))
+            {
+               return true;
+            }
+         }
+         return false;
+      };
+      const auto succs = [](BasicBlock* BB) { return successors(BB); };
+      const auto preds = [](BasicBlock* BB) { return predecessors(BB); };
+      auto* startBB = start->getParent();
+      auto* readBB = read->getParent();
+      const auto after = reachableAvoiding({startBB}, L, succs);
+      const auto before = reachableAvoiding({readBB}, L, preds);
+      SmallVector<BasicBlock*, 16> readSuccs;
+      for(auto* succ : successors(readBB))
+      {
+         if(!L->contains(succ))
+         {
+            readSuccs.push_back(succ);
+         }
+      }
+      const auto readRepeats = reachableAvoiding(readSuccs, L, succs).count(readBB) != 0;
+      for(auto* BB : after)
+      {
+         if(!before.count(BB))
+         {
+            continue;
+         }
+         const auto wholeReadBlock = BB == readBB && readRepeats;
+         const auto first = BB == startBB && !wholeReadBlock ? start->getIterator() : BB->begin();
+         // The read itself only reads the copy; it matters when it runs again.
+         const auto last = BB == readBB && !readRepeats ? read->getIterator() : BB->end();
+         if(modifies(first, last))
+         {
+            return true;
+         }
+      }
+      return false;
+   }
+
    Type* bytePointerType(LLVMContext& ctx, unsigned addressSpace)
    {
 #if LLVM_VERSION_MAJOR >= 18
@@ -789,7 +861,8 @@ namespace
             }
             else if(auto* CB = dyn_cast<CallBase>(user))
             {
-               if(CB->isArgOperand(&U))
+               // The alignment of a byval argument is the one of the copy the call makes, not a property of ptr.
+               if(CB->isArgOperand(&U) && !CB->isByValArgument(CB->getArgOperandNo(&U)))
                {
                   const auto argNo = CB->getArgOperandNo(&U);
                   if(const auto align = CB->getParamAlign(argNo); align && *align > cap)
@@ -807,6 +880,51 @@ namespace
       }
    }
 
+   /// True when no call that receives ptr (or a pointer derived from it) needs it aligned beyond `cap`: the alignment
+   /// of the call can be lowered (capAlignment), not the one the callee declares for its parameter. When the callee
+   /// is not known, the alignment of the call stands for it.
+   bool callsAcceptAlignment(Value* ptr, Align cap)
+   {
+      SmallVector<Value*, 8> worklist{ptr};
+      SmallPtrSet<Value*, 8> visited;
+      visited.insert(ptr);
+      while(!worklist.empty())
+      {
+         auto* V = worklist.pop_back_val();
+         for(auto& U : V->uses())
+         {
+            auto* user = U.getUser();
+            if(auto* CB = dyn_cast<CallBase>(user))
+            {
+               if(!CB->isArgOperand(&U) || CB->isByValArgument(CB->getArgOperandNo(&U)))
+               {
+                  continue;
+               }
+               const auto argNo = CB->getArgOperandNo(&U);
+               const auto* callee = CB->getCalledFunction();
+               MaybeAlign required;
+               if(!callee)
+               {
+                  required = CB->getParamAlign(argNo);
+               }
+               else if(argNo < callee->arg_size())
+               {
+                  required = callee->getParamAlign(argNo);
+               }
+               if(required && *required > cap)
+               {
+                  return false;
+               }
+            }
+            else if((isa<BitCastInst>(user) || isa<GetElementPtrInst>(user)) && visited.insert(user).second)
+            {
+               worklist.push_back(user);
+            }
+         }
+      }
+      return true;
+   }
+
    /// Replaces the local object by base + offset and drops the copy.
    bool replaceObject(CopyLoop& copy, AllocaInst* object, Value* base, int64_t offset, bool baseIsDestination,
                       Function& F, DominatorTree& DT)
@@ -819,6 +937,10 @@ namespace
       // The accesses to the object assume its alignment: base + offset may guarantee less.
       const auto& DL = F.getParent()->getDataLayout();
       const auto cap = std::min(object->getAlign(), replacementAlignment(copy, base, offset, baseIsDestination, DL));
+      if(!callsAcceptAlignment(object, cap))
+      {
+         return false;
+      }
       for(auto& element : copy.elements)
       {
          element.store->eraseFromParent();
@@ -886,14 +1008,8 @@ namespace
          {
             return false;
          }
-         if(read == exitStart)
-         {
-            continue;
-         }
-         // Nothing may modify the source between the copy and the read.
-         const auto startModifies = !isLifetimeMarker(exitStart) && exitStart->mayWriteToMemory() &&
-                                    isModSet(AA.getModRefInfo(exitStart, srcLoc));
-         if(startModifies || mayAccessBetween(exitStart, read, srcLoc, true, AA, ignored))
+         // Nothing may modify the source between the copy and the read, nor before the read runs again.
+         if(mayModifyBeforeRead(copy.L, exitStart, read, srcLoc, AA, ignored))
          {
             return false;
          }
