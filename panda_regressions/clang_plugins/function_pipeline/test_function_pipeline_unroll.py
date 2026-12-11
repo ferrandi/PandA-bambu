@@ -180,9 +180,10 @@ II_CASES = [
 ]
 
 
-# A pipeline pragma written before a declaration without a body: the declaration leaves it pending, the definition of the
-# same function takes it, and with no definition it is reported as not associated. Each case:
+# Cases compiled one by one, as C++14. Each case:
 # (name, source, pipelined symbols, {function: number of loops with llvm.loop.unroll.full}, warning expected).
+# A pipeline pragma written before a declaration without a body: the declaration leaves it pending, the definition of the
+# same function takes it, and with no definition it is reported as not associated.
 _LOOP = '   int s = 0;\n   for(int k = 0; k < 4; ++k)\n   {\n      s += x;\n   }\n'
 FORWARD_CASES = [
     ('template',
@@ -200,14 +201,29 @@ FORWARD_CASES = [
      '#pragma HLS pipeline\nint h(int x);\n\nint user(int x)\n{\n' + _LOOP + '   return s + h(x);\n}\n',
      [], {'_Z4useri': 0}, True),
 ]
+# A function template in a namespace reaches the plugin when the namespace is closed, but a deduced return type or a
+# constant evaluation instantiates it before: the first instantiation must not keep the pragma for itself.
+_NS_LOOP = _LOOP.replace('k < 4', 'k < N')
+SEPARATE_CASES = FORWARD_CASES + [
+    ('deduced_return_type_in_namespace',
+     'namespace ns\n{\ntemplate <int N>\nauto f(int x)\n{\n#pragma HLS pipeline\n' + _NS_LOOP + '   return s;\n}\n\n'
+     'inline int g(int x)\n{\n   return f<3>(x);\n}\n} // namespace ns\n\n'
+     'int top(int x)\n{\n   return ns::g(x) + ns::f<5>(x);\n}\n',
+     ['_ZN2ns1fILi3EEEDai', '_ZN2ns1fILi5EEEDai'], {'_ZN2ns1fILi3EEEDai': 1, '_ZN2ns1fILi5EEEDai': 1}, False),
+    ('constant_evaluation_in_namespace',
+     'namespace ns\n{\ntemplate <int N>\nconstexpr int f(int x)\n{\n#pragma HLS pipeline\n' + _NS_LOOP +
+     '   return s;\n}\n\nconstexpr int c = f<3>(2);\n} // namespace ns\n\n'
+     'int top(int x)\n{\n   return ns::c + ns::f<3>(x) + ns::f<5>(x);\n}\n',
+     ['_ZN2ns1fILi3EEEii', '_ZN2ns1fILi5EEEii'], {'_ZN2ns1fILi3EEEii': 1, '_ZN2ns1fILi5EEEii': 1}, False),
+]
 
 
-def compile_with_plugin(clang, plugin, work, source, out_ir):
+def compile_with_plugin(clang, plugin, work, source, out_ir, extra=()):
     plugin_arg = ['-Xclang', '-plugin-arg-ASTAnalyzer', '-Xclang']
     cmd = [clang, '-fplugin=' + str(plugin.resolve()), '-Xclang', '-add-plugin', '-Xclang', 'ASTAnalyzer']
     cmd += plugin_arg + ['-action'] + plugin_arg + ['analyze'] + plugin_arg + ['-action'] + plugin_arg + ['optimize']
     cmd += plugin_arg + ['-outputdir'] + plugin_arg + [str(work)]
-    cmd += ['-O2', '-Xclang', '-disable-llvm-passes', '-S', '-emit-llvm', str(source), '-o', str(out_ir)]
+    cmd += list(extra) + ['-O2', '-Xclang', '-disable-llvm-passes', '-S', '-emit-llvm', str(source), '-o', str(out_ir)]
     # Python 3.5 (the CI container): no capture_output/text arguments.
     result = subprocess.run(cmd, cwd=str(work), universal_newlines=True, stdout=subprocess.PIPE,
                             stderr=subprocess.PIPE, env=dict(os.environ, TMPDIR=str(work)))
@@ -236,15 +252,15 @@ def check_ii_values(clang, plugin, tmp):
     return failures
 
 
-def check_forward_declarations(clang, plugin, tmp):
-    """Return the failures of the pragmas written before a declaration without a body."""
+def check_separate_cases(clang, plugin, tmp):
+    """Return the failures of SEPARATE_CASES."""
     failures = []
-    for name, text, pipelined, unrolled, warning in FORWARD_CASES:
-        work = Path(tmp) / ('forward_' + name)
+    for name, text, pipelined, unrolled, warning in SEPARATE_CASES:
+        work = Path(tmp) / ('case_' + name)
         work.mkdir()
-        source = work / 'forward.cpp'
+        source = work / 'case.cpp'
         source.write_text(text)
-        cmd, result = compile_with_plugin(clang, plugin, work, source, work / 'forward.ll')
+        cmd, result = compile_with_plugin(clang, plugin, work, source, work / 'case.ll', ['-std=c++14'])
         if result.returncode:
             failures.append('{}: compilation failed\n{}\n{}'.format(name, ' '.join(cmd), result.stderr))
             continue
@@ -252,11 +268,12 @@ def check_forward_declarations(clang, plugin, tmp):
             failures.append('{}: "not associated" warning {}expected\n{}'.format(name, '' if warning else 'not ',
                                                                                   result.stderr))
         arch = (work / 'architecture.xml').read_text()
-        frp = set(re.findall(r'<function [^>]*symbol="([^"]+)"[^>]*pipeline_style="frp"', arch) +
-                  re.findall(r'<function [^>]*pipeline_style="frp"[^>]*symbol="([^"]+)"', arch))
+        # The name of an instantiation holds '&lt;N>': match within the line rather than up to the next '>'.
+        frp = set(re.findall(r'<function [^\n]*?symbol="([^"]+)"[^\n]*?pipeline_style="frp"', arch) +
+                  re.findall(r'<function [^\n]*?pipeline_style="frp"[^\n]*?symbol="([^"]+)"', arch))
         if frp != set(pipelined):
             failures.append('{}: pipelined functions {}, expected {}\n{}'.format(name, sorted(frp), pipelined, arch))
-        requests = loop_requests((work / 'forward.ll').read_text())
+        requests = loop_requests((work / 'case.ll').read_text())
         for function, expected in unrolled.items():
             got = sum('llvm.loop.unroll.full' in r for r in requests.get(function, []))
             if function not in requests or got != expected:
@@ -305,7 +322,7 @@ def main():
             print(arch)
             return 1
         failures = check_ii_values(args.clang, args.plugin, tmp)
-        failures += check_forward_declarations(args.clang, args.plugin, tmp)
+        failures += check_separate_cases(args.clang, args.plugin, tmp)
         if failures:
             print('\n'.join(failures))
             return 1

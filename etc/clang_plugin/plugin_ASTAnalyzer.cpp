@@ -2737,6 +2737,17 @@ class HLSASTConsumer : public ASTConsumer
          }
          return;
       }
+      // An instantiation may reach the consumer before its pattern: a function template in a namespace is handed over
+      // when the namespace is closed, while a deduced return type or a constant evaluation instantiates it at once.
+      // The pattern takes its pragmas first, so that they reach every instantiation instead of this one only.
+      if(FD->isTemplateInstantiation())
+      {
+         const auto pattern = FD->getTemplateInstantiationPattern();
+         if(pattern && pattern->isDependentContext())
+         {
+            AnalyzeFunctionDecl(pattern);
+         }
+      }
       if(!validateTopFunctionSignature(FD))
       {
          return;
