@@ -28,6 +28,8 @@
 #include "CopyLoopForwardingPass.hpp"
 
 #if LLVM_VERSION_MAJOR >= 13
+#include "plugin_includes.hpp"
+
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/SmallVector.h"
@@ -43,6 +45,7 @@
 #include "llvm/IR/Instructions.h"
 #include "llvm/IR/IntrinsicInst.h"
 #include "llvm/IR/Metadata.h"
+#include "llvm/Support/Alignment.h"
 #include "llvm/Support/CommandLine.h"
 #include "llvm/Support/raw_ostream.h"
 
@@ -398,10 +401,10 @@ namespace
       return true;
    }
 
-   bool callsFunctionNamed(const CallBase& CB, StringRef part)
+   /// The ac_channel primitive called by CB (a declaration of the ac_channel ABI seam), or None.
+   bambu_ac_channel_primitives::Op channelPrimitive(const CallBase& CB)
    {
-      const auto* callee = CB.getCalledFunction();
-      return callee && callee->getName().find(part) != StringRef::npos;
+      return bambu_ac_channel_primitives::classifyFunction(CB.getCalledFunction());
    }
 
    /// Collects the uses of a local object outside the copy loop, following the pointer derivations (casts, GEPs, and
@@ -681,8 +684,7 @@ namespace
 
    bool isChannelInternal(const CallBase& CB)
    {
-      return callsFunctionNamed(CB, "_write_bambu_internal") || callsFunctionNamed(CB, "_read_bambu_internal") ||
-             callsFunctionNamed(CB, "_peek_bambu_internal");
+      return channelPrimitive(CB) != bambu_ac_channel_primitives::Op::None;
    }
 
    /// True when CSROA may partition the object: it is not a local object, it is the subject of a partition request
@@ -742,14 +744,81 @@ namespace
       return size ? size->getFixedValue() / 8 : 0;
    }
 
+   uint64_t distance(int64_t a, int64_t b)
+   {
+      return a > b ? static_cast<uint64_t>(a - b) : static_cast<uint64_t>(b - a);
+   }
+
+   /// The alignment of base + offset: the one known for base, or the one that the accesses of the copy to base prove
+   /// (an access at base + o with alignment A makes base + offset aligned to the common alignment of A and o - offset).
+   Align replacementAlignment(const CopyLoop& copy, Value* base, int64_t offset, bool isDestination,
+                              const DataLayout& DL)
+   {
+      auto known = commonAlignment(base->getPointerAlignment(DL), distance(offset, 0));
+      for(const auto& element : copy.elements)
+      {
+         const auto access = isDestination ? element.store->getAlign() : element.load->getAlign();
+         const auto at = isDestination ? element.dst.offset : element.src.offset;
+         known = std::max(known, commonAlignment(access, distance(at, offset)));
+      }
+      return known;
+   }
+
+   /// Lowers to `cap` the alignment of the accesses through ptr (and the pointers derived from it).
+   void capAlignment(Value* ptr, Align cap)
+   {
+      SmallVector<Value*, 8> worklist{ptr};
+      SmallPtrSet<Value*, 8> visited;
+      visited.insert(ptr);
+      while(!worklist.empty())
+      {
+         auto* V = worklist.pop_back_val();
+         for(auto& U : V->uses())
+         {
+            auto* user = U.getUser();
+            if(auto* LI = dyn_cast<LoadInst>(user))
+            {
+               LI->setAlignment(std::min(LI->getAlign(), cap));
+            }
+            else if(auto* SI = dyn_cast<StoreInst>(user))
+            {
+               if(U.getOperandNo() == StoreInst::getPointerOperandIndex())
+               {
+                  SI->setAlignment(std::min(SI->getAlign(), cap));
+               }
+            }
+            else if(auto* CB = dyn_cast<CallBase>(user))
+            {
+               if(CB->isArgOperand(&U))
+               {
+                  const auto argNo = CB->getArgOperandNo(&U);
+                  if(const auto align = CB->getParamAlign(argNo); align && *align > cap)
+                  {
+                     CB->removeParamAttr(argNo, Attribute::Alignment);
+                     CB->addParamAttr(argNo, Attribute::getWithAlignment(CB->getContext(), cap));
+                  }
+               }
+            }
+            else if((isa<BitCastInst>(user) || isa<GetElementPtrInst>(user)) && visited.insert(user).second)
+            {
+               worklist.push_back(user);
+            }
+         }
+      }
+   }
+
    /// Replaces the local object by base + offset and drops the copy.
-   bool replaceObject(CopyLoop& copy, AllocaInst* object, Value* base, int64_t offset, Function& F, DominatorTree& DT)
+   bool replaceObject(CopyLoop& copy, AllocaInst* object, Value* base, int64_t offset, bool baseIsDestination,
+                      Function& F, DominatorTree& DT)
    {
       auto* point = pointAfter(base, F);
       if(!dominatesAllUses(point, object, DT))
       {
          return false;
       }
+      // The accesses to the object assume its alignment: base + offset may guarantee less.
+      const auto& DL = F.getParent()->getDataLayout();
+      const auto cap = std::min(object->getAlign(), replacementAlignment(copy, base, offset, baseIsDestination, DL));
       for(auto& element : copy.elements)
       {
          element.store->eraseFromParent();
@@ -762,6 +831,8 @@ namespace
       {
          eraseLifetimes(base);
       }
+      // Before the replacement: base may itself be the new pointer, and its own accesses keep their alignment.
+      capAlignment(object, cap);
       object->replaceAllUsesWith(createOffsetPointer(base, offset, object->getType(), point));
       object->eraseFromParent();
       return true;
@@ -778,8 +849,10 @@ namespace
       }
       ObjectUses uses;
       const auto callFilter = [](CallBase& CB, unsigned argNo) {
-         // The channel write of ac_channel takes its payload by value: it only reads the temporary.
-         if(callsFunctionNamed(CB, "_write_bambu_internal") || CB.isByValArgument(argNo) ||
+         // The channel write of ac_channel takes its payload by value: it only reads the temporary (the channel itself
+         // is the first argument).
+         if((channelPrimitive(CB) == bambu_ac_channel_primitives::Op::Write && argNo != 0) ||
+            CB.isByValArgument(argNo) ||
             (CB.onlyReadsMemory(argNo) && CB.doesNotCapture(argNo)))
          {
             return CallAccess::read;
@@ -825,7 +898,7 @@ namespace
             return false;
          }
       }
-      return replaceObject(copy, A, copy.srcBase, copy.srcOffset, F, DT);
+      return replaceObject(copy, A, copy.srcBase, copy.srcOffset, false, F, DT);
    }
 
    /// Stack move: the source is a local object written before the copy and dead after it: it is replaced by the
@@ -859,8 +932,10 @@ namespace
       }
       ObjectUses uses;
       const auto callFilter = [](CallBase& CB, unsigned argNo) {
-         // The channel read of ac_channel returns its payload in the temporary.
-         if(callsFunctionNamed(CB, "_read_bambu_internal") || callsFunctionNamed(CB, "_peek_bambu_internal"))
+         // The channel read and peek of ac_channel return their payload in the temporary (sret).
+         const auto op = channelPrimitive(CB);
+         if((op == bambu_ac_channel_primitives::Op::Read || op == bambu_ac_channel_primitives::Op::Peek) &&
+            CB.paramHasAttr(argNo, Attribute::StructRet))
          {
             return CallAccess::write;
          }
@@ -902,7 +977,7 @@ namespace
             return false;
          }
       }
-      return replaceObject(copy, S, copy.dstBase, copy.dstOffset, F, DT);
+      return replaceObject(copy, S, copy.dstBase, copy.dstOffset, true, F, DT);
    }
 
    void report(const Function& F, const CopyLoop& copy, StringRef what)
