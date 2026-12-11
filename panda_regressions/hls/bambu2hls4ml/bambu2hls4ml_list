@@ -18,3 +18,6 @@ sepconv2d_function_pipeline.cpp --top-fname=sepconv2d_function_pipeline -DSEPCON
 sepconv2d_function_pipeline.cpp --top-fname=sepconv2d_function_pipeline -DSEPCONV_PAD=1 --generate-tb=BENCHMARKS_ROOT/tb_sepconv2d_function_pipeline.cpp --simulate --benchmark-name=sepconv2d_function_pipeline_same
 ac_channel_static_buffer.cpp --top-fname=static_buffer --generate-tb=BENCHMARKS_ROOT/ac_channel_static_buffer_tb.cpp --simulate --max-sim-cycles=200 --benchmark-name=ac_channel_static_buffer
 ac_channel_static_buffer.cpp --top-fname=static_buffer -DPOINTER_BUFFER --generate-tb=BENCHMARKS_ROOT/ac_channel_static_buffer_tb.cpp --simulate --benchmark-name=ac_channel_static_buffer_pointer
+ac_channel_local_memory.cpp --top-fname=local_memory --generate-tb=BENCHMARKS_ROOT/ac_channel_local_memory_tb.cpp --simulate --max-sim-cycles=270 --benchmark-name=ac_channel_local_memory_struct
+ac_channel_local_memory.cpp --top-fname=local_memory -DLOCAL_MEMORY_NB_READ --generate-tb=BENCHMARKS_ROOT/ac_channel_local_memory_tb.cpp --simulate --max-sim-cycles=430 --benchmark-name=ac_channel_local_memory_nb_read
+ac_channel_local_memory.cpp --top-fname=local_memory -DLOCAL_MEMORY_WAR --generate-tb=BENCHMARKS_ROOT/ac_channel_local_memory_tb.cpp --simulate --max-sim-cycles=1110 --benchmark-name=ac_channel_local_memory_war

@@ -165,6 +165,16 @@ namespace bambu_ac_channel_primitives
 #endif
    }
 
+   /// The object of a lifetime marker: its last argument (the size that precedes it is dropped by newer LLVMs).
+   inline const llvm::Value* lifetimeObject(const llvm::IntrinsicInst* II)
+   {
+#if PANDA_LLVM_CLANG_MAJOR >= 8
+      return II->getArgOperand(static_cast<unsigned>(II->arg_size() - 1));
+#else
+      return II->getArgOperand(II->getNumArgOperands() - 1);
+#endif
+   }
+
    /// True when the seam call may not mod/ref the memory of the load, store or lifetime marker, in this iteration and
    /// in every other one. Only internal memory qualifies: the access must be to a local object or to a global with
    /// local linkage (a static buffer or state of the design). An access through a pointer parameter is an access to
@@ -189,7 +199,7 @@ namespace bambu_ac_channel_primitives
          if(II->getIntrinsicID() == llvm::Intrinsic::lifetime_start ||
             II->getIntrinsicID() == llvm::Intrinsic::lifetime_end)
          {
-            ptr = II->getArgOperand(1);
+            ptr = lifetimeObject(II);
             lifetime = true;
          }
       }
@@ -207,14 +217,18 @@ namespace bambu_ac_channel_primitives
       {
          return false;
       }
-      const auto loc = lifetime ?
+      const auto tagged =
+          lifetime ?
 #if PANDA_LLVM_CLANG_MAJOR >= 12
-                           llvm::MemoryLocation::getBeforeOrAfter(ptr) :
+              llvm::MemoryLocation::getBeforeOrAfter(ptr) :
 #else
-                           llvm::MemoryLocation(ptr) :
+              llvm::MemoryLocation(ptr) :
 #endif
-                           (llvm::isa<llvm::LoadInst>(I) ? llvm::MemoryLocation::get(llvm::cast<llvm::LoadInst>(I)) :
-                                                           llvm::MemoryLocation::get(llvm::cast<llvm::StoreInst>(I)));
+              (llvm::isa<llvm::LoadInst>(I) ? llvm::MemoryLocation::get(llvm::cast<llvm::LoadInst>(I)) :
+                                              llvm::MemoryLocation::get(llvm::cast<llvm::StoreInst>(I)));
+      // Without the alias tags of the access: the scopes of the restrict parameters of an inlined function hold within
+      // one execution of it, one iteration, while the answer must hold across iterations. Only the objects decide.
+      const llvm::MemoryLocation loc(tagged.Ptr, tagged.Size);
 #if PANDA_LLVM_CLANG_MAJOR >= 8
       const auto mr = AA.getModRefInfo(C, loc);
 #else
