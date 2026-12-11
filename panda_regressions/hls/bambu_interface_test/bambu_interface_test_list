@@ -169,3 +169,4 @@ hls_stream_ap_fixed_struct_padding.cpp --top-fname=stream_ap_fixed_struct_paddin
 ac_channel_cond_struct.cpp --top-fname=cond_struct --generate-tb=BENCHMARKS_ROOT/ac_channel_cond_struct_tb.cpp --benchmark-name=ac_channel_cond_struct
 ac_channel_cond_struct.cpp --top-fname=cond_struct -DCOND_STRUCT_INT --generate-tb=BENCHMARKS_ROOT/ac_channel_cond_struct_tb.cpp --benchmark-name=ac_channel_cond_struct_int
 ac_channel_cond_struct.cpp --top-fname=cond_struct -DCOND_STRUCT_IMPLICIT --generate-tb=BENCHMARKS_ROOT/ac_channel_cond_struct_tb.cpp --benchmark-name=ac_channel_cond_struct_implicit
+implicit_copy_noinline.cpp --top-fname=implicit_copy_noinline -fno-inline -fno-inline-functions --generate-tb=BENCHMARKS_ROOT/implicit_copy_noinline_tb.cpp --benchmark-name=implicit_copy_noinline

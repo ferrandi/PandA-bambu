@@ -225,8 +225,10 @@ namespace
       std::map<const Loop*, uint64_t> tripCounts;
       for(auto* sub : L->getLoopsInPreorder())
       {
+         // The trip count counts the executions of the header: a block that dominates the latch runs that many times
+         // only when the loop leaves from its latch (a loop that leaves from its header runs its body once less).
          const auto trip = SE.getSmallConstantTripCount(sub);
-         if(!trip || !sub->getLoopLatch())
+         if(!trip || !sub->getLoopLatch() || sub->getExitingBlock() != sub->getLoopLatch())
          {
             return false;
          }
@@ -294,7 +296,9 @@ namespace
                copy.elements.push_back(element);
                continue;
             }
-            if(isa<LoadInst>(&I) || isa<PHINode>(&I) || I.isTerminator() || isa<DbgInfoIntrinsic>(&I))
+            // An invoke is a terminator and a call: it is not part of a copy.
+            if(isa<LoadInst>(&I) || isa<PHINode>(&I) || (I.isTerminator() && !isa<CallBase>(&I)) ||
+               isa<DbgInfoIntrinsic>(&I))
             {
                continue;
             }
@@ -925,6 +929,39 @@ namespace
       return true;
    }
 
+   /// Drops the type-based and scoped alias information of the accesses through ptr (and the pointers derived from
+   /// it): it was proven for two distinct objects, which are now one. A copy loop may copy an object of one type into
+   /// an object of another (bytes, for instance): their accesses would be deemed independent.
+   void dropAliasMetadata(Value* ptr)
+   {
+      SmallVector<Value*, 8> worklist{ptr};
+      SmallPtrSet<Value*, 8> visited;
+      visited.insert(ptr);
+      while(!worklist.empty())
+      {
+         auto* V = worklist.pop_back_val();
+         for(auto* U : V->users())
+         {
+            auto* I = cast<Instruction>(U);
+            if(isa<BitCastInst>(I) || isa<GetElementPtrInst>(I) || isa<PHINode>(I) || isa<SelectInst>(I))
+            {
+               if(visited.insert(I).second)
+               {
+                  worklist.push_back(I);
+               }
+            }
+            else if(I->mayReadOrWriteMemory())
+            {
+               for(const auto kind : {LLVMContext::MD_tbaa, LLVMContext::MD_tbaa_struct, LLVMContext::MD_alias_scope,
+                                      LLVMContext::MD_noalias})
+               {
+                  I->setMetadata(kind, nullptr);
+               }
+            }
+         }
+      }
+   }
+
    /// Replaces the local object by base + offset and drops the copy.
    bool replaceObject(CopyLoop& copy, AllocaInst* object, Value* base, int64_t offset, bool baseIsDestination,
                       Function& F, DominatorTree& DT)
@@ -957,6 +994,8 @@ namespace
       capAlignment(object, cap);
       object->replaceAllUsesWith(createOffsetPointer(base, offset, object->getType(), point));
       object->eraseFromParent();
+      // The accesses of both objects, now all through base.
+      dropAliasMetadata(base);
       return true;
    }
 
@@ -1033,6 +1072,13 @@ namespace
       // registers nor have the loads of the channel read forwarded by InterfaceInfer. A small copy of an implicit
       // member is unrolled instead.
       if(mayBePartitioned(copy.dstBase))
+      {
+         return false;
+      }
+      // The source becomes a part of the destination: it must lie inside it.
+      const auto dstBytes = allocaBytes(cast<AllocaInst>(copy.dstBase), DL);
+      if(copy.dstOffset < 0 || static_cast<uint64_t>(copy.dstOffset) > dstBytes ||
+         copy.bytes > dstBytes - static_cast<uint64_t>(copy.dstOffset))
       {
          return false;
       }
