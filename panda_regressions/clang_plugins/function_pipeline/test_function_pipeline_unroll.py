@@ -180,6 +180,28 @@ II_CASES = [
 ]
 
 
+# A pipeline pragma written before a declaration without a body: the declaration leaves it pending, the definition of the
+# same function takes it, and with no definition it is reported as not associated. Each case:
+# (name, source, pipelined symbols, {function: number of loops with llvm.loop.unroll.full}, warning expected).
+_LOOP = '   int s = 0;\n   for(int k = 0; k < 4; ++k)\n   {\n      s += x;\n   }\n'
+FORWARD_CASES = [
+    ('template',
+     '#pragma HLS pipeline\ntemplate <class T>\nT f(T x);\n\ntemplate <class T>\nT f(T x)\n{\n' +
+     _LOOP.replace('int s', 'T s') + '   return s;\n}\n\nint use(int x)\n{\n   return f(x);\n}\n',
+     ['_Z1fIiET_S0_'], {'_Z1fIiET_S0_': 1, '_Z3usei': 0}, False),
+    ('plain',
+     '#pragma HLS pipeline\nint g(int x);\n\nint g(int x)\n{\n' + _LOOP + '   return s;\n}\n',
+     ['_Z1gi'], {'_Z1gi': 1}, False),
+    ('other_definition_first',
+     '#pragma HLS pipeline\nint h(int x);\n\nint other(int x)\n{\n' + _LOOP + '   return s + h(x);\n}\n\n'
+     'int h(int x)\n{\n' + _LOOP + '   return s;\n}\n',
+     ['_Z1hi'], {'_Z1hi': 1, '_Z5otheri': 0}, False),
+    ('no_definition',
+     '#pragma HLS pipeline\nint h(int x);\n\nint user(int x)\n{\n' + _LOOP + '   return s + h(x);\n}\n',
+     [], {'_Z4useri': 0}, True),
+]
+
+
 def compile_with_plugin(clang, plugin, work, source, out_ir):
     plugin_arg = ['-Xclang', '-plugin-arg-ASTAnalyzer', '-Xclang']
     cmd = [clang, '-fplugin=' + str(plugin.resolve()), '-Xclang', '-add-plugin', '-Xclang', 'ASTAnalyzer']
@@ -211,6 +233,34 @@ def check_ii_values(clang, plugin, tmp):
         arch = (work / 'architecture.xml').read_text()
         if not re.search(r'pipeline_ii="' + expected + r'"', arch):
             failures.append('II={}: pipeline_ii="{}" not found in architecture.xml\n{}'.format(value, expected, arch))
+    return failures
+
+
+def check_forward_declarations(clang, plugin, tmp):
+    """Return the failures of the pragmas written before a declaration without a body."""
+    failures = []
+    for name, text, pipelined, unrolled, warning in FORWARD_CASES:
+        work = Path(tmp) / ('forward_' + name)
+        work.mkdir()
+        source = work / 'forward.cpp'
+        source.write_text(text)
+        cmd, result = compile_with_plugin(clang, plugin, work, source, work / 'forward.ll')
+        if result.returncode:
+            failures.append('{}: compilation failed\n{}\n{}'.format(name, ' '.join(cmd), result.stderr))
+            continue
+        if warning != ('HLS pragma not associated to any decl' in result.stderr):
+            failures.append('{}: "not associated" warning {}expected\n{}'.format(name, '' if warning else 'not ',
+                                                                                  result.stderr))
+        arch = (work / 'architecture.xml').read_text()
+        frp = set(re.findall(r'<function [^>]*symbol="([^"]+)"[^>]*pipeline_style="frp"', arch) +
+                  re.findall(r'<function [^>]*pipeline_style="frp"[^>]*symbol="([^"]+)"', arch))
+        if frp != set(pipelined):
+            failures.append('{}: pipelined functions {}, expected {}\n{}'.format(name, sorted(frp), pipelined, arch))
+        requests = loop_requests((work / 'forward.ll').read_text())
+        for function, expected in unrolled.items():
+            got = sum('llvm.loop.unroll.full' in r for r in requests.get(function, []))
+            if function not in requests or got != expected:
+                failures.append('{}: {} has {} fully unrolled loops, expected {}'.format(name, function, got, expected))
     return failures
 
 
@@ -255,6 +305,7 @@ def main():
             print(arch)
             return 1
         failures = check_ii_values(args.clang, args.plugin, tmp)
+        failures += check_forward_declarations(args.clang, args.plugin, tmp)
         if failures:
             print('\n'.join(failures))
             return 1

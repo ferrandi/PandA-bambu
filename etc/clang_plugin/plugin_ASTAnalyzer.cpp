@@ -293,6 +293,9 @@ struct pragma_line_t
    // Function whose body was being parsed when the pragma was read, if any. The bodies of the member functions defined
    // in a class are parsed after the class: the pragmas inside them have no owner.
    const FunctionDecl* owner = nullptr;
+   // Declaration without a body that the pragma precedes, for a pragma that needs the function definition: only a
+   // definition of the same function may take it.
+   const FunctionDecl* declaration = nullptr;
 
    pragma_line_t(Preprocessor* _PP, const SourceLocation& _pragmaLoc, const std::string& _id,
                  const SourceLocation& _loc)
@@ -574,6 +577,15 @@ class HLSPragmaAnalyzer
    }
 
    /**
+    * @brief Return true if the pragma needs the body of the function: a declaration without a body leaves it pending
+    * for the definition of the same function.
+    */
+   virtual bool requiresDefinition() const
+   {
+      return false;
+   }
+
+   /**
     * @brief Called for each function declaration after all associated pragmas have been analyzed
     *
     * @param FD Function declaration
@@ -691,7 +703,13 @@ class PipelineHLSPragmaHandler : public HLSPragmaAnalyzer, public HLSPragmaParse
 
    bool isFunctionScope(const FunctionDecl* FD, const clang::SourceLocation& pragmaLoc) const
    {
-      for(const auto& stmt : FD->getBody()->children())
+      // A definition whose body is not parsed yet (late template parsing) cannot be checked.
+      const auto* body = FD->getBody();
+      if(!body)
+      {
+         return false;
+      }
+      for(const auto& stmt : body->children())
       {
          const auto endLoc =
 #if PANDA_LLVM_CLANG_MAJOR >= 7
@@ -783,6 +801,11 @@ class PipelineHLSPragmaHandler : public HLSPragmaAnalyzer, public HLSPragmaParse
    }
 
    bool allowDependentFunctionDecl() const override
+   {
+      return true;
+   }
+
+   bool requiresDefinition() const override
    {
       return true;
    }
@@ -2554,6 +2577,12 @@ class HLSASTConsumer : public ASTConsumer
    /// after it.
    bool belongsToAnotherFunction(const pragma_line_t& p, const FunctionDecl* FD) const
    {
+      if(p.declaration)
+      {
+         const auto* declaration = p.declaration->getCanonicalDecl();
+         const auto* pattern = FD->getTemplateInstantiationPattern();
+         return declaration != FD->getCanonicalDecl() && !(pattern && declaration == pattern->getCanonicalDecl());
+      }
       if(!p.owner)
       {
          return false;
@@ -2678,6 +2707,11 @@ class HLSASTConsumer : public ASTConsumer
             {
                ++it;
             }
+            else if(isBefore(it->loc, fd_end) && waitsForDefinition(*it, FD))
+            {
+               it->declaration = FD;
+               ++it;
+            }
             else if(isBefore(it->loc, fd_end))
             {
                const auto analyzer_it = _analyzers.find(it->id);
@@ -2722,6 +2756,11 @@ class HLSASTConsumer : public ASTConsumer
       {
          if(belongsToAnotherFunction(*it, FD))
          {
+            ++it;
+         }
+         else if(isBefore(it->loc, fd_end) && waitsForDefinition(*it, FD))
+         {
+            it->declaration = FD;
             ++it;
          }
          else if(isBefore(it->loc, fd_end))
@@ -2856,6 +2895,15 @@ class HLSASTConsumer : public ASTConsumer
       PP.AddPragmaHandler(new HLSPragmaHandler("HLS", _parsers, _pragmas, _CI));
       PP.AddPragmaHandler(new HLSPragmaHandler("hls", _parsers, _pragmas, _CI));
       PP.AddPragmaHandler(new HLSPragmaHandler("bambu", _parsers, _pragmas, _CI));
+   }
+
+   /// True when the pragma needs a function body and FD is only a declaration: the pragma is left for the definition of
+   /// the same function, or reported as not associated to any declaration when no definition follows.
+   bool waitsForDefinition(const pragma_line_t& p, const FunctionDecl* FD) const
+   {
+      const auto analyzer_it = _analyzers.find(p.id);
+      return analyzer_it != _analyzers.end() && analyzer_it->second->requiresDefinition() &&
+             !FD->doesThisDeclarationHaveABody();
    }
 
    bool HandleTopLevelDecl(DeclGroupRef DG) override
