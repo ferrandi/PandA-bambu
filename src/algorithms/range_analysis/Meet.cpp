@@ -230,11 +230,13 @@ bool Meet::narrow(OpNode* op, const std::vector<APInt>& constantvector)
                }
                return Range(Regular, bw);
             }
-            if(oldLower < nlconstant)
+            // An anti-range with inverted bounds would be normalized to the complement of the hole, a small regular
+            // range that does not hold the values and that the narrowing would then grow one step at a time.
+            if(oldLower < nlconstant && nlconstant <= oldUpper)
             {
                return Range(Anti, bw, nlconstant, oldUpper);
             }
-            if(oldUpper > nuconstant)
+            if(oldUpper > nuconstant && oldLower <= nuconstant)
             {
                return Range(Anti, bw, oldLower, nuconstant);
             }
