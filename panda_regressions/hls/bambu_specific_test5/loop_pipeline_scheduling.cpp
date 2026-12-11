@@ -1,6 +1,6 @@
-/* Scheduler outcome of a #pragma HLS pipeline request: errors when it cannot be honoured or is useless, warning when a
- * tool option excludes the loop. The variant is selected with --extra-cc-options=-DLP_<variant>.
- * Testbench: tb_loop_pipeline_sum.cpp (lp_sum). */
+/* Scheduler outcome of a #pragma HLS pipeline request: errors when it cannot be honoured or II >= maxII, warnings when
+ * the bare pragma is useless (the plain schedule is kept) or a tool option excludes the loop. The variant is selected
+ * with --extra-cc-options=-DLP_<variant>. Testbench: tb_loop_pipeline_sum.cpp (lp_sum), inline values (lp_short). */
 #define N 32
 
 extern "C" int lp_sum(const int in[N], int a, int n)
