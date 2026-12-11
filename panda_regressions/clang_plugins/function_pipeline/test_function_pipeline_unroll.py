@@ -216,6 +216,24 @@ SEPARATE_CASES = FORWARD_CASES + [
      'int top(int x)\n{\n   return ns::c + ns::f<3>(x) + ns::f<5>(x);\n}\n',
      ['_ZN2ns1fILi3EEEii', '_ZN2ns1fILi5EEEii'], {'_ZN2ns1fILi3EEEii': 1, '_ZN2ns1fILi5EEEii': 1}, False),
 ]
+# The pragma written before a declaration in a header, the definition in the file that includes it: the text of a case
+# can be {file name: content}, the file compiled being case.cpp.
+SEPARATE_CASES += [
+    ('header_declaration',
+     {'api.h': '#pragma HLS pipeline II=2\nint f(int x);\n',
+      'case.cpp': '#include "api.h"\n\nint f(int x)\n{\n' + _LOOP + '   return s;\n}\n'},
+     ['_Z1fi'], {'_Z1fi': 1}, False),
+    ('header_declaration_other_definition_first',
+     {'api.h': '#pragma HLS pipeline\nint h(int x);\n',
+      'case.cpp': '#include "api.h"\n\nint other(int x)\n{\n' + _LOOP + '   return s + h(x);\n}\n\n'
+                  'int h(int x)\n{\n' + _LOOP + '   return s;\n}\n'},
+     ['_Z1hi'], {'_Z1hi': 1, '_Z5otheri': 0}, False),
+    ('header_template_declaration',
+     {'api.h': '#pragma HLS pipeline\ntemplate <class T>\nT t(T x);\n',
+      'case.cpp': '#include "api.h"\n\ntemplate <class T>\nT t(T x)\n{\n' + _LOOP.replace('int s', 'T s') +
+                  '   return s;\n}\n\nint use(int x)\n{\n   return t(x) + t(x + 1);\n}\n'},
+     ['_Z1tIiET_S0_'], {'_Z1tIiET_S0_': 1, '_Z3usei': 0}, False),
+]
 
 
 def compile_with_plugin(clang, plugin, work, source, out_ir, extra=()):
@@ -258,8 +276,9 @@ def check_separate_cases(clang, plugin, tmp):
     for name, text, pipelined, unrolled, warning in SEPARATE_CASES:
         work = Path(tmp) / ('case_' + name)
         work.mkdir()
+        for file_name, content in (text.items() if isinstance(text, dict) else [('case.cpp', text)]):
+            (work / file_name).write_text(content)
         source = work / 'case.cpp'
-        source.write_text(text)
         cmd, result = compile_with_plugin(clang, plugin, work, source, work / 'case.ll', ['-std=c++14'])
         if result.returncode:
             failures.append('{}: compilation failed\n{}\n{}'.format(name, ' '.join(cmd), result.stderr))

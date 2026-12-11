@@ -2761,13 +2761,26 @@ class HLSASTConsumer : public ASTConsumer
          {
             ++it;
          }
+         else if(it->declaration)
+         {
+            // Bound to a declaration of FD (or of the template FD is an instance of): the position does not matter,
+            // since the declaration may be in a header and the definition in the file that includes it.
+            if(waitsForDefinition(*it, FD))
+            {
+               ++it;
+            }
+            else
+            {
+               taken.splice(taken.end(), _pragmas, it++);
+            }
+         }
          else if(isBefore(it->loc, fd_end) && waitsForDefinition(*it, FD))
          {
             it->declaration = FD;
             ++it;
          }
-         else if(isBefore(it->loc, fd_end) && (start.isInvalid() || it->declaration || !isBefore(it->loc, start) ||
-                                               isWrittenRightBefore(it->loc, start)))
+         else if(isBefore(it->loc, fd_end) &&
+                 (start.isInvalid() || !isBefore(it->loc, start) || isWrittenRightBefore(it->loc, start)))
          {
             taken.splice(taken.end(), _pragmas, it++);
          }
