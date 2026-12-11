@@ -2724,11 +2724,11 @@ DesignFlowStep_Status parametric_list_based::InternalExec()
          std::vector<std::pair<OpGraph::vertex_descriptor, OpGraph::vertex_descriptor>> toBeScheduled;
          auto doLP = false;
          doLP = compute_minmaxII(bb_operations, operations, ctrl_steps, BBI.block->number, minII, maxII, toBeScheduled);
-         /// false when minII >= maxII: pipelining cannot beat the plain schedule
+         /// false when minII >= maxII: pipelining cannot beat the plain schedule, which is kept
          if(!doLP && LPMode != bloc::PipelineMode::None && !FB->is_function_pipelined())
          {
-            THROW_ERROR("Useless loop pipelining requested by the user for loop (BB" + STR(BBI.block->number) +
-                        "): minII=" + STR(minII) + " >= maxII=" + STR(maxII));
+            THROW_WARNING("Useless loop pipelining requested by the user for loop (BB" + STR(BBI.block->number) +
+                          "): minII=" + STR(minII) + " >= maxII=" + STR(maxII) + ", the loop is not pipelined");
          }
          if(FB->is_function_pipelined())
          {
@@ -2764,7 +2764,11 @@ DesignFlowStep_Status parametric_list_based::InternalExec()
                }
                if(userII >= maxII)
                {
-                  THROW_ERROR("Useless loop pipelining with II=" + STR(userII) + " requested by the user (maxII=" + STR(maxII) + ")");
+                  /// the non-pipelined schedule starts an iteration every maxII cycles: II >= maxII gives hardware
+                  /// that is no faster than without the pragma
+                  THROW_ERROR("Loop pipelining with II=" + STR(userII) + " requested by the user for loop (BB" +
+                              STR(BBI.block->number) + ") is not faster than the non-pipelined schedule (maxII=" +
+                              STR(maxII) + ")");
                }
                unsigned II = userII;
                PRINT_DBG_MEX(DEBUG_LEVEL_VERBOSE, debug_level, "Fixed Loop Pipelining .trying II=" + STR(II));
@@ -2781,9 +2785,9 @@ DesignFlowStep_Status parametric_list_based::InternalExec()
                {
                   doLP = true;
                   INDENT_OUT_MEX(
-                     OUTPUT_LEVEL_MINIMUM, output_level,
-                     "---  II=" + STR(II) + " solution found" +
-                        (FB->is_function_pipelined() ? "" : (" for loop (BB" + STR(BBI.block->number) + ")")));
+                      OUTPUT_LEVEL_MINIMUM, output_level,
+                      "---  II=" + STR(II) + " solution found" +
+                          (FB->is_function_pipelined() ? "" : (" for loop (BB" + STR(BBI.block->number) + ")")));
                   HLS->Rsch->AddLoopPipelinedInfor(BBI.block->number, II);
                }
                else
