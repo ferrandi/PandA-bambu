@@ -557,6 +557,19 @@ foreach(_ver RANGE 4 30)
    endif()
 endforeach()
 
+# The function-level pragmas of a function template (dataflow, pipeline, interface, cache, bus, inline) reach every
+# instantiation: checked on architecture.xml with every LLVM version.
+foreach(_ver RANGE 4 30)
+   if(BUILD_TESTING AND TARGET clang_plugin_${_ver}_ast AND PANDA_CLANG${_ver}_EXE)
+      add_test(NAME template_function_pragmas_clang${_ver}
+         COMMAND "${Python3_EXECUTABLE}"
+                 "${CMAKE_SOURCE_DIR}/panda_regressions/clang_plugins/template_pragmas/test_template_function_pragmas.py"
+                 --clang "${PANDA_CLANG${_ver}_EXE}" --plugin "$<TARGET_FILE:clang_plugin_${_ver}_ast>")
+      set_tests_properties(template_function_pragmas_clang${_ver} PROPERTIES
+         LABELS "frontend;template_pragmas;clang-${_ver}" TIMEOUT 60)
+   endif()
+endforeach()
+
 # DFConstArgPass run alone on small IR cases, one test per case and LLVM version (the pass needs LLVM >= 13).
 file(GLOB _dfconstarg_cases CONFIGURE_DEPENDS "${CMAKE_SOURCE_DIR}/etc/clang_plugin/test_DFConstArgPass/*.ll")
 foreach(_ver RANGE 13 30)
