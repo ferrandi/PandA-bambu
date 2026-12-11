@@ -94,8 +94,10 @@
 #include <llvm/Transforms/Scalar/JumpThreading.h>
 #include <llvm/Transforms/Scalar/LICM.h>
 #include <llvm/Transforms/Scalar/LoopDeletion.h>
+#if PANDA_LLVM_CLANG_MAJOR >= 16
 #include <llvm/Transforms/Scalar/LoopFlatten.h>
 #include <llvm/Transforms/Scalar/LoopFuse.h>
+#endif
 #include <llvm/Transforms/Scalar/LoopRotation.h>
 #include <llvm/Transforms/Scalar/MemCpyOptimizer.h>
 #include <llvm/Transforms/Scalar/MergedLoadStoreMotion.h>

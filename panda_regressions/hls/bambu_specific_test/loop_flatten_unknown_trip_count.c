@@ -8,8 +8,6 @@
  * -enable-loop-flatten is given (fixed in LLVM 14). bambu does not enable
  * LoopFlatten with I386_CLANG13.
  */
-#include <stdlib.h>
-
 void nest(int a[16][16], int* n) __attribute__((noinline));
 
 void nest(int a[16][16], int* n)

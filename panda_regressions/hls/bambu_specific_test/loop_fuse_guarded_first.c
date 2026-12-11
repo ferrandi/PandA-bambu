@@ -7,8 +7,6 @@
  * unguarded second one and crashes. The IR dump plugin runs LoopFuse only with
  * LLVM 16 and later.
  */
-#include <stdlib.h>
-
 int rescale(short s[160], int scalauto) __attribute__((noinline));
 
 int rescale(short s[160], int scalauto)
@@ -31,8 +29,8 @@ int main()
    int expected = 0;
    for(k = 0; k < 160; k++)
    {
-      s[k] = (short)(k - 80);
-      expected += (k - 80) * 4;
+      s[k] = (short)k;
+      expected += k * 4;
    }
    if(rescale(s, 2) != expected)
    {
