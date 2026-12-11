@@ -19,6 +19,7 @@ namespace
               {"bambu_axi_duplex_aggregator", "DuplexAXI"},
               {"bambu_axi_address_bitsize", "64"},
               {"bambu_axi_data_bitsize", "32"},
+              {"bambu_axi_backend_data_bitsize", "128"},
               {"bambu_axi_latency", "0"},
               {"bambu_max_read_burst_length", "16"},
               {"bambu_num_read_outstanding", "4"},
@@ -37,6 +38,7 @@ BOOST_AUTO_TEST_CASE(axi_duplex_metadata_is_typed_and_validated)
    BOOST_CHECK_EQUAL(parsed.aggregator, "DuplexAXI");
    BOOST_CHECK_EQUAL(parsed.address_bitsize, 64U);
    BOOST_CHECK_EQUAL(parsed.data_bitsize, 32U);
+   BOOST_CHECK_EQUAL(parsed.backend_data_bitsize, 128U);
    BOOST_CHECK_EQUAL(parsed.latency, 0U);
    BOOST_CHECK_EQUAL(parsed.read_burst_length, 16U);
    BOOST_CHECK_EQUAL(parsed.read_outstanding, 4U);

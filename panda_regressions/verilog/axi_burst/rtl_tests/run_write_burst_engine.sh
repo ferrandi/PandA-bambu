@@ -431,8 +431,8 @@ run_writer_group() {
             expect_parameter_fatal FIFO_NONPOWER 3 1 3 "FIFO_DEPTH must be a power of two >= B_MAX and <= 4096"
             ;;
         mutation-data-order)
-            expect_mutation_failure data-order "assign m_axi_wdata = fifo_head;" \
-                "assign m_axi_wdata = ~fifo_head;" 16 1 32 32 CORE "WRITE_DATA_MISMATCH"
+            expect_mutation_failure data-order "assign m_axi_wdata = fifo_read_data[DATA_BITS - 1 : 0];" \
+                "assign m_axi_wdata = ~fifo_read_data[DATA_BITS - 1 : 0];" 16 1 32 32 CORE "WRITE_DATA_MISMATCH"
             ;;
         mutation-last-order)
             expect_mutation_failure last-order "assign m_axi_wlast = w_valid && (descriptor_w_remaining_reg[descriptor_w_ptr_reg] == 1);" \
@@ -499,7 +499,7 @@ run_writer_group() {
             ;;
         mutation-fast-store-ack-credit)
             expect_mutation_failure fast-store-ack-credit-pending \
-                "(fast_pipe_valid | store_pending_reg)}) < FIFO_SLOT_LIMIT;" \
+                "(fast_pipe_uses_fifo_slot | store_pending_reg)}) < FIFO_SLOT_LIMIT;" \
                 "(fast_pipe_valid)}) < FIFO_SLOT_LIMIT;" \
                 16 2 32 32 FAST_STORE_ACK_BACKPRESSURE "FAST_STORE_ACK_BACKPRESSURE" 1
             ;;

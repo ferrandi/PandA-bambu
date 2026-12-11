@@ -123,10 +123,28 @@ whether a request is safe. Unsupported or unproven cases keep the legacy
 single-access implementation; selected same-base duplex cases use a runtime
 range guard, while unsupported nested shapes conservatively fall back.
 
-The standalone `panda_regressions/verilog/axi_burst/rtl_tests/run_axi_width_contract.sh` checks reader data widths
-of 8, 16, 32, 64, 128, 256, 512 and 1024 bits (ARSIZE 0 through 7), and rejects
-2048- and 4096-bit reader widths. The current writer cell accepts 32-bit data
-beats only.
+Use `max_widen_bitwidth` on an `m_axi` bundle to cap automatic widening.
+Bambu selects the largest compatible power-of-two width up to that cap
+when it generates an uncached burst engine. The scalar path uses the
+natural width. The option accepts `0` to disable widening or a power of
+two from 8 to 1024 bits. A cap below the frontend width leaves the
+natural width in use.
+
+```c
+#pragma HLS interface mode=m_axi port=data bundle=gmem max_widen_bitwidth=128 max_read_burst_length=16
+```
+
+Use `axi_data_width` to select an exact bus width for an uncached bundle.
+An explicit width takes precedence over the automatic cap and must be a
+power of two from 8 to 1024 bits that is a multiple of the frontend word
+width. Cached bundles use the cache bus geometry. Burst lengths and FIFO
+depths are measured in AXI beats,
+while the region command still counts frontend words. Reads of complete
+aligned beats return one frontend word at a time in address order.
+The reader narrows transfers at region edges. The writer packs adjacent
+words and uses byte strobes on partial beats. Both engines split bursts
+at 4 KiB boundaries. The RTL width and conversion runners exercise these
+contracts independently of compiler access recognition.
 
 The `latency` interface attribute is accepted and validated for `m_axi`, then
 carried as bundle metadata; it currently does not alter request scheduling or

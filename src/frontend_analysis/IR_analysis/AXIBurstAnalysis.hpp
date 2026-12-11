@@ -133,6 +133,7 @@ namespace InterfaceInferInternal
       unsigned int read_max_burst_length = 0;
       unsigned int address_bitsize = 0;
       unsigned int data_bitsize = 32;
+      unsigned int backend_data_bitsize = 32;
       std::uint32_t latency = 0;
    };
 
