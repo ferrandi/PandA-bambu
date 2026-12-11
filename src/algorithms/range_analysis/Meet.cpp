@@ -222,18 +222,19 @@ bool Meet::narrow(OpNode* op, const std::vector<APInt>& constantvector)
             const auto& nlconstant = getFirstGreaterFromVector(constantvector, newLower);
             const auto& nuconstant = getFirstLessFromVector(constantvector, newUpper);
 
+            // An anti-range with inverted bounds would be normalized to the complement of the hole, a small regular
+            // range that does not hold the values and that the narrowing would then grow one step at a time. When no
+            // hole can be built, the old range is kept: it comes from the post-fixpoint of the widening and only
+            // shrank since, so it still holds every value, and keeping it ends the narrowing of this variable.
             if(oldLower < nlconstant && oldUpper > nuconstant)
             {
                if(nlconstant <= nuconstant)
                {
                   return Range(Anti, bw, nlconstant, nuconstant);
                }
-               return Range(Regular, bw);
+               // No constant falls in the new hole: the full range would drop the old hole too.
+               return oldInterval;
             }
-            // An anti-range with inverted bounds would be normalized to the complement of the hole, a small regular
-            // range that does not hold the values and that the narrowing would then grow one step at a time. When no
-            // hole can be built, the old range is kept: it comes from the post-fixpoint of the widening and only
-            // shrank since, so it still holds every value, and keeping it ends the narrowing of this variable.
             if(oldLower < nlconstant && nlconstant <= oldUpper)
             {
                return Range(Anti, bw, nlconstant, oldUpper);

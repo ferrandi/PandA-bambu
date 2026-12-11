@@ -136,3 +136,24 @@ BOOST_AUTO_TEST_CASE(range_meet_narrow_anti_ranges_keep_ordered_bounds_upper)
       BOOST_CHECK(!Meet::narrow(&op, constants));
    }
 }
+
+// No constant falls in the new hole [4, 6], so no hole can be snapped to the constants. The old hole [0, 10] still
+// holds: the narrowing must keep it instead of returning the full range.
+BOOST_AUTO_TEST_CASE(range_meet_narrow_anti_ranges_keep_old_hole_without_constants)
+{
+   const auto value = make_i32_variable();
+   VarNode sink(value, 0, 0);
+   sink.setRange(Range(Anti, 32, 0, 10));
+   ConstantEvalOp op(&sink, Range(Anti, 32, 4, 6));
+   const std::vector<APInt> constants{APInt(-3), APInt(0), APInt(159)};
+
+   Meet::narrow(&op, constants);
+
+   const auto& narrowed = sink.getRange();
+   BOOST_TEST_CONTEXT("narrowed range " << narrowed.ToString())
+   {
+      BOOST_CHECK(narrowed.isAnti());
+      BOOST_CHECK(narrowed.isSameRange(Range(Anti, 32, 0, 10)));
+      BOOST_CHECK(!Meet::narrow(&op, constants));
+   }
+}
