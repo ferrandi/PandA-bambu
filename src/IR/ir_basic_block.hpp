@@ -223,7 +223,7 @@ struct bloc
     */
    const std::list<ir_nodeRef>& CGetStmtList() const;
 
-   const std::string get_pipeline_to_string() const;
+   std::string get_pipeline_to_string() const;
 
    /// constant identifying the entry basic block
    static const unsigned int ENTRY_BLOCK_ID;

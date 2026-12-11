@@ -2756,22 +2756,10 @@ DesignFlowStep_Status parametric_list_based::InternalExec()
          {
             doLP = false;
             CustomUnorderedMap<OpGraph::vertex_descriptor, unsigned> tabu_table;
-            if(LPMode == bloc::PipelineMode::Fixed)
-            {
-               if(userII < minII)
-               {
-                  THROW_ERROR("Loop pipelining not possible with II=" + STR(userII) + " requested by the user (minII=" + STR(minII) + ")");
-               }
-               if(userII >= maxII)
-               {
-                  /// the non-pipelined schedule starts an iteration every maxII cycles: II >= maxII gives hardware
-                  /// that is no faster than without the pragma
-                  THROW_ERROR("Loop pipelining with II=" + STR(userII) + " requested by the user for loop (BB" +
-                              STR(BBI.block->number) + ") is not faster than the non-pipelined schedule (maxII=" +
-                              STR(maxII) + ")");
-               }
-               unsigned II = userII;
-               PRINT_DBG_MEX(DEBUG_LEVEL_VERBOSE, debug_level, "Fixed Loop Pipelining .trying II=" + STR(II));
+            /// schedule with exactly this II, retrying while the tabu table changes; on failure no operation is left
+            /// scheduled
+            const auto try_II = [&](unsigned II) {
+               PRINT_DBG_MEX(DEBUG_LEVEL_VERBOSE, debug_level, "  .trying II=" + STR(II));
                bool res_sched = false;
                do
                {
@@ -2781,48 +2769,44 @@ DesignFlowStep_Status parametric_list_based::InternalExec()
                      clean_sched();
                   }
                } while(!res_sched && !tabu_table.empty());
-               if(res_sched)
+               if(!res_sched)
                {
-                  doLP = true;
-                  INDENT_OUT_MEX(
-                      OUTPUT_LEVEL_MINIMUM, output_level,
-                      "---  II=" + STR(II) + " solution found" +
-                          (FB->is_function_pipelined() ? "" : (" for loop (BB" + STR(BBI.block->number) + ")")));
-                  HLS->Rsch->AddLoopPipelinedInfor(BBI.block->number, II);
+                  clean_sched();
+                  return false;
                }
-               else
+               INDENT_OUT_MEX(
+                   OUTPUT_LEVEL_MINIMUM, output_level,
+                   "---  II=" + STR(II) + " solution found" +
+                       (FB->is_function_pipelined() ? "" : (" for loop (BB" + STR(BBI.block->number) + ")")));
+               HLS->Rsch->AddLoopPipelinedInfor(BBI.block->number, II);
+               return true;
+            };
+            if(LPMode == bloc::PipelineMode::Fixed)
+            {
+               if(userII < minII)
+               {
+                  THROW_ERROR("Loop pipelining not possible with II=" + STR(userII) +
+                              " requested by the user (minII=" + STR(minII) + ")");
+               }
+               if(userII >= maxII)
+               {
+                  /// the non-pipelined schedule starts an iteration every maxII cycles: II >= maxII gives hardware
+                  /// that is no faster than without the pragma
+                  THROW_ERROR("Loop pipelining with II=" + STR(userII) + " requested by the user for loop (BB" +
+                              STR(BBI.block->number) +
+                              ") is not faster than the non-pipelined schedule (maxII=" + STR(maxII) + ")");
+               }
+               doLP = try_II(userII);
+               if(!doLP)
                {
                   THROW_ERROR("Loop pipelining with II=" + STR(userII) + " requested by the user not possible");
                }
             }
             else
             {
-               for(unsigned II = minII; II < maxII; ++II)
+               for(unsigned II = minII; II < maxII && !doLP; ++II)
                {
-                  PRINT_DBG_MEX(DEBUG_LEVEL_VERBOSE, debug_level, "  .trying II=" + STR(II));
-                  bool res_sched = false;
-                  do
-                  {
-                     res_sched = exec<true>(operations, ctrl_steps, II, toBeScheduled, maxII, tabu_table);
-                     if(!res_sched && !tabu_table.empty())
-                     {
-                        clean_sched();
-                     }
-                  } while(!res_sched && !tabu_table.empty());
-                  if(res_sched)
-                  {
-                     doLP = true;
-                     INDENT_OUT_MEX(
-                         OUTPUT_LEVEL_MINIMUM, output_level,
-                         "---  II=" + STR(II) + " solution found" +
-                             (FB->is_function_pipelined() ? "" : (" for loop (BB" + STR(BBI.block->number) + ")")));
-                     HLS->Rsch->AddLoopPipelinedInfor(BBI.block->number, II);
-                     break;
-                  }
-                  else
-                  {
-                     clean_sched();
-                  }
+                  doLP = try_II(II);
                }
             }
             if(!doLP)
