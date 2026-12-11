@@ -296,7 +296,8 @@ endfunction"/>
           <port_o id="start_port" dir="OUT">
             <structural_type_descriptor type="BOOL" size="1"/>
           </port_o>
-          <NP_functionality LIBRARY="TestbenchFSM RESFILE RESET_ACTIVE RESET_CYCLES RESET_ALWAYS CLOCK_PERIOD MAX_SIM_CYCLES" VERILOG_PROVIDED="`ifdef VERILATOR
+          <parameter name="RAMULATOR_PERIOD_PS">0</parameter>
+          <NP_functionality LIBRARY="TestbenchFSM RESFILE RESET_ACTIVE RESET_CYCLES RESET_ALWAYS CLOCK_PERIOD MAX_SIM_CYCLES RAMULATOR_PERIOD_PS" VERILOG_PROVIDED="`ifdef VERILATOR
 timeunit 1ps;
 timeprecision 1ps;
 `endif
@@ -317,6 +318,14 @@ reg [$bits(STATE_READY)-1:0] state, state_next, state_succ, state_succ_next;
 reg rst, rst_next, setup, setup_next, start, start_next;
 integer rst_count, rst_count_next;
 time over_time;
+
+// The simulation result file uses two time units per accelerator cycle.
+// Ramulator runs in physical time, so convert sampled edges back to that scale.
+function automatic time result_time();
+  if(RAMULATOR_PERIOD_PS &gt; 0)
+    return 2 * time&apos;($realtime / (RAMULATOR_PERIOD_PS * 1ps));
+  return $time;
+endfunction
 
 initial
 begin
@@ -372,7 +381,7 @@ begin
     end
   STATE_SETUP:
     begin
-      automatic time start_time = $time + CLOCK_PERIOD;
+          automatic time start_time = result_time() + CLOCK_PERIOD;
       automatic time start_cycle = $rtoi($itor(start_time)/CLOCK_PERIOD);
       automatic integer res_file;
       if(setup_next)
@@ -388,7 +397,7 @@ begin
     end
   STATE_RUNNING:
     begin
-      automatic time curr_cycle = $rtoi($itor($time)/CLOCK_PERIOD);
+          automatic time curr_cycle = $rtoi($itor(result_time())/CLOCK_PERIOD);
       if(curr_cycle &gt;= over_time)
       begin
         automatic integer res_file;
@@ -401,7 +410,7 @@ begin
     end
   SIM_DONE:
     begin
-      automatic time curr_time = $time;
+          automatic time curr_time = result_time();
       automatic time curr_cycle = $rtoi($itor(curr_time)/CLOCK_PERIOD);
       automatic integer res_file;
       res_file = $fopen(RESFILE, &quot;a&quot;);
@@ -3226,6 +3235,52 @@ end
       </circuit>
     </cell>
     <cell>
+      <name>TestbenchRamulatorClock</name>
+      <circuit>
+        <module_o id="TestbenchRamulatorClock">
+          <structural_type_descriptor id_type="TestbenchRamulatorClock"/>
+          <port_o id="clock" dir="IN">
+            <structural_type_descriptor type="BOOL" size="1"/>
+          </port_o>
+          <port_o id="in_reset" dir="IN">
+            <structural_type_descriptor type="BOOL" size="1"/>
+          </port_o>
+          <port_o id="tick_event" dir="OUT">
+            <structural_type_descriptor type="BOOL" size="1"/>
+          </port_o>
+          <port_o id="period_ps" dir="OUT">
+            <structural_type_descriptor type="VECTOR_BOOL" size="1" vector_size="32"/>
+          </port_o>
+          <NP_functionality LIBRARY="TestbenchRamulatorClock"
+            VERILOG_PROVIDED="import &quot;DPI-C&quot; function int unsigned m_memory_period_ps();
+
+bit oscillator = 0;
+bit edge_reg = 0;
+int unsigned period_reg = 0;
+assign tick_event = edge_reg;
+assign period_ps = period_reg;
+always @(oscillator) edge_reg &lt;= oscillator;
+
+initial
+begin
+  // Anchor the native clock to the first accelerator edge out of reset.
+  // Keep the oscillator phase when the timing model is subsequently reset.
+  do
+  begin
+    @(posedge clock);
+    if(!in_reset) period_reg = m_memory_period_ps();
+  end while(period_reg == 0);
+  forever
+  begin
+    #(period_reg * 1ps);
+    oscillator = !oscillator;
+  end
+end
+"/>
+        </module_o>
+      </circuit>
+    </cell>
+    <cell>
       <name>TestbenchMEMRamulatorIntegrated</name>
       <circuit>
         <module_o id="TestbenchMEMRamulatorIntegrated">
@@ -3238,10 +3293,10 @@ end
           <parameter name="base_addr">1073741824</parameter>
           <parameter name="MEM_DUMP">0</parameter>
           <parameter name="MEM_DUMP_FILE">&quot;&quot;memdump.csv&quot;&quot;</parameter>
-          <parameter name="READ_FORWARD">1</parameter>
-          <parameter name="WRITE_FORWARD">1</parameter>
-          <parameter name="READ_RETURN">1</parameter>
-          <parameter name="WRITE_RETURN">1</parameter>
+          <parameter name="READ_FORWARD_FS">10000000</parameter>
+          <parameter name="WRITE_FORWARD_FS">10000000</parameter>
+          <parameter name="READ_RETURN_FS">10000000</parameter>
+          <parameter name="WRITE_RETURN_FS">10000000</parameter>
           <parameter name="QUEUE_SIZE">4</parameter>
           <port_o id="clock" dir="IN" is_clock="1">
             <structural_type_descriptor type="BOOL" size="1"/>
@@ -3289,7 +3344,8 @@ end
             <structural_type_descriptor type="VECTOR_BOOL" size="1" vector_size="1"/>
           </port_o>
           <NP_functionality
-            LIBRARY="TestbenchMEMRamulatorIntegrated index base_addr MEM_DUMP MEM_DUMP_FILE QUEUE_SIZE READ_FORWARD WRITE_FORWARD READ_RETURN WRITE_RETURN M_DataRdy M_Rdata_ram M_back_pressure M_tag Mout_oe_ram Mout_we_ram Mout_addr_ram Mout_data_ram_size Mout_Wdata_ram Mout_back_pressure Mout_tag"
+            LIBRARY="TestbenchMEMRamulatorIntegrated index base_addr MEM_DUMP MEM_DUMP_FILE QUEUE_SIZE READ_FORWARD_FS WRITE_FORWARD_FS READ_RETURN_FS WRITE_RETURN_FS M_DataRdy M_Rdata_ram M_back_pressure M_tag Mout_oe_ram Mout_we_ram Mout_addr_ram Mout_data_ram_size Mout_Wdata_ram Mout_back_pressure Mout_tag"
+            IP_COMPONENT="TestbenchRamulatorClock"
             VERILOG_PROVIDED="import &quot;DPI-C&quot; function int m_read_request
     (input shortint unsigned id,
      input shortint unsigned bitsize,
@@ -3306,7 +3362,7 @@ import &quot;DPI-C&quot; function int m_write_request_ch
      input ptr_t addr,
      input byte unsigned shift, input byte unsigned channel);
 import &quot;DPI-C&quot; function void m_memory_reset();
-import &quot;DPI-C&quot; function void m_memory_tick
+import &quot;DPI-C&quot; function void m_memory_tick_native
     (input longint unsigned cycle);
 
 localparam CHANNELS_NUMBER = BITSIZE_Mout_oe_ram,
@@ -3319,10 +3375,7 @@ localparam CHANNELS_NUMBER = BITSIZE_Mout_oe_ram,
 
 initial
 begin
-  if(READ_FORWARD != int'(READ_FORWARD) || WRITE_FORWARD != int'(WRITE_FORWARD) ||
-     READ_RETURN != int'(READ_RETURN) || WRITE_RETURN != int'(WRITE_RETURN) ||
-     READ_FORWARD &lt; 0 || WRITE_FORWARD &lt; 0 || READ_RETURN &lt; 0 || WRITE_RETURN &lt; 0 ||
-     QUEUE_SIZE &lt; 1 || CHANNELS_NUMBER &gt; 256 || BITSIZE_Rdata &gt; 4096 || BITSIZE_Wdata &gt; 4096)
+  if(QUEUE_SIZE &lt; 1 || CHANNELS_NUMBER &gt; 256 || BITSIZE_Rdata &gt; 4096 || BITSIZE_Wdata &gt; 4096)
   begin
     $fatal(1, &quot;Unsupported Ramulator minimal testbench dimensions&quot;);
   end
@@ -3347,21 +3400,46 @@ generate
   end
 endgenerate
 
-// All interfaces advance the idempotent MDPI clock before issuing requests.
-// Repeating the same cycle from another interface does not advance DRAM twice.
-reg [63 : 0] memory_cycle_reg = 0;
+
+// Both edge sources publish their events in the NBA region. A coincident
+// accelerator edge samples the signals that were visible before the DRAM tick.
+wire memory_edge;
+wire [31:0] memory_period_ps;
+TestbenchRamulatorClock memory_clock(.clock(clock), .in_reset(1RESET_VALUE),
+    .tick_event(memory_edge), .period_ps(memory_period_ps));
+wire [63:0] memory_period_fs = 64&apos;(memory_period_ps) * 1000;
+
+function automatic [63:0] delay_ticks(input [63:0] delay_fs, period_fs);
+  if(period_fs == 0) return 0;
+  return delay_fs / period_fs + (delay_fs % period_fs != 0 ? 64&apos;d1 : 64&apos;d0);
+endfunction
+wire [63:0] read_forward = delay_ticks(READ_FORWARD_FS, memory_period_fs);
+wire [63:0] write_forward = delay_ticks(WRITE_FORWARD_FS, memory_period_fs);
+wire [63:0] read_return = delay_ticks(READ_RETURN_FS, memory_period_fs);
+wire [63:0] write_return = delay_ticks(WRITE_RETURN_FS, memory_period_fs);
+
+bit frontend_edge = 0, frontend_reset = 1;
+bit frontend_edge_seen = 0, memory_edge_seen = 0;
+reg [63:0] memory_cycle_reg = 0;
 always @(posedge clock)
 begin
-  if(1RESET_VALUE)
+  frontend_reset &lt;= 1RESET_VALUE;
+  frontend_edge &lt;= !frontend_edge;
+end
+
+always @(frontend_edge or memory_edge)
+begin
+  automatic bit front_step = frontend_edge != frontend_edge_seen;
+  automatic bit memory_step = memory_edge != memory_edge_seen;
+  frontend_edge_seen = frontend_edge;
+  memory_edge_seen = memory_edge;
+  if(front_step &amp;&amp; frontend_reset)
   begin
     m_memory_reset();
     memory_cycle_reg &lt;= 0;
   end
-  else
-  begin
-    m_memory_tick(memory_cycle_reg + 1);
+  else if(memory_step &amp;&amp; !(1RESET_VALUE))
     memory_cycle_reg &lt;= memory_cycle_reg + 1;
-  end
 end
 
 genvar i;
@@ -3378,7 +3456,9 @@ generate
       logic [BITSIZE_tag - 1 : 0] tag;
     } request_t;
     request_t request_reg[0 : C_REQUEST - 1];
-    request_t request_in;
+    request_t request_in, request_sample;
+    bit request_sample_valid = 0, response_sample_pop = 0;
+    bit front_seen = 0, memory_seen = 0;
     request_t request_head;
     integer request_head_reg, request_tail_reg, request_count_reg;
     integer response_head_reg, response_tail_reg, response_count_reg;
@@ -3386,10 +3466,6 @@ generate
     reg [BITSIZE_Rdata - 1 : 0] response_data_reg[0 : C_RESPONSE - 1];
     reg [BITSIZE_tag - 1 : 0] response_tag_reg[0 : C_RESPONSE - 1];
     reg [63 : 0] response_due_reg[0 : C_RESPONSE - 1];
-    reg [63 : 0] completion_due_reg;
-    reg completion_valid_reg;
-    reg [BITSIZE_Rdata - 1 : 0] completion_data_reg;
-    reg [BITSIZE_tag - 1 : 0] completion_tag_reg;
     reg read_valid_reg[0 : C_RESPONSE - 1];
     integer read_driver_tag_reg[0 : C_RESPONSE - 1];
     reg [BITSIZE_tag - 1 : 0] read_tag_reg[0 : C_RESPONSE - 1];
@@ -3398,33 +3474,41 @@ generate
     wire [BITSIZE_addr - 1 : 0] address = Mout_addr_ram[BITSIZE_addr * i +: BITSIZE_addr];
     wire external_request = (Mout_oe_ram[i] || Mout_we_ram[i]) &amp;&amp; address &gt;= base_addr;
     wire request_push = external_request &amp;&amp; !Mout_back_pressure[i];
-    wire response_valid = response_count_reg != 0
-      ? memory_cycle_reg &gt;= response_due_reg[response_head_reg]
-      : completion_valid_reg &amp;&amp; memory_cycle_reg &gt;= completion_due_reg;
+    wire response_valid = !(1RESET_VALUE) &amp;&amp; response_count_reg != 0 &amp;&amp;
+                          memory_cycle_reg &gt;= response_due_reg[response_head_reg];
     wire response_pop = response_valid &amp;&amp; !M_back_pressure[i];
-    wire [BITSIZE_Rdata - 1 : 0] response_data = response_count_reg != 0
-                                                     ? response_data_reg[response_head_reg]
-                                                     : completion_data_reg;
-    wire [BITSIZE_tag - 1 : 0] response_tag = response_count_reg != 0
-                                                  ? response_tag_reg[response_head_reg]
-                                                  : completion_tag_reg;
+    wire [BITSIZE_Rdata - 1 : 0] response_data = response_data_reg[response_head_reg];
+    wire [BITSIZE_tag - 1 : 0] response_tag = response_tag_reg[response_head_reg];
 
-    assign request_in = {memory_cycle_reg + (Mout_we_ram[i] ? WRITE_FORWARD : READ_FORWARD),
-                         Mout_we_ram[i], address,
+    assign request_in = {64&apos;d0, Mout_we_ram[i], address,
                          Mout_data_ram_size[BITSIZE_Wsize * i +: BITSIZE_Wsize],
                          Mout_Wdata_ram[BITSIZE_Wdata * i +: BITSIZE_Wdata],
                          Mout_tag[BITSIZE_tag * i +: BITSIZE_tag]};
-    assign request_head = request_count_reg != 0 ? request_reg[request_head_reg] : request_in;
+    assign request_head = request_reg[request_head_reg];
+
     // One shared credit budget covers ingress, Ramulator service and return.
     // Registered occupancy avoids a combinational cycle through the NoC.
     assign Mout_back_pressure[i] = external_request &amp;&amp;
                                   request_count_reg + response_reserved_reg &gt;= QUEUE_SIZE;
     assign M_DataRdy[i] = response_valid;
-    assign M_Rdata_ram[BITSIZE_Rdata * i +: BITSIZE_Rdata] = response_valid ? response_data : '0;
-    assign M_tag[BITSIZE_tag * i +: BITSIZE_tag] = response_valid ? response_tag : '0;
+    assign M_Rdata_ram[BITSIZE_Rdata * i +: BITSIZE_Rdata] = response_valid ? response_data : &apos;0;
+    assign M_tag[BITSIZE_tag * i +: BITSIZE_tag] = response_valid ? response_tag : &apos;0;
 
     always @(posedge clock)
+    begin
+      request_sample_valid &lt;= request_push;
+      response_sample_pop &lt;= response_pop;
+      if(request_push) request_sample &lt;= request_in;
+      if(!(1RESET_VALUE) &amp;&amp; Mout_oe_ram[i] &amp;&amp; Mout_we_ram[i])
+        $fatal(1, &quot;Concurrent minimal read and write on channel %0d&quot;, i);
+    end
+
+    always @(frontend_edge or memory_edge)
     begin : memory_channel
+      automatic bit front_step = frontend_edge != front_seen;
+      automatic bit memory_step = memory_edge != memory_seen &amp;&amp; !(1RESET_VALUE);
+      automatic bit push = front_step &amp;&amp; request_sample_valid;
+      automatic bit pop = front_step &amp;&amp; response_sample_pop;
       automatic logic [4095 : 0] data;
       automatic integer result;
       automatic integer match_slot;
@@ -3438,7 +3522,9 @@ generate
       automatic reg [63 : 0] completion_due;
       automatic reg [BITSIZE_Rdata - 1 : 0] completion_data;
       automatic reg [BITSIZE_tag - 1 : 0] completion_tag;
-      if(1RESET_VALUE)
+      front_seen = frontend_edge;
+      memory_seen = memory_edge;
+      if(front_step &amp;&amp; frontend_reset)
       begin
         request_head_reg &lt;= 0;
         request_tail_reg &lt;= 0;
@@ -3447,155 +3533,144 @@ generate
         response_tail_reg &lt;= 0;
         response_count_reg &lt;= 0;
         response_reserved_reg &lt;= 0;
-        completion_valid_reg &lt;= 0;
-        completion_data_reg &lt;= 0;
-        completion_tag_reg &lt;= 0;
         for(scan = 0; scan &lt; C_RESPONSE; scan = scan + 1)
         begin
           read_valid_reg[scan] &lt;= 0;
         end
       end
-      else
+      else if(front_step || memory_step)
       begin
         request_count_next = request_count_reg;
         response_count_next = response_count_reg;
-        response_reserved_next = response_reserved_reg - (response_pop ? 1 : 0);
+        response_reserved_next = response_reserved_reg - (pop ? 1 : 0);
         request_pop = 0;
         completion_valid = 0;
         completion_data = 0;
         completion_tag = 0;
-        completion_due = memory_cycle_reg + READ_RETURN;
-        m_memory_tick(memory_cycle_reg + 1);
-        data = 0;
-
-        if(response_count_reg != 0 &amp;&amp; response_pop)
+        completion_due = memory_cycle_reg + read_return;
+        if(pop)
         begin
           response_head_reg &lt;= (response_head_reg + 1) % C_RESPONSE;
           response_count_next = response_count_next - 1;
         end
-        if(completion_valid_reg &amp;&amp; !(response_count_reg == 0 &amp;&amp; response_pop))
+        if(memory_step)
         begin
-          if(response_count_next == C_RESPONSE)
-          begin
-            $fatal(1, &quot;Ramulator minimal response FIFO overflow&quot;);
-          end
-          response_data_reg[response_tail_reg] &lt;= completion_data_reg;
-          response_tag_reg[response_tail_reg] &lt;= completion_tag_reg;
-          response_due_reg[response_tail_reg] &lt;= completion_due_reg;
-          response_tail_reg &lt;= (response_tail_reg + 1) % C_RESPONSE;
-          response_count_next = response_count_next + 1;
-        end
-
-        // A completion is identified by its full driver tag. No truncated tag map.
-        result = 0;
-        for(scan = 0; scan &lt; C_RESPONSE; scan = scan + 1)
-        begin
-          if(read_valid_reg[scan])
-          begin
-            result = 1;
-          end
-        end
-        if(result != 0)
-        begin
-          result = m_read_complete_ch(index, i[7 : 0], data);
-        end
-        if(result &gt; 0)
-        begin
-          match_slot = -1;
+          // All channels advance the same idempotent native tick before accessing memory.
+          m_memory_tick_native(memory_cycle_reg + 1);
+          data = 0;
+          // A completion is identified by its full driver tag. No truncated tag map.
+          result = 0;
           for(scan = 0; scan &lt; C_RESPONSE; scan = scan + 1)
           begin
-            if(read_valid_reg[scan] &amp;&amp; read_driver_tag_reg[scan] == result)
+            if(read_valid_reg[scan])
             begin
-              match_slot = scan;
+              result = 1;
             end
           end
-          if(match_slot == -1)
+          if(result != 0)
           begin
-            $fatal(1, &quot;Unknown Ramulator minimal completion tag %0d&quot;, result);
+            result = m_read_complete_ch(index, i[7 : 0], data);
           end
-          completion_valid = 1;
-          completion_data = data[BITSIZE_Rdata - 1 : 0];
-          completion_tag = read_tag_reg[match_slot];
-          read_valid_reg[match_slot] &lt;= 0;
-          if(MEM_DUMP)
+          if(result &lt; 0) $fatal(1, &quot;Ramulator minimal completion failed&quot;);
+          if(result &gt; 0)
           begin
-            $fwrite(dump_file, &quot;%0d,r,%0X,%0d,%0X\n&quot;, i, read_addr_reg[match_slot], BITSIZE_Rdata,
-                    completion_data);
-          end
-        end
-
-        free_slot = -1;
-        for(scan = 0; scan &lt; C_RESPONSE; scan = scan + 1)
-        begin
-          if(!read_valid_reg[scan] &amp;&amp; free_slot == -1)
-          begin
-            free_slot = scan;
-          end
-        end
-        if((request_count_reg != 0 || request_push) &amp;&amp; request_head.eligible &lt;= memory_cycle_reg &amp;&amp;
-           response_reserved_next &lt; C_RESPONSE)
-        begin
-          if(request_head.we &amp;&amp; !completion_valid)
-          begin
-            data = 0;
-            data[BITSIZE_Wdata - 1 : 0] = request_head.data;
-            result = m_write_request_ch(index, data, request_head.size, request_head.addr, 0, i[7:0]);
-            if(result &gt; 0)
+            match_slot = -1;
+            for(scan = 0; scan &lt; C_RESPONSE; scan = scan + 1)
             begin
-              request_pop = 1;
-              completion_valid = 1;
-              completion_tag = request_head.tag;
-              completion_due = memory_cycle_reg + WRITE_RETURN;
-              if(MEM_DUMP)
+              if(read_valid_reg[scan] &amp;&amp; read_driver_tag_reg[scan] == result)
               begin
-                $fwrite(dump_file, &quot;%0d,w,%0X,%0d,%0X\n&quot;, i, request_head.addr, request_head.size,
-                        request_head.data);
+                match_slot = scan;
               end
             end
-          end
-          else if(!request_head.we &amp;&amp; free_slot != -1)
-          begin
-            result = m_read_request(index, BITSIZE_Rdata, request_head.addr, i[7 : 0]);
-            if(result &gt; 0)
+            if(match_slot == -1)
             begin
-              request_pop = 1;
-              read_valid_reg[free_slot] &lt;= 1;
-              read_driver_tag_reg[free_slot] &lt;= result;
-              read_tag_reg[free_slot] &lt;= request_head.tag;
-              read_addr_reg[free_slot] &lt;= request_head.addr;
+              $fatal(1, &quot;Unknown Ramulator minimal completion tag %0d&quot;, result);
+            end
+            completion_valid = 1;
+            completion_data = data[BITSIZE_Rdata - 1 : 0];
+            completion_tag = read_tag_reg[match_slot];
+            read_valid_reg[match_slot] &lt;= 0;
+            if(MEM_DUMP)
+            begin
+              $fwrite(dump_file, &quot;%0d,r,%0X,%0d,%0X\n&quot;, i, read_addr_reg[match_slot], BITSIZE_Rdata,
+                      completion_data);
             end
           end
-          if(result &lt; 0)
+
+          free_slot = -1;
+          for(scan = 0; scan &lt; C_RESPONSE; scan = scan + 1)
           begin
-            $fatal(1, &quot;Ramulator minimal request failed&quot;);
+            if(!read_valid_reg[scan] &amp;&amp; free_slot == -1)
+            begin
+              free_slot = scan;
+            end
           end
+          if(request_count_reg != 0 &amp;&amp; request_head.eligible &lt;= memory_cycle_reg &amp;&amp;
+             response_reserved_next &lt; C_RESPONSE)
+          begin
+            if(request_head.we &amp;&amp; !completion_valid)
+            begin
+              data = 0;
+              data[BITSIZE_Wdata - 1 : 0] = request_head.data;
+              result = m_write_request_ch(index, data, request_head.size, request_head.addr, 0, i[7:0]);
+              if(result &gt; 0)
+              begin
+                request_pop = 1;
+                completion_valid = 1;
+                completion_tag = request_head.tag;
+                completion_due = memory_cycle_reg + write_return;
+                if(MEM_DUMP)
+                begin
+                  $fwrite(dump_file, &quot;%0d,w,%0X,%0d,%0X\n&quot;, i, request_head.addr, request_head.size,
+                          request_head.data);
+                end
+              end
+            end
+            else if(!request_head.we &amp;&amp; free_slot != -1)
+            begin
+              result = m_read_request(index, BITSIZE_Rdata, request_head.addr, i[7 : 0]);
+              if(result &gt; 0)
+              begin
+                request_pop = 1;
+                read_valid_reg[free_slot] &lt;= 1;
+                read_driver_tag_reg[free_slot] &lt;= result;
+                read_tag_reg[free_slot] &lt;= request_head.tag;
+                read_addr_reg[free_slot] &lt;= request_head.addr;
+              end
+            end
+            if(result &lt; 0)
+            begin
+              $fatal(1, &quot;Ramulator minimal request failed&quot;);
+            end
+          end
+        end
+        if(completion_valid)
+        begin
+          if(response_count_next == C_RESPONSE)
+            $fatal(1, &quot;Ramulator minimal response FIFO overflow&quot;);
+          response_data_reg[response_tail_reg] &lt;= completion_data;
+          response_tag_reg[response_tail_reg] &lt;= completion_tag;
+          response_due_reg[response_tail_reg] &lt;= completion_due;
+          response_tail_reg &lt;= (response_tail_reg + 1) % C_RESPONSE;
+          response_count_next = response_count_next + 1;
         end
         if(request_pop)
         begin
           response_reserved_next = response_reserved_next + 1;
-          if(request_count_reg != 0)
-          begin
-            request_head_reg &lt;= (request_head_reg + 1) % C_REQUEST;
-            request_count_next = request_count_next - 1;
-          end
+          request_head_reg &lt;= (request_head_reg + 1) % C_REQUEST;
+          request_count_next = request_count_next - 1;
         end
-        if(request_push &amp;&amp; !(request_pop &amp;&amp; request_count_reg == 0))
+        if(push)
         begin
-          request_reg[request_tail_reg] &lt;= request_in;
+          request_reg[request_tail_reg] &lt;= {memory_cycle_reg + (request_sample.we ? write_forward : read_forward),
+                                            request_sample.we, request_sample.addr, request_sample.size,
+                                            request_sample.data, request_sample.tag};
           request_tail_reg &lt;= (request_tail_reg + 1) % C_REQUEST;
           request_count_next = request_count_next + 1;
         end
         request_count_reg &lt;= request_count_next;
         response_count_reg &lt;= response_count_next;
         response_reserved_reg &lt;= response_reserved_next;
-        completion_valid_reg &lt;= completion_valid;
-        completion_due_reg &lt;= completion_due;
-        completion_data_reg &lt;= completion_data;
-        completion_tag_reg &lt;= completion_tag;
-        if(Mout_oe_ram[i] &amp;&amp; Mout_we_ram[i])
-        begin
-          $fatal(1, &quot;Concurrent minimal read and write on channel %0d&quot;, i);
-        end
       end
     end
   end
@@ -3615,10 +3690,10 @@ endgenerate
           <structural_type_descriptor id_type="TestbenchMEMAXIRamulatorIntegrated"/>
           <parameter name="index">0</parameter>
           <parameter name="AXI_PORT_ID">0</parameter>
-          <parameter name="READ_FORWARD">1</parameter>
-          <parameter name="WRITE_FORWARD">1</parameter>
-          <parameter name="READ_RETURN">1</parameter>
-          <parameter name="WRITE_RETURN">1</parameter>
+          <parameter name="READ_FORWARD_FS">10000000</parameter>
+          <parameter name="WRITE_FORWARD_FS">10000000</parameter>
+          <parameter name="READ_RETURN_FS">10000000</parameter>
+          <parameter name="WRITE_RETURN_FS">10000000</parameter>
           <parameter name="QUEUE_SIZE">4</parameter>
           <port_o id="clock" dir="IN" is_clock="1">
             <structural_type_descriptor type="BOOL" size="1"/>
@@ -3759,7 +3834,8 @@ endgenerate
             <structural_type_descriptor type="BOOL" size="1"/>
           </port_o>
           <NP_functionality
-            LIBRARY="TestbenchMEMAXIRamulatorIntegrated index AXI_PORT_ID QUEUE_SIZE READ_FORWARD WRITE_FORWARD READ_RETURN WRITE_RETURN arid araddr arlen arsize arburst arlock arcache arprot arqos arregion aruser rid rdata rresp ruser awid awaddr awlen awsize awburst awlock awcache awprot awqos awregion awuser wdata wstrb wuser bid bresp buser"
+            LIBRARY="TestbenchMEMAXIRamulatorIntegrated index AXI_PORT_ID QUEUE_SIZE READ_FORWARD_FS WRITE_FORWARD_FS READ_RETURN_FS WRITE_RETURN_FS arid araddr arlen arsize arburst arlock arcache arprot arqos arregion aruser rid rdata rresp ruser awid awaddr awlen awsize awburst awlock awcache awprot awqos awregion awuser wdata wstrb wuser bid bresp buser"
+            IP_COMPONENT="TestbenchRamulatorClock"
             VERILOG_PROVIDED="// SPDX-License-Identifier: MIT
 localparam integer BITSIZE_data = BITSIZE_rdata;
 localparam integer BYTES_PER_WORD = BITSIZE_data &gt;= 8 ? BITSIZE_data / 8 : 1;
@@ -3811,15 +3887,15 @@ assign rvalid = !(1RESET_VALUE) &amp;&amp; ar_count_reg != 0 &amp;&amp;
                 ar_data_valid_reg[ar_head_reg][ar_beat_reg] &amp;&amp;
                 memory_cycle_reg &gt;= ar_return_due_reg[ar_head_reg][ar_beat_reg];
 assign rlast = rvalid &amp;&amp; ar_beat_reg == ar_len_reg[ar_head_reg];
-assign rid = rvalid ? ar_id_reg[ar_head_reg] : '0;
-assign rdata = rvalid ? ar_data_reg[ar_head_reg][ar_beat_reg] : '0;
-assign rresp = rvalid ? ar_resp_reg[ar_head_reg] : '0;
-assign ruser = '0;
+assign rid = rvalid ? ar_id_reg[ar_head_reg] : &apos;0;
+assign rdata = rvalid ? ar_data_reg[ar_head_reg][ar_beat_reg] : &apos;0;
+assign rresp = rvalid ? ar_resp_reg[ar_head_reg] : &apos;0;
+assign ruser = &apos;0;
 assign bvalid = !(1RESET_VALUE) &amp;&amp; aw_count_reg != 0 &amp;&amp; aw_complete_reg[aw_head_reg] &amp;&amp;
                 memory_cycle_reg &gt;= aw_return_due_reg[aw_head_reg];
-assign bid = bvalid ? aw_id_reg[aw_head_reg] : '0;
-assign bresp = bvalid ? aw_resp_reg[aw_head_reg] : '0;
-assign buser = '0;
+assign bid = bvalid ? aw_id_reg[aw_head_reg] : &apos;0;
+assign bresp = bvalid ? aw_resp_reg[aw_head_reg] : &apos;0;
+assign buser = &apos;0;
 wire ar_push = arvalid &amp;&amp; arready, aw_push = awvalid &amp;&amp; awready, w_push = wvalid &amp;&amp; wready;
 wire r_pop = rvalid &amp;&amp; rready, b_pop = bvalid &amp;&amp; bready;
 wire ar_pop = r_pop &amp;&amp; rlast;
@@ -3832,27 +3908,85 @@ import &quot;DPI-C&quot; function int m_write_request_ch(input shortint unsigned
     input logic [4095:0] data, input shortint unsigned bitsize,
     input ptr_t addr, input byte unsigned shift, input byte unsigned channel);
 import &quot;DPI-C&quot; function void m_memory_reset();
-import &quot;DPI-C&quot; function void m_memory_tick(input longint unsigned cycle);
+import &quot;DPI-C&quot; function void m_memory_tick_native(input longint unsigned cycle);
 initial
 begin
-  if(READ_FORWARD != int'(READ_FORWARD) || WRITE_FORWARD != int'(WRITE_FORWARD) ||
-     READ_RETURN != int'(READ_RETURN) || WRITE_RETURN != int'(WRITE_RETURN) ||
-     QUEUE_SIZE &lt; 2 || BITSIZE_data &gt; 4096 ||
-     READ_FORWARD &lt; 0 || WRITE_FORWARD &lt; 0 || READ_RETURN &lt; 0 || WRITE_RETURN &lt; 0)
+  if(QUEUE_SIZE &lt; 2 || BITSIZE_data &gt; 4096)
     $fatal(1, &quot;Unsupported Ramulator AXI testbench dimensions or delays&quot;);
 end
 
-// One rising-edge owner for descriptors, data, timing and handshakes. Every
-// backend calls the idempotent central tick first: ordering of HDL processes
-// cannot move a request across a DRAM tick. State is published using NBA only.
+
+// Both edge sources publish their events in the NBA region. A coincident
+// accelerator edge samples the signals that were visible before the DRAM tick.
+wire memory_edge;
+wire [31:0] memory_period_ps;
+TestbenchRamulatorClock memory_clock(.clock(clock), .in_reset(1RESET_VALUE),
+    .tick_event(memory_edge), .period_ps(memory_period_ps));
+wire [63:0] memory_period_fs = 64&apos;(memory_period_ps) * 1000;
+
+function automatic [63:0] delay_ticks(input [63:0] delay_fs, period_fs);
+  if(period_fs == 0) return 0;
+  return delay_fs / period_fs + (delay_fs % period_fs != 0 ? 64&apos;d1 : 64&apos;d0);
+endfunction
+wire [63:0] read_forward = delay_ticks(READ_FORWARD_FS, memory_period_fs);
+wire [63:0] write_forward = delay_ticks(WRITE_FORWARD_FS, memory_period_fs);
+wire [63:0] read_return = delay_ticks(READ_RETURN_FS, memory_period_fs);
+wire [63:0] write_return = delay_ticks(WRITE_RETURN_FS, memory_period_fs);
+
+bit frontend_edge = 0, frontend_reset = 1;
+bit frontend_edge_seen = 0, memory_edge_seen = 0;
 always @(posedge clock)
+begin
+  frontend_reset &lt;= 1RESET_VALUE;
+  frontend_edge &lt;= !frontend_edge;
+end
+
+typedef struct packed
+{
+  logic [BITSIZE_id - 1:0] id;
+  logic [BITSIZE_addr - 1:0] addr;
+  logic [BITSIZE_arlen - 1:0] len;
+  logic [BITSIZE_arsize - 1:0] size;
+  logic [BITSIZE_arburst - 1:0] burst;
+} address_sample_t;
+address_sample_t ar_sample, aw_sample;
+reg [BITSIZE_data - 1:0] w_sample_data;
+reg [BITSIZE_wstrb - 1:0] w_sample_strb;
+bit w_sample_last;
+bit ar_sample_push, aw_sample_push, w_sample_push, ar_sample_pop, r_sample_pop, b_sample_pop;
+
+always @(posedge clock)
+begin
+  ar_sample_push &lt;= ar_push;
+  aw_sample_push &lt;= aw_push;
+  w_sample_push &lt;= w_push;
+  ar_sample_pop &lt;= ar_pop;
+  r_sample_pop &lt;= r_pop;
+  b_sample_pop &lt;= b_pop;
+  if(ar_push) ar_sample &lt;= {arid, araddr, arlen, arsize, arburst};
+  if(aw_push) aw_sample &lt;= {awid, awaddr, awlen, awsize, awburst};
+  if(w_push)
+  begin
+    w_sample_data &lt;= wdata;
+    w_sample_strb &lt;= wstrb;
+    w_sample_last &lt;= wlast;
+  end
+end
+
+// The scheduler owns descriptor and response state on both edge sources.
+// The accelerator snapshot is consumed once and service runs on DRAM ticks.
+always @(frontend_edge or memory_edge)
 begin : ramulator_backend
+  automatic bit front_step = frontend_edge != frontend_edge_seen;
+  automatic bit memory_step = memory_edge != memory_edge_seen &amp;&amp; !(1RESET_VALUE);
   automatic logic [4095:0] data;
   automatic integer result, slot, beat, scan, match_count, issue_slot, owner, match_slot, match_beat;
   automatic integer offset, length, ar_count_next, aw_count_next, w_count_next, beat_bytes;
   automatic ptr_t address, beat_start, beat_stop;
   automatic reg write_finished, write_final;
-  if(1RESET_VALUE)
+  frontend_edge_seen = frontend_edge;
+  memory_edge_seen = memory_edge;
+  if(front_step &amp;&amp; frontend_reset)
   begin
     m_memory_reset();
     memory_cycle_reg &lt;= 0;
@@ -3864,8 +3998,8 @@ begin : ramulator_backend
     for(slot = 0; slot &lt; C_AR; slot = slot + 1)
     begin
       ar_issued_reg[slot] &lt;= 0;
-      ar_driver_tag_reg[slot] &lt;= '0;
-      ar_data_valid_reg[slot] &lt;= '0;
+      ar_driver_tag_reg[slot] &lt;= &apos;0;
+      ar_data_valid_reg[slot] &lt;= &apos;0;
     end
     for(slot = 0; slot &lt; C_AW; slot = slot + 1)
     begin
@@ -3873,163 +4007,166 @@ begin : ramulator_backend
       aw_committed_reg[slot] &lt;= 0;
     end
   end
-  else
+  else if(front_step || memory_step)
   begin
     // Inactive generated AXI placeholders can have one-bit data ports.
-    if((ar_push || aw_push || w_push) &amp;&amp; BITSIZE_data % 8 != 0)
+    if(front_step &amp;&amp; (ar_sample_push || aw_sample_push || w_sample_push) &amp;&amp; BITSIZE_data % 8 != 0)
       $fatal(1, &quot;Active AXI data ports must have a whole number of byte lanes&quot;);
-    m_memory_tick(memory_cycle_reg + 1);
-    memory_cycle_reg &lt;= memory_cycle_reg + 1;
     ar_count_next = ar_count_reg; aw_count_next = aw_count_reg; w_count_next = w_count_reg;
-    if(r_pop)
+    if(front_step &amp;&amp; r_sample_pop)
     begin
       ar_data_valid_reg[ar_head_reg][ar_beat_reg] &lt;= 0;
-      ar_beat_reg &lt;= rlast ? 0 : ar_beat_reg + 1;
+      ar_beat_reg &lt;= ar_sample_pop ? 0 : ar_beat_reg + 1;
     end
-    if(ar_pop)
+    if(front_step &amp;&amp; ar_sample_pop)
     begin
       ar_head_reg &lt;= (ar_head_reg + 1) % C_AR;
       ar_count_next = ar_count_next - 1;
     end
-    if(b_pop)
+    if(front_step &amp;&amp; b_sample_pop)
     begin
       aw_complete_reg[aw_head_reg] &lt;= 0;
       aw_head_reg &lt;= (aw_head_reg + 1) % C_AW;
       aw_count_next = aw_count_next - 1;
     end
 
-    result = 0;
-    for(slot = 0; slot &lt; C_AR; slot = slot + 1)
-      for(beat = 0; beat &lt; 256; beat = beat + 1)
-        if(ar_driver_tag_reg[slot][beat] != 0) result = 1;
-    data = 0;
-    if(result != 0) result = m_read_complete_ch(index, AXI_PORT_ID[7:0], data);
-    if(result &lt; 0) $fatal(1, &quot;Ramulator AXI completion failed&quot;);
-    if(result &gt; 0)
+    if(memory_step)
     begin
-      match_count = 0; match_slot = 0; match_beat = 0;
+      m_memory_tick_native(memory_cycle_reg + 1);
+      memory_cycle_reg &lt;= memory_cycle_reg + 1;
+      result = 0;
       for(slot = 0; slot &lt; C_AR; slot = slot + 1)
         for(beat = 0; beat &lt; 256; beat = beat + 1)
-          if(ar_driver_tag_reg[slot][beat] == result)
-          begin
-            match_slot = slot; match_beat = beat;
-            match_count = match_count + 1;
-          end
-      if(match_count != 1) $fatal(1, &quot;Unknown or duplicate Ramulator AXI tag %0d&quot;, result);
-      data = data &lt;&lt; (8 * ar_lane_reg[match_slot][match_beat]);
-      ar_data_reg[match_slot][match_beat] &lt;= data[BITSIZE_data-1:0];
-      ar_data_valid_reg[match_slot][match_beat] &lt;= 1;
-      ar_return_due_reg[match_slot][match_beat] &lt;= memory_cycle_reg + READ_RETURN;
-      ar_driver_tag_reg[match_slot][match_beat] &lt;= 0;
-    end
-
-    issue_slot = -1;
-    for(scan = 0; scan &lt; ar_count_reg; scan = scan + 1)
-    begin
-      slot = (ar_head_reg + scan) % C_AR;
-      if(issue_slot == -1 &amp;&amp; ar_issued_reg[slot] &lt;= ar_len_reg[slot] &amp;&amp;
-         memory_cycle_reg &gt;= ar_due_reg[slot]) issue_slot = slot;
-    end
-    if(issue_slot != -1)
-    begin
-      slot = issue_slot; beat = ar_issued_reg[slot];
-      if(ar_burst_reg[slot] == 0 || beat == 0) address = ar_addr_reg[slot];
-      else if(ar_burst_reg[slot] == 1)
-        address = (ar_addr_reg[slot] / (1 &lt;&lt; ar_size_reg[slot]) + beat) * (1 &lt;&lt; ar_size_reg[slot]);
-      else $fatal(1, &quot;Unsupported AXI read burst type&quot;);
-      // DRAM sees only the bytes of this beat: a narrow beat on a wide bus is
-      // not a full-width access. The returned bytes keep their AXI lanes.
-      // An unaligned beat (the first of an INCR burst, every one of a FIXED
-      // burst) holds only the bytes from its address to the next beat-size
-      // boundary, which never crosses the bus word.
-      beat_bytes = 1 &lt;&lt; ar_size_reg[slot];
-      if(beat_bytes &gt; BYTES_PER_WORD) $fatal(1, &quot;AXI ARSIZE exceeds the read data width&quot;);
-      beat_start = address;
-      beat_stop = (address / beat_bytes + 1) * beat_bytes;
-      result = m_read_request(index, 16'(8 * (beat_stop - beat_start)), beat_start, AXI_PORT_ID[7:0]);
-      if(result &lt; 0) $fatal(1, &quot;Ramulator AXI read request failed&quot;);
+          if(ar_driver_tag_reg[slot][beat] != 0) result = 1;
+      data = 0;
+      if(result != 0) result = m_read_complete_ch(index, AXI_PORT_ID[7:0], data);
+      if(result &lt; 0) $fatal(1, &quot;Ramulator AXI completion failed&quot;);
       if(result &gt; 0)
       begin
-        ar_driver_tag_reg[slot][beat] &lt;= result;
-        ar_lane_reg[slot][beat] &lt;= 12'(beat_start % BYTES_PER_WORD);
-        ar_issued_reg[slot] &lt;= beat + 1;
+        match_count = 0; match_slot = 0; match_beat = 0;
+        for(slot = 0; slot &lt; C_AR; slot = slot + 1)
+          for(beat = 0; beat &lt; 256; beat = beat + 1)
+            if(ar_driver_tag_reg[slot][beat] == result)
+            begin
+              match_slot = slot; match_beat = beat;
+              match_count = match_count + 1;
+            end
+        if(match_count != 1) $fatal(1, &quot;Unknown or duplicate Ramulator AXI tag %0d&quot;, result);
+        data = data &lt;&lt; (8 * ar_lane_reg[match_slot][match_beat]);
+        ar_data_reg[match_slot][match_beat] &lt;= data[BITSIZE_data-1:0];
+        ar_data_valid_reg[match_slot][match_beat] &lt;= 1;
+        ar_return_due_reg[match_slot][match_beat] &lt;= memory_cycle_reg + read_return;
+        ar_driver_tag_reg[match_slot][match_beat] &lt;= 0;
       end
-    end
 
-    owner = -1;
-    for(scan = 0; scan &lt; aw_count_reg; scan = scan + 1)
-    begin
-      slot = (aw_head_reg + scan) % C_AW;
-      if(owner == -1 &amp;&amp; !aw_complete_reg[slot]) owner = slot;
-    end
-    if(owner != -1 &amp;&amp; w_count_reg != 0 &amp;&amp; memory_cycle_reg &gt;= aw_due_reg[owner] &amp;&amp;
-       memory_cycle_reg &gt;= w_due_reg[w_head_reg])
-    begin
-      beat = aw_committed_reg[owner];
-      write_final = beat == aw_len_reg[owner];
-      if(w_last_reg[w_head_reg] != write_final) $fatal(1, &quot;AXI WLAST mismatch&quot;);
-      if(aw_burst_reg[owner] == 0 || beat == 0) address = aw_addr_reg[owner];
-      else if(aw_burst_reg[owner] == 1)
-        address = (aw_addr_reg[owner] / (1 &lt;&lt; aw_size_reg[owner]) + beat) * (1 &lt;&lt; aw_size_reg[owner]);
-      else $fatal(1, &quot;Unsupported AXI write burst type&quot;);
-      address = (address / BYTES_PER_WORD) * BYTES_PER_WORD;
-      offset = write_offset_reg;
-      while(offset &lt; BITSIZE_wstrb &amp;&amp; !w_strb_reg[w_head_reg][offset]) offset = offset + 1;
-      length = 0;
-      while(offset + length &lt; BITSIZE_wstrb &amp;&amp; w_strb_reg[w_head_reg][offset + length]) length = length + 1;
-      if(length != 0)
+      issue_slot = -1;
+      for(scan = 0; scan &lt; ar_count_reg; scan = scan + 1)
       begin
-        data = 0; data[BITSIZE_data-1:0] = w_data_reg[w_head_reg] &gt;&gt; (8 * offset);
-        result = m_write_request_ch(index, data, 8 * length, address + offset, 0, AXI_PORT_ID[7:0]);
-        if(result &lt; 0) $fatal(1, &quot;Ramulator AXI write request failed&quot;);
+        slot = (ar_head_reg + scan) % C_AR;
+        if(issue_slot == -1 &amp;&amp; ar_issued_reg[slot] &lt;= ar_len_reg[slot] &amp;&amp;
+           memory_cycle_reg &gt;= ar_due_reg[slot]) issue_slot = slot;
+      end
+      if(issue_slot != -1)
+      begin
+        slot = issue_slot; beat = ar_issued_reg[slot];
+        if(ar_burst_reg[slot] == 0 || beat == 0) address = ar_addr_reg[slot];
+        else if(ar_burst_reg[slot] == 1)
+          address = (ar_addr_reg[slot] / (1 &lt;&lt; ar_size_reg[slot]) + beat) * (1 &lt;&lt; ar_size_reg[slot]);
+        else $fatal(1, &quot;Unsupported AXI read burst type&quot;);
+        // DRAM sees only the bytes of this beat: a narrow beat on a wide bus is
+        // not a full-width access. The returned bytes keep their AXI lanes.
+        // An unaligned beat (the first of an INCR burst, every one of a FIXED
+        // burst) holds only the bytes from its address to the next beat-size
+        // boundary, which never crosses the bus word.
+        beat_bytes = 1 &lt;&lt; ar_size_reg[slot];
+        if(beat_bytes &gt; BYTES_PER_WORD) $fatal(1, &quot;AXI ARSIZE exceeds the read data width&quot;);
+        beat_start = address;
+        beat_stop = (address / beat_bytes + 1) * beat_bytes;
+        result = m_read_request(index, 16&apos;(8 * (beat_stop - beat_start)), beat_start, AXI_PORT_ID[7:0]);
+        if(result &lt; 0) $fatal(1, &quot;Ramulator AXI read request failed&quot;);
         if(result &gt; 0)
         begin
-          offset = offset + length;
-          while(offset &lt; BITSIZE_wstrb &amp;&amp; !w_strb_reg[w_head_reg][offset]) offset = offset + 1;
+          ar_driver_tag_reg[slot][beat] &lt;= result;
+          ar_lane_reg[slot][beat] &lt;= 12&apos;(beat_start % BYTES_PER_WORD);
+          ar_issued_reg[slot] &lt;= beat + 1;
         end
       end
-      write_finished = offset == BITSIZE_wstrb;
-      write_offset_reg &lt;= write_finished ? 0 : offset;
-      if(write_finished)
+
+      owner = -1;
+      for(scan = 0; scan &lt; aw_count_reg; scan = scan + 1)
       begin
-        w_head_reg &lt;= (w_head_reg + 1) % C_W; w_count_next = w_count_next - 1;
-        aw_committed_reg[owner] &lt;= beat + 1;
-        if(write_final)
+        slot = (aw_head_reg + scan) % C_AW;
+        if(owner == -1 &amp;&amp; !aw_complete_reg[slot]) owner = slot;
+      end
+      if(owner != -1 &amp;&amp; w_count_reg != 0 &amp;&amp; memory_cycle_reg &gt;= aw_due_reg[owner] &amp;&amp;
+         memory_cycle_reg &gt;= w_due_reg[w_head_reg])
+      begin
+        beat = aw_committed_reg[owner];
+        write_final = beat == aw_len_reg[owner];
+        if(w_last_reg[w_head_reg] != write_final) $fatal(1, &quot;AXI WLAST mismatch&quot;);
+        if(aw_burst_reg[owner] == 0 || beat == 0) address = aw_addr_reg[owner];
+        else if(aw_burst_reg[owner] == 1)
+          address = (aw_addr_reg[owner] / (1 &lt;&lt; aw_size_reg[owner]) + beat) * (1 &lt;&lt; aw_size_reg[owner]);
+        else $fatal(1, &quot;Unsupported AXI write burst type&quot;);
+        address = (address / BYTES_PER_WORD) * BYTES_PER_WORD;
+        offset = write_offset_reg;
+        while(offset &lt; BITSIZE_wstrb &amp;&amp; !w_strb_reg[w_head_reg][offset]) offset = offset + 1;
+        length = 0;
+        while(offset + length &lt; BITSIZE_wstrb &amp;&amp; w_strb_reg[w_head_reg][offset + length]) length = length + 1;
+        if(length != 0)
         begin
-          aw_complete_reg[owner] &lt;= 1;
-          aw_return_due_reg[owner] &lt;= memory_cycle_reg + WRITE_RETURN;
+          data = 0; data[BITSIZE_data-1:0] = w_data_reg[w_head_reg] &gt;&gt; (8 * offset);
+          result = m_write_request_ch(index, data, 8 * length, address + offset, 0, AXI_PORT_ID[7:0]);
+          if(result &lt; 0) $fatal(1, &quot;Ramulator AXI write request failed&quot;);
+          if(result &gt; 0)
+          begin
+            offset = offset + length;
+            while(offset &lt; BITSIZE_wstrb &amp;&amp; !w_strb_reg[w_head_reg][offset]) offset = offset + 1;
+          end
+        end
+        write_finished = offset == BITSIZE_wstrb;
+        write_offset_reg &lt;= write_finished ? 0 : offset;
+        if(write_finished)
+        begin
+          w_head_reg &lt;= (w_head_reg + 1) % C_W; w_count_next = w_count_next - 1;
+          aw_committed_reg[owner] &lt;= beat + 1;
+          if(write_final)
+          begin
+            aw_complete_reg[owner] &lt;= 1;
+            aw_return_due_reg[owner] &lt;= memory_cycle_reg + write_return;
+          end
         end
       end
     end
 
-    if(ar_push)
+    if(front_step &amp;&amp; ar_sample_push)
     begin
-      ar_id_reg[ar_tail_reg] &lt;= arid; ar_addr_reg[ar_tail_reg] &lt;= araddr;
-      ar_len_reg[ar_tail_reg] &lt;= arlen; ar_size_reg[ar_tail_reg] &lt;= arsize;
-      ar_burst_reg[ar_tail_reg] &lt;= arburst;
-      ar_resp_reg[ar_tail_reg] &lt;= next_read_resp_valid_reg ? next_read_resp_value_reg : '0;
+      ar_id_reg[ar_tail_reg] &lt;= ar_sample.id; ar_addr_reg[ar_tail_reg] &lt;= ar_sample.addr;
+      ar_len_reg[ar_tail_reg] &lt;= ar_sample.len; ar_size_reg[ar_tail_reg] &lt;= ar_sample.size;
+      ar_burst_reg[ar_tail_reg] &lt;= ar_sample.burst;
+      ar_resp_reg[ar_tail_reg] &lt;= next_read_resp_valid_reg ? next_read_resp_value_reg : &apos;0;
       next_read_resp_valid_reg &lt;= 0;
-      ar_due_reg[ar_tail_reg] &lt;= memory_cycle_reg + READ_FORWARD;
+      ar_due_reg[ar_tail_reg] &lt;= memory_cycle_reg + read_forward;
       ar_issued_reg[ar_tail_reg] &lt;= 0;
-      ar_driver_tag_reg[ar_tail_reg] &lt;= '0;
-      ar_data_valid_reg[ar_tail_reg] &lt;= '0;
+      ar_driver_tag_reg[ar_tail_reg] &lt;= &apos;0;
+      ar_data_valid_reg[ar_tail_reg] &lt;= &apos;0;
       ar_tail_reg &lt;= (ar_tail_reg + 1) % C_AR; ar_count_next = ar_count_next + 1;
     end
-    if(aw_push)
+    if(front_step &amp;&amp; aw_sample_push)
     begin
-      aw_id_reg[aw_tail_reg] &lt;= awid; aw_addr_reg[aw_tail_reg] &lt;= awaddr;
-      aw_len_reg[aw_tail_reg] &lt;= awlen; aw_size_reg[aw_tail_reg] &lt;= awsize;
-      aw_burst_reg[aw_tail_reg] &lt;= awburst;
-      aw_resp_reg[aw_tail_reg] &lt;= next_write_resp_valid_reg ? next_write_resp_value_reg : '0;
+      aw_id_reg[aw_tail_reg] &lt;= aw_sample.id; aw_addr_reg[aw_tail_reg] &lt;= aw_sample.addr;
+      aw_len_reg[aw_tail_reg] &lt;= aw_sample.len; aw_size_reg[aw_tail_reg] &lt;= aw_sample.size;
+      aw_burst_reg[aw_tail_reg] &lt;= aw_sample.burst;
+      aw_resp_reg[aw_tail_reg] &lt;= next_write_resp_valid_reg ? next_write_resp_value_reg : &apos;0;
       next_write_resp_valid_reg &lt;= 0;
-      aw_due_reg[aw_tail_reg] &lt;= memory_cycle_reg + WRITE_FORWARD;
+      aw_due_reg[aw_tail_reg] &lt;= memory_cycle_reg + write_forward;
       aw_complete_reg[aw_tail_reg] &lt;= 0; aw_committed_reg[aw_tail_reg] &lt;= 0;
       aw_tail_reg &lt;= (aw_tail_reg + 1) % C_AW; aw_count_next = aw_count_next + 1;
     end
-    if(w_push)
+    if(front_step &amp;&amp; w_sample_push)
     begin
-      w_data_reg[w_tail_reg] &lt;= wdata; w_strb_reg[w_tail_reg] &lt;= wstrb;
-      w_last_reg[w_tail_reg] &lt;= wlast; w_due_reg[w_tail_reg] &lt;= memory_cycle_reg + WRITE_FORWARD;
+      w_data_reg[w_tail_reg] &lt;= w_sample_data; w_strb_reg[w_tail_reg] &lt;= w_sample_strb;
+      w_last_reg[w_tail_reg] &lt;= w_sample_last; w_due_reg[w_tail_reg] &lt;= memory_cycle_reg + write_forward;
       w_tail_reg &lt;= (w_tail_reg + 1) % C_W; w_count_next = w_count_next + 1;
     end
     ar_count_reg &lt;= ar_count_next; aw_count_reg &lt;= aw_count_next; w_count_reg &lt;= w_count_next;

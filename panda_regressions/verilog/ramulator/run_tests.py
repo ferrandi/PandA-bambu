@@ -294,7 +294,8 @@ def main():
         contract('cyclic-include', 'clock_contract', config=include_dir / 'cycle.yaml', failure=True)
     if not error and not args.contract_only:
         models = directory / 'models.sv'
-        models.write_text('typedef longint unsigned ptr_t;\n' + extract('TestbenchMEMRamulatorIntegrated') +
+        models.write_text('typedef longint unsigned ptr_t;\n' + extract('TestbenchRamulatorClock') +
+                          extract('TestbenchMEMRamulatorIntegrated') +
                           extract('TestbenchMEMAXIRamulatorIntegrated') + extract('if_utils') + extract('TestbenchMEMAXI') +
                           extract('TestbenchMEMMinimal') +
                           extract_dependencies('Arbiter_connection_interface'))
@@ -323,7 +324,8 @@ def main():
                         defines += ['-DCLASSIC_MINIMAL']
                     if model == 'memory_delays':
                         defines += ['-GFORWARD=5', '-GRETURN=7']
-                    execute([str(verilator), *defines, '--binary', '--timing', '-Wno-fatal', '--top-module', f'tb_{fixture}',
+                    execute([str(verilator), *defines, '--binary', '--timing', '--timescale', '1ns/1ps',
+                             '-Wno-fatal', '--top-module', f'tb_{fixture}',
                              f'-GDEPTH={depth}', '--Mdir', case_dir / 'obj', models,
                              HERE / 'ramulator_test_clock.sv', HERE / f'tb_{fixture}.sv', '-LDFLAGS', directory / 'mdpi.o'], case_dir)
                     case_env = env.copy()
@@ -345,7 +347,8 @@ def main():
                 error = None
                 try:
                     params = (['-GRESET_INFLIGHT=1'] if delays == (3, 3, 7, 7) else []) + [f'-G{k}={v}' for k, v in zip(('RF','WF','RR','WR'), delays)]
-                    execute([str(verilator), '--binary', '--timing', '-Wno-fatal', '--top-module', 'tb_transport',
+                    execute([str(verilator), '--binary', '--timing', '--timescale', '1ns/1ps', '-Wno-fatal',
+                             '--top-module', 'tb_transport',
                              f'-GAXI={axi}', *params, '--Mdir', case_dir / 'obj', directory / 'models.sv',
                              HERE / 'tb_transport.sv', '-LDFLAGS', directory / 'mdpi.o'], case_dir)
                     case_env = env.copy()
@@ -367,7 +370,8 @@ def main():
             start = time.monotonic()
             error = None
             try:
-                execute([str(verilator), '--binary', '--timing', '-Wno-fatal', '--top-module', 'tb_transport',
+                execute([str(verilator), '--binary', '--timing', '--timescale', '1ns/1ps', '-Wno-fatal',
+                             '--top-module', 'tb_transport',
                          f'-GAXI={axi}', '-GWIDTH=512', f'-GNARROW={narrow}', '--Mdir', case_dir / 'obj', directory / 'models.sv',
                          HERE / 'tb_transport.sv', '-LDFLAGS', directory / 'mdpi.o'], case_dir)
                 case_env = env.copy()

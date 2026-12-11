@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 // Clock-edge contract with production models and real MDPI/Ramulator.
+// The four delay parameters are in ns.
 // NARROW=1 (AXI only) moves one 4-byte beat to 0x40000024 with ARSIZE=AWSIZE=2:
 // DRAM must see that beat alone, and the data must come back in lanes 36..39.
 // NARROW=2 starts the same 4-byte beat size at the unaligned 0x4000001f: only
@@ -23,12 +24,13 @@ module tb_transport #(parameter AXI=0, RF=1, WF=1, RR=1, WR=1, RESET_INFLIGHT=0,
   localparam [WIDTH/8-1:0] STROBE=(ONES_STROBE >> (WIDTH/8 - VALID)) << LANE;
   localparam [WIDTH-1:0] EXPECTED=PAYLOAD & ((ONES_DATA >> (WIDTH - 8*VALID)) << (8*LANE));
   wire [WIDTH-1:0] read_data;
-  wire [63:0] model_cycle;
+  wire [31:0] period_ps;
   wire submitted_write, submitted_read, completed_read;
   generate if(AXI) begin : axi
     wire arready, awready, wready, rvalid, bvalid;
     TestbenchMEMAXIRamulatorIntegrated #(.index(0),.AXI_PORT_ID(0),.QUEUE_SIZE(3),
-      .READ_FORWARD(RF),.WRITE_FORWARD(WF),.READ_RETURN(RR),.WRITE_RETURN(WR),
+      .READ_FORWARD_FS(RF * 64'd1000000), .WRITE_FORWARD_FS(WF * 64'd1000000),
+      .READ_RETURN_FS(RR * 64'd1000000), .WRITE_RETURN_FS(WR * 64'd1000000),
       .BITSIZE_araddr(64),.BITSIZE_awaddr(64),.BITSIZE_arid(8),.BITSIZE_awid(8),
       .BITSIZE_rid(8),.BITSIZE_bid(8),.BITSIZE_arlen(8),.BITSIZE_awlen(8),
       .BITSIZE_arsize(3),.BITSIZE_awsize(3),.BITSIZE_arburst(2),.BITSIZE_awburst(2),
@@ -45,7 +47,7 @@ module tb_transport #(parameter AXI=0, RF=1, WF=1, RR=1, WR=1, RESET_INFLIGHT=0,
     assign write_ready=awready && wready;
     assign read_valid=rvalid;
     assign write_valid=bvalid;
-    assign model_cycle=dut.memory_cycle_reg;
+    assign period_ps=dut.memory_period_ps;
     assign submitted_write=dut.aw_complete_reg[0];
     assign submitted_read=dut.ar_issued_reg[0]!=0;
     assign completed_read=dut.ar_data_valid_reg[0][0];
@@ -53,7 +55,8 @@ module tb_transport #(parameter AXI=0, RF=1, WF=1, RR=1, WR=1, RESET_INFLIGHT=0,
     if(NARROW) $fatal(1,"NARROW needs the AXI model");
     wire ready,bp;
     TestbenchMEMRamulatorIntegrated #(.index(0),.QUEUE_SIZE(2),.base_addr(64'h40000000),
-      .READ_FORWARD(RF),.WRITE_FORWARD(WF),.READ_RETURN(RR),.WRITE_RETURN(WR),
+      .READ_FORWARD_FS(RF * 64'd1000000), .WRITE_FORWARD_FS(WF * 64'd1000000),
+      .READ_RETURN_FS(RR * 64'd1000000), .WRITE_RETURN_FS(WR * 64'd1000000),
       .BITSIZE_Mout_addr_ram(64),.BITSIZE_Mout_Wdata_ram(WIDTH),.BITSIZE_Mout_data_ram_size(SIZE_BITS),
       .BITSIZE_M_Rdata_ram(WIDTH),.BITSIZE_Mout_tag(8),.BITSIZE_M_tag(8)) dut(
       .clock(clock),.reset(reset),.setup_port(1'b0),.done_port(1'b0),
@@ -62,19 +65,49 @@ module tb_transport #(parameter AXI=0, RF=1, WF=1, RR=1, WR=1, RESET_INFLIGHT=0,
       .M_back_pressure(!response_ready),.Mout_back_pressure(bp),.M_DataRdy(ready),.M_Rdata_ram(read_data),.M_tag());
     assign read_ready=!bp; assign write_ready=!bp;
     assign read_valid=ready; assign write_valid=ready;
-    assign model_cycle=dut.memory_cycle_reg;
-    assign submitted_write=dut.channel[0].completion_valid_reg;
+    assign period_ps=dut.memory_period_ps;
+    assign submitted_write=dut.channel[0].response_count_reg != 0;
     assign submitted_read=dut.channel[0].read_valid_reg[0];
-    assign completed_read=dut.channel[0].completion_valid_reg;
+    assign completed_read=dut.channel[0].response_count_reg != 0;
   end endgenerate
 
-  // Observe real backend state publication, not only its cycle counter. A
-  // falling-edge backend would otherwise look like a fractional-cycle delay.
-  always @(submitted_read or submitted_write or completed_read)
-    if(!reset && (submitted_read || submitted_write || completed_read) && clock !== 1'b1)
-      $fatal(1,"Ramulator backend state changed away from a rising edge");
+  function automatic time now_ps();
+    return time'($realtime / 1ps);
+  endfunction
 
-  integer accepted, submitted, completed, observed;
+  function automatic time ticks(input int delay_ns);
+    return (delay_ns * 1000 + period_ps - 1) / period_ps;
+  endfunction
+
+  time accepted_ps, submitted_write_ps, submitted_read_ps, completed_read_ps;
+  time read_visible_ps, write_visible_ps, observed_ps;
+  always @(posedge submitted_write) submitted_write_ps = now_ps();
+  always @(posedge submitted_read) submitted_read_ps = now_ps();
+  always @(posedge completed_read) completed_read_ps = now_ps();
+  always @(posedge read_valid) read_visible_ps = now_ps();
+  always @(posedge write_valid) write_visible_ps = now_ps();
+  time anchor_ps;
+  initial begin
+    @(negedge reset);
+    @(posedge clock);
+    anchor_ps = now_ps();
+  end
+
+  task automatic check_forward(input time submitted_ps, input int delay_ns);
+    if(submitted_ps <= accepted_ps || (submitted_ps - anchor_ps) % period_ps != 0 ||
+       submitted_ps - accepted_ps < ticks(delay_ns) * period_ps)
+      $fatal(1, "forward delay %0d ns: accepted=%0d submitted=%0d tCK=%0d ps",
+             delay_ns, accepted_ps, submitted_ps, period_ps);
+  endtask
+
+  task automatic check_return(input time origin_ps, input time visible_ps, input int delay_ns);
+    time delay_ticks = ticks(delay_ns);
+    if(visible_ps != origin_ps + (delay_ticks == 0 ? 0 : delay_ticks - 1) * period_ps ||
+       observed_ps <= visible_ps || observed_ps > visible_ps + 10000)
+      $fatal(1, "return delay %0d ns: origin=%0d valid=%0d handshake=%0d tCK=%0d ps",
+             delay_ns, origin_ps, visible_ps, observed_ps, period_ps);
+  endtask
+
   initial begin
     if((m_next(1) & 255) != 2) $fatal(1,"MDPI setup");
     repeat(3) @(negedge clock);
@@ -91,38 +124,30 @@ module tb_transport #(parameter AXI=0, RF=1, WF=1, RR=1, WR=1, RESET_INFLIGHT=0,
     @(negedge clock); write_request=1;
     @(posedge clock);
     if(!write_ready) $fatal(1,"unexpected initial write backpressure");
-    accepted=model_cycle;
+    accepted_ps = now_ps();
     @(negedge clock); write_request=0;
-    while(!submitted_write) @(negedge clock);
-    submitted=model_cycle-1;
-    if(NARROW ? submitted != accepted + (AXI && WF==0 ? 1 : WF) :
-                     submitted < accepted + (AXI && WF==0 ? 1 : WF))
-      $fatal(1,"write ingress: accepted=%0d submitted=%0d WF=%0d",accepted,submitted,WF);
+    wait(submitted_write);
     response_ready=1;
-    do begin @(posedge clock); observed=model_cycle; end while(!write_valid);
-    if(observed != submitted + (WR>0 ? WR : 1))
-      $fatal(1,"write return: submitted=%0d observed=%0d WR=%0d",submitted,observed,WR);
+    do @(posedge clock); while(!write_valid);
+    observed_ps = now_ps();
+    check_forward(submitted_write_ps, WF);
+    check_return(submitted_write_ps, write_visible_ps, WR);
     @(negedge clock); response_ready=0;
     repeat(3) @(negedge clock);
     read_request=1;
     @(posedge clock);
     if(!read_ready) $fatal(1,"unexpected initial read backpressure");
-    accepted=model_cycle;
+    accepted_ps = now_ps();
     @(negedge clock); read_request=0;
-    while(!submitted_read) @(negedge clock);
-    submitted=model_cycle-1;
-    if(NARROW ? submitted != accepted + (AXI && RF==0 ? 1 : RF) :
-                     submitted < accepted + (AXI && RF==0 ? 1 : RF))
-      $fatal(1,"read ingress: accepted=%0d submitted=%0d RF=%0d",accepted,submitted,RF);
-    while(!completed_read) @(negedge clock);
-    completed=model_cycle-1;
+    wait(completed_read);
     response_ready=1;
-    do begin @(posedge clock); observed=model_cycle; end while(!read_valid);
-    if(observed != completed + (RR>0 ? RR : 1))
-      $fatal(1,"read return: completed=%0d observed=%0d RR=%0d",completed,observed,RR);
+    do @(posedge clock); while(!read_valid);
+    observed_ps = now_ps();
+    check_forward(submitted_read_ps, RF);
+    check_return(completed_read_ps, read_visible_ps, RR);
     if(read_data !== EXPECTED) $fatal(1,"functional write/read mismatch: %h",read_data);
     @(negedge clock);
-    $display("PASS posedge transport AXI=%0d RF=%0d WF=%0d RR=%0d WR=%0d",AXI,RF,WF,RR,WR);
+    $display("PASS DRAM transport AXI=%0d tCK=%0d ps RF=%0d WF=%0d RR=%0d WR=%0d",AXI,period_ps,RF,WF,RR,WR);
     $finish;
   end
   initial begin #200000; $fatal(1,"transport timeout"); end

@@ -489,10 +489,11 @@ RamulatorResolvedConfig resolve_ramulator_config(const RamulatorConfigInputs& in
 {
    RamulatorResolvedConfig resolved;
    require(std::isfinite(input.clock_period_ns) && input.clock_period_ns > 0, "accelerator period must be positive");
-   if(input.profile.empty() && input.calibration.empty() && input.imports.empty())
-      return resolved;
    const auto period_fs = clock_femtoseconds(input.clock_period_ns);
    require(period_fs > 0, "accelerator period is below femtosecond precision");
+   resolved.delay_fs.fill(period_fs);
+   if(input.profile.empty() && input.calibration.empty() && input.imports.empty())
+      return resolved;
    std::string profile = input.profile;
    fs::path discovery, probe;
    for(const auto& file : input.imports)
@@ -749,27 +750,28 @@ RamulatorResolvedConfig resolve_ramulator_config(const RamulatorConfigInputs& in
    {
       auto clock_report = report.append_child("dram_clock");
       const auto expected = clock_femtoseconds(1.e9L / number(dram_clock.value()));
-      const auto timing = system["controllers"][0]["dram"]["timing"];
-      const auto effective = timing[timing.size() - 1].as<uint64_t>() * 1000;
+      const auto effective = common_tick_ps * 1000;
       clock_report.append_attribute("requested_period_fs").set_value(static_cast<unsigned long long>(expected));
       clock_report.append_attribute("effective_period_fs").set_value(static_cast<unsigned long long>(effective));
       clock_report.append_attribute("representation_error_fs")
           .set_value(static_cast<long long>(effective) - static_cast<long long>(expected));
    }
    report.append_attribute("accelerator_period_fs").set_value(static_cast<unsigned long long>(period_fs));
+   const auto dram_period_fs = common_tick_ps * 1000;
+   report.append_attribute("transport_period_fs").set_value(static_cast<unsigned long long>(dram_period_fs));
    for(size_t i = 0; i < delays.size(); ++i)
    {
       const auto delay_fs = delay_femtoseconds(delays[i]);
-      const auto cycles = delay_fs / period_fs + (delay_fs % period_fs != 0);
+      const auto cycles = delay_fs / dram_period_fs + (delay_fs % dram_period_fs != 0);
       require(cycles <= static_cast<uint64_t>(std::numeric_limits<int>::max()),
               "transport delay exceeds integer TB range");
-      resolved.cycles[i] = static_cast<unsigned>(cycles);
+      resolved.delay_fs[i] = delay_fs;
       auto value = report.append_child("delay");
       value.append_attribute("name") = delay_names[i];
       value.append_attribute("requested_ns") = decimal_text(delays[i]).c_str();
       value.append_attribute("requested_fs").set_value(static_cast<unsigned long long>(delay_fs));
-      value.append_attribute("cycles") = resolved.cycles[i];
-      value.append_attribute("represented_fs").set_value(static_cast<unsigned long long>(cycles * period_fs));
+      value.append_attribute("cycles").set_value(static_cast<unsigned long long>(cycles));
+      value.append_attribute("represented_fs").set_value(static_cast<unsigned long long>(cycles * dram_period_fs));
       value.append_attribute("source") = delay.attribute(delay_names[i]) ? "configuration" : "default-one-cycle";
    }
    auto sources = report.append_child("sources");

@@ -4,8 +4,8 @@ Bambu co-simulates external memory with Ramulator 2.1 when `--enable-ramulator`
 is given. Three options select the memory model and the transport delays that
 the generated testbench adds around it. All three require `--enable-ramulator`.
 
-Without any of them the previous behaviour is kept: every transport delay is one
-accelerator cycle, and the MDPI driver picks its YAML from `RAMULATOR2_CONFIG`,
+Without any of them the requested duration of each transport delay defaults
+to one accelerator period. The MDPI driver picks its YAML from `RAMULATOR2_CONFIG`,
 then `./ramulator2_config.yaml`, then the installed `configs/default_ddr4.yaml`.
 
 ## Options
@@ -43,11 +43,11 @@ The installed library is never modified. Each run writes its resolved model to
   passes this path explicitly, so `RAMULATOR2_CONFIG` cannot replace it.
 - `resolved-memory-model.xml`: the merged record plus a `<resolved>` report with
   the final status, the model digest, the selection key, every delay in ns, fs
-  and cycles, and the input sources.
+  and DRAM ticks, the transport period in fs, and the input sources.
 - `ramulator2_config.canonical`: the canonical text the digest is computed from.
 
-Bambu also prints one `[Ramulator] configuration=...` line with the four cycle
-counts and the status.
+Bambu also prints one `[Ramulator] configuration=...` line with the four transport
+durations in femtoseconds and the status.
 
 ## Record format
 
@@ -126,21 +126,19 @@ record:
 
 ## Timing contract
 
-Each of the four delays is converted to whole accelerator cycles by rounding up:
-`cycles = ceil(delay_fs / accelerator_period_fs)`, with the delay summed exactly
-in decimal before rounding. An unset delay is one accelerator cycle. The cycles
-become the `READ_FORWARD`, `WRITE_FORWARD`, `READ_RETURN` and `WRITE_RETURN`
-parameters of the generated Ramulator testbench memories:
+Each of the four delays is quantized to DRAM ticks by rounding up:
+`ticks = ceil(delay_fs / dram_period_fs)`. Corrections are summed in decimal
+before rounding, and an unset duration defaults to one accelerator period.
+The `READ_FORWARD_FS`, `WRITE_FORWARD_FS`, `READ_RETURN_FS` and `WRITE_RETURN_FS`
+parameters carry the requested durations. At runtime the testbench reads the
+loaded model's `tCK` from MDPI and runs its memory scheduler at that period,
+including on legacy runs that select their YAML at runtime.
 
-- `*_FORWARD`: cycles from the rising edge that accepts a request to the edge
-  that submits it to Ramulator. The AXI model needs at least one cycle, so `0`
-  acts as `1` there.
-- `*_RETURN`: cycles from the edge where Ramulator completes a request to the
-  edge where the response is visible. `0` acts as `1`.
-
-All Ramulator activity happens on the rising edge. Ramulator's own clock is
-derived from the accelerator period and the model's `tCK` with an exact
-femtosecond phase accumulator, so no `clock_ratio` pairing is needed.
+Forward delays determine when a queued request is eligible for submission.
+Return delays determine when a collected read result or an accepted final write
+beat can be presented to the accelerator. Backend submission, completion
+polling and response publication can happen between accelerator edges.
+The accelerator still accepts requests and responses at its rising clock edge.
 
 Requests reach Ramulator in native transactions of the memory's transaction
 size (for example 32 bytes for HBM2 on the U55C); a request that crosses a

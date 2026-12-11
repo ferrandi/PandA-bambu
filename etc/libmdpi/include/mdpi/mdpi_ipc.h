@@ -75,7 +75,9 @@ typedef enum
    MDPI_OP_TYPE_IF_READ_COMPLETE = 1 << 7,
    MDPI_OP_TYPE_IF_WRITE_REQUEST = 1 << 8,
    MDPI_OP_TYPE_MEM_TICK         = 1 << 9,
-   MDPI_OP_TYPE_MEM_RESET        = 1 << 10
+   MDPI_OP_TYPE_MEM_RESET        = 1 << 10,
+   MDPI_OP_TYPE_MEM_PERIOD_PS    = 1 << 11,
+   MDPI_OP_TYPE_MEM_NATIVE_TICK  = 1 << 12
 } mdpi_op_type_t;
 // clang-format on
 
@@ -104,6 +106,7 @@ typedef struct
    {
       mdpi_op_state_change_t sc;
       mdpi_op_interface_t interface;
+      uint64_t memory_time;
    } __attribute__((aligned(8))) payload;
 } __attribute__((aligned(8))) mdpi_op_t;
 
