@@ -580,18 +580,18 @@ std::string bloc::ToString() const
    return res;
 }
 
-const std::string bloc::get_pipeline_to_string() const
+std::string bloc::get_pipeline_to_string() const
 {
-   switch (pipeline_conf.mode)
+   switch(pipeline_conf.mode)
    {
-   case PipelineMode::None:
-      return "-1";
-   case PipelineMode::Auto:
-      return "0";
-   case PipelineMode::Fixed:
-      return STR(pipeline_conf.ii);
-   default:
-      break;
+      case PipelineMode::None:
+         return "-1";
+      case PipelineMode::Auto:
+         return "0";
+      case PipelineMode::Fixed:
+         return STR(pipeline_conf.ii);
+      default:
+         break;
    }
    return "";
 }
