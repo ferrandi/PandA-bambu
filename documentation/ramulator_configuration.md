@@ -134,11 +134,19 @@ parameters carry the requested durations. At runtime the testbench reads the
 loaded model's `tCK` from MDPI and runs its memory scheduler at that period,
 including on legacy runs that select their YAML at runtime.
 
-Forward delays determine when a queued request is eligible for submission.
-Return delays determine when a collected read result or an accepted final write
-beat can be presented to the accelerator. Backend submission, completion
-polling and response publication can happen between accelerator edges.
-The accelerator still accepts requests and responses at its rising clock edge.
+- Forward delay starts at the accelerator edge that accepts the request.
+  The first eligible submission is the next available DRAM tick at or after
+  the deadline. AXI write data waits for both the address and data deadlines.
+- Read return delay starts on the DRAM tick that collects the read result.
+  Write return delay starts on the DRAM tick that accepts the final write data
+  into the memory model. A zero return delay allows publication on that tick.
+- The accelerator samples the response on its next rising edge with ready
+  asserted. A response published on a coincident DRAM tick is visible after
+  the edge. Valid and payload are held until the accelerator accepts them.
+
+For example, a 27 ns delay is 11 DRAM ticks at a 2.5 ns `tCK`. An isolated
+response becomes visible 27.5 ns after the DRAM tick that made it available,
+even when the accelerator clock period is 10 ns.
 
 Requests reach Ramulator in native transactions of the memory's transaction
 size (for example 32 bytes for HBM2 on the U55C); a request that crosses a

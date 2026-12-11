@@ -6,7 +6,8 @@
 // NARROW=2 starts the same 4-byte beat size at the unaligned 0x4000001f: only
 // byte 0x4000001f belongs to that first beat, so DRAM must see one byte and the
 // access must not cross the 32-byte HBM transaction boundary at 0x40000020.
-module tb_transport #(parameter AXI=0, RF=1, WF=1, RR=1, WR=1, RESET_INFLIGHT=0, WIDTH=32, NARROW=0);
+module tb_transport #(parameter AXI=0, RF=1, WF=1, RR=1, WR=1, RESET_INFLIGHT=0,
+                      WIDTH=32, NARROW=0, EXPECT_PERIOD_PS=0, HOLD_RESPONSE=0);
   import "DPI-C" function int unsigned m_next(input int unsigned state);
   reg clock=0;
   always #5 clock=!clock;
@@ -80,7 +81,7 @@ module tb_transport #(parameter AXI=0, RF=1, WF=1, RR=1, WR=1, RESET_INFLIGHT=0,
   endfunction
 
   time accepted_ps, submitted_write_ps, submitted_read_ps, completed_read_ps;
-  time read_visible_ps, write_visible_ps, observed_ps;
+  time read_visible_ps, write_visible_ps, observed_ps, ready_ps;
   always @(posedge submitted_write) submitted_write_ps = now_ps();
   always @(posedge submitted_read) submitted_read_ps = now_ps();
   always @(posedge completed_read) completed_read_ps = now_ps();
@@ -94,18 +95,42 @@ module tb_transport #(parameter AXI=0, RF=1, WF=1, RR=1, WR=1, RESET_INFLIGHT=0,
   end
 
   task automatic check_forward(input time submitted_ps, input int delay_ns);
-    if(submitted_ps <= accepted_ps || (submitted_ps - anchor_ps) % period_ps != 0 ||
-       submitted_ps - accepted_ps < ticks(delay_ns) * period_ps)
-      $fatal(1, "forward delay %0d ns: accepted=%0d submitted=%0d tCK=%0d ps",
-             delay_ns, accepted_ps, submitted_ps, period_ps);
+    time deadline = accepted_ps + ticks(delay_ns) * period_ps;
+    time expected = anchor_ps + ((deadline - anchor_ps + period_ps - 1) / period_ps) * period_ps;
+    if(expected == accepted_ps) expected += period_ps;
+    // A wide transfer may take more than one attempt to enter the native queues.
+    if(submitted_ps < expected || (submitted_ps - anchor_ps) % period_ps != 0 ||
+       ((WIDTH == 32 || NARROW != 0) && submitted_ps != expected))
+      $fatal(1, "forward delay %0d ns: accepted=%0d submitted=%0d expected=%0d tCK=%0d ps",
+             delay_ns, accepted_ps, submitted_ps, expected, period_ps);
   endtask
 
-  task automatic check_return(input time origin_ps, input time visible_ps, input int delay_ns);
-    time delay_ticks = ticks(delay_ns);
-    if(visible_ps != origin_ps + (delay_ticks == 0 ? 0 : delay_ticks - 1) * period_ps ||
-       observed_ps <= visible_ps || observed_ps > visible_ps + 10000)
-      $fatal(1, "return delay %0d ns: origin=%0d valid=%0d handshake=%0d tCK=%0d ps",
-             delay_ns, origin_ps, visible_ps, observed_ps, period_ps);
+  task automatic check_return(input bit is_read, input time origin_ps, input time visible_ps, input int delay_ns);
+    time first_ready = ready_ps > visible_ps ? ready_ps : visible_ps;
+    time expected = anchor_ps + ((first_ready - anchor_ps) / 10000 + 1) * 10000;
+    if(visible_ps != origin_ps + ticks(delay_ns) * period_ps || observed_ps != expected)
+      $fatal(1, "return delay %0d ns: origin=%0d valid=%0d handshake=%0d expected=%0d tCK=%0d ps",
+             delay_ns, origin_ps, visible_ps, observed_ps, expected, period_ps);
+    $display("TIMING %s accepted=%0d submitted=%0d return_origin=%0d valid=%0d handshake=%0d ps",
+             is_read ? "read" : "write", accepted_ps, is_read ? submitted_read_ps : submitted_write_ps,
+             origin_ps, visible_ps, observed_ps);
+  endtask
+
+  task automatic wait_response(input bit is_read);
+    if(HOLD_RESPONSE)
+    begin
+      wait(is_read ? read_valid : write_valid);
+      repeat(2)
+      begin
+        @(negedge clock);
+        if(is_read ? !read_valid || read_data !== EXPECTED : !write_valid)
+          $fatal(1, "Response changed under accelerator backpressure");
+      end
+      ready_ps = now_ps();
+      response_ready = 1;
+    end
+    do @(posedge clock); while(!(is_read ? read_valid : write_valid));
+    observed_ps = now_ps();
   endtask
 
   initial begin
@@ -121,30 +146,31 @@ module tb_transport #(parameter AXI=0, RF=1, WF=1, RR=1, WR=1, RESET_INFLIGHT=0,
       repeat(2) @(negedge clock);
       reset=0;
     end
-    @(negedge clock); write_request=1;
+    @(negedge clock);
+    if(EXPECT_PERIOD_PS && period_ps != EXPECT_PERIOD_PS)
+      $fatal(1, "Expected tCK=%0d ps, got %0d ps", EXPECT_PERIOD_PS, period_ps);
+    ready_ps = now_ps();
+    response_ready = !HOLD_RESPONSE;
+    write_request=1;
     @(posedge clock);
     if(!write_ready) $fatal(1,"unexpected initial write backpressure");
     accepted_ps = now_ps();
     @(negedge clock); write_request=0;
-    wait(submitted_write);
-    response_ready=1;
-    do @(posedge clock); while(!write_valid);
-    observed_ps = now_ps();
+    wait_response(0);
     check_forward(submitted_write_ps, WF);
-    check_return(submitted_write_ps, write_visible_ps, WR);
+    check_return(0, submitted_write_ps, write_visible_ps, WR);
     @(negedge clock); response_ready=0;
     repeat(3) @(negedge clock);
+    ready_ps = now_ps();
+    response_ready = !HOLD_RESPONSE;
     read_request=1;
     @(posedge clock);
     if(!read_ready) $fatal(1,"unexpected initial read backpressure");
     accepted_ps = now_ps();
     @(negedge clock); read_request=0;
-    wait(completed_read);
-    response_ready=1;
-    do @(posedge clock); while(!read_valid);
-    observed_ps = now_ps();
+    wait_response(1);
     check_forward(submitted_read_ps, RF);
-    check_return(completed_read_ps, read_visible_ps, RR);
+    check_return(1, completed_read_ps, read_visible_ps, RR);
     if(read_data !== EXPECTED) $fatal(1,"functional write/read mismatch: %h",read_data);
     @(negedge clock);
     $display("PASS DRAM transport AXI=%0d tCK=%0d ps RF=%0d WF=%0d RR=%0d WR=%0d",AXI,period_ps,RF,WF,RR,WR);

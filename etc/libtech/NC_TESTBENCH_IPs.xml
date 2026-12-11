@@ -3413,8 +3413,8 @@ function automatic [63:0] delay_ticks(input [63:0] delay_fs, period_fs);
   if(period_fs == 0) return 0;
   return delay_fs / period_fs + (delay_fs % period_fs != 0 ? 64&apos;d1 : 64&apos;d0);
 endfunction
-wire [63:0] read_forward = delay_ticks(READ_FORWARD_FS, memory_period_fs);
-wire [63:0] write_forward = delay_ticks(WRITE_FORWARD_FS, memory_period_fs);
+wire [63:0] read_forward_ps = delay_ticks(READ_FORWARD_FS, memory_period_fs) * memory_period_ps;
+wire [63:0] write_forward_ps = delay_ticks(WRITE_FORWARD_FS, memory_period_fs) * memory_period_ps;
 wire [63:0] read_return = delay_ticks(READ_RETURN_FS, memory_period_fs);
 wire [63:0] write_return = delay_ticks(WRITE_RETURN_FS, memory_period_fs);
 
@@ -3448,7 +3448,7 @@ generate
   begin : channel
     typedef struct packed
     {
-      logic [63 : 0] eligible;
+      time eligible_ps;
       logic we;
       logic [BITSIZE_addr - 1 : 0] addr;
       logic [BITSIZE_Wsize - 1 : 0] size;
@@ -3509,6 +3509,9 @@ generate
       automatic bit memory_step = memory_edge != memory_seen &amp;&amp; !(1RESET_VALUE);
       automatic bit push = front_step &amp;&amp; request_sample_valid;
       automatic bit pop = front_step &amp;&amp; response_sample_pop;
+      // The accelerator edge can fall between DRAM ticks.
+      automatic time now_ps = time&apos;($realtime / 1ps);
+      automatic logic [63:0] tick = memory_cycle_reg + 1;
       automatic logic [4095 : 0] data;
       automatic integer result;
       automatic integer match_slot;
@@ -3547,7 +3550,8 @@ generate
         completion_valid = 0;
         completion_data = 0;
         completion_tag = 0;
-        completion_due = memory_cycle_reg + read_return;
+        // The tick that produces a result is the origin of its return delay.
+        completion_due = tick + read_return;
         if(pop)
         begin
           response_head_reg &lt;= (response_head_reg + 1) % C_RESPONSE;
@@ -3556,7 +3560,7 @@ generate
         if(memory_step)
         begin
           // All channels advance the same idempotent native tick before accessing memory.
-          m_memory_tick_native(memory_cycle_reg + 1);
+          m_memory_tick_native(tick);
           data = 0;
           // A completion is identified by its full driver tag. No truncated tag map.
           result = 0;
@@ -3605,7 +3609,7 @@ generate
               free_slot = scan;
             end
           end
-          if(request_count_reg != 0 &amp;&amp; request_head.eligible &lt;= memory_cycle_reg &amp;&amp;
+          if(request_count_reg != 0 &amp;&amp; request_head.eligible_ps &lt;= now_ps &amp;&amp;
              response_reserved_next &lt; C_RESPONSE)
           begin
             if(request_head.we &amp;&amp; !completion_valid)
@@ -3618,7 +3622,7 @@ generate
                 request_pop = 1;
                 completion_valid = 1;
                 completion_tag = request_head.tag;
-                completion_due = memory_cycle_reg + write_return;
+                completion_due = tick + write_return;
                 if(MEM_DUMP)
                 begin
                   $fwrite(dump_file, &quot;%0d,w,%0X,%0d,%0X\n&quot;, i, request_head.addr, request_head.size,
@@ -3662,7 +3666,7 @@ generate
         end
         if(push)
         begin
-          request_reg[request_tail_reg] &lt;= {memory_cycle_reg + (request_sample.we ? write_forward : read_forward),
+          request_reg[request_tail_reg] &lt;= {now_ps + (request_sample.we ? write_forward_ps : read_forward_ps),
                                             request_sample.we, request_sample.addr, request_sample.size,
                                             request_sample.data, request_sample.tag};
           request_tail_reg &lt;= (request_tail_reg + 1) % C_REQUEST;
@@ -3853,7 +3857,7 @@ reg [BITSIZE_arburst-1:0] ar_burst_reg[0:C_AR-1], aw_burst_reg[0:C_AW-1];
 reg [BITSIZE_arlen-1:0] ar_len_reg[0:C_AR-1], aw_len_reg[0:C_AW-1];
 reg [BITSIZE_rresp-1:0] ar_resp_reg[0:C_AR-1];
 reg [BITSIZE_bresp-1:0] aw_resp_reg[0:C_AW-1];
-reg [63:0] ar_due_reg[0:C_AR-1], aw_due_reg[0:C_AW-1], w_due_reg[0:C_W-1];
+time ar_due_ps[0:C_AR-1], aw_due_ps[0:C_AW-1], w_due_ps[0:C_W-1];
 reg [255:0][63:0] ar_return_due_reg[0:C_AR-1];
 reg [63:0] aw_return_due_reg[0:C_AW-1];
 reg [255:0][BITSIZE_data-1:0] ar_data_reg[0:C_AR-1];
@@ -3928,8 +3932,8 @@ function automatic [63:0] delay_ticks(input [63:0] delay_fs, period_fs);
   if(period_fs == 0) return 0;
   return delay_fs / period_fs + (delay_fs % period_fs != 0 ? 64&apos;d1 : 64&apos;d0);
 endfunction
-wire [63:0] read_forward = delay_ticks(READ_FORWARD_FS, memory_period_fs);
-wire [63:0] write_forward = delay_ticks(WRITE_FORWARD_FS, memory_period_fs);
+wire [63:0] read_forward_ps = delay_ticks(READ_FORWARD_FS, memory_period_fs) * memory_period_ps;
+wire [63:0] write_forward_ps = delay_ticks(WRITE_FORWARD_FS, memory_period_fs) * memory_period_ps;
 wire [63:0] read_return = delay_ticks(READ_RETURN_FS, memory_period_fs);
 wire [63:0] write_return = delay_ticks(WRITE_RETURN_FS, memory_period_fs);
 
@@ -3979,6 +3983,9 @@ always @(frontend_edge or memory_edge)
 begin : ramulator_backend
   automatic bit front_step = frontend_edge != frontend_edge_seen;
   automatic bit memory_step = memory_edge != memory_edge_seen &amp;&amp; !(1RESET_VALUE);
+  // The accelerator edge can fall between DRAM ticks.
+  automatic time now_ps = time&apos;($realtime / 1ps);
+  automatic logic [63:0] tick = memory_cycle_reg + 1;
   automatic logic [4095:0] data;
   automatic integer result, slot, beat, scan, match_count, issue_slot, owner, match_slot, match_beat;
   automatic integer offset, length, ar_count_next, aw_count_next, w_count_next, beat_bytes;
@@ -4032,8 +4039,8 @@ begin : ramulator_backend
 
     if(memory_step)
     begin
-      m_memory_tick_native(memory_cycle_reg + 1);
-      memory_cycle_reg &lt;= memory_cycle_reg + 1;
+      m_memory_tick_native(tick);
+      memory_cycle_reg &lt;= tick;
       result = 0;
       for(slot = 0; slot &lt; C_AR; slot = slot + 1)
         for(beat = 0; beat &lt; 256; beat = beat + 1)
@@ -4055,7 +4062,7 @@ begin : ramulator_backend
         data = data &lt;&lt; (8 * ar_lane_reg[match_slot][match_beat]);
         ar_data_reg[match_slot][match_beat] &lt;= data[BITSIZE_data-1:0];
         ar_data_valid_reg[match_slot][match_beat] &lt;= 1;
-        ar_return_due_reg[match_slot][match_beat] &lt;= memory_cycle_reg + read_return;
+        ar_return_due_reg[match_slot][match_beat] &lt;= tick + read_return;
         ar_driver_tag_reg[match_slot][match_beat] &lt;= 0;
       end
 
@@ -4064,7 +4071,7 @@ begin : ramulator_backend
       begin
         slot = (ar_head_reg + scan) % C_AR;
         if(issue_slot == -1 &amp;&amp; ar_issued_reg[slot] &lt;= ar_len_reg[slot] &amp;&amp;
-           memory_cycle_reg &gt;= ar_due_reg[slot]) issue_slot = slot;
+           now_ps &gt;= ar_due_ps[slot]) issue_slot = slot;
       end
       if(issue_slot != -1)
       begin
@@ -4098,8 +4105,8 @@ begin : ramulator_backend
         slot = (aw_head_reg + scan) % C_AW;
         if(owner == -1 &amp;&amp; !aw_complete_reg[slot]) owner = slot;
       end
-      if(owner != -1 &amp;&amp; w_count_reg != 0 &amp;&amp; memory_cycle_reg &gt;= aw_due_reg[owner] &amp;&amp;
-         memory_cycle_reg &gt;= w_due_reg[w_head_reg])
+      if(owner != -1 &amp;&amp; w_count_reg != 0 &amp;&amp; now_ps &gt;= aw_due_ps[owner] &amp;&amp;
+         now_ps &gt;= w_due_ps[w_head_reg])
       begin
         beat = aw_committed_reg[owner];
         write_final = beat == aw_len_reg[owner];
@@ -4133,7 +4140,7 @@ begin : ramulator_backend
           if(write_final)
           begin
             aw_complete_reg[owner] &lt;= 1;
-            aw_return_due_reg[owner] &lt;= memory_cycle_reg + write_return;
+            aw_return_due_reg[owner] &lt;= tick + write_return;
           end
         end
       end
@@ -4146,7 +4153,7 @@ begin : ramulator_backend
       ar_burst_reg[ar_tail_reg] &lt;= ar_sample.burst;
       ar_resp_reg[ar_tail_reg] &lt;= next_read_resp_valid_reg ? next_read_resp_value_reg : &apos;0;
       next_read_resp_valid_reg &lt;= 0;
-      ar_due_reg[ar_tail_reg] &lt;= memory_cycle_reg + read_forward;
+      ar_due_ps[ar_tail_reg] &lt;= now_ps + read_forward_ps;
       ar_issued_reg[ar_tail_reg] &lt;= 0;
       ar_driver_tag_reg[ar_tail_reg] &lt;= &apos;0;
       ar_data_valid_reg[ar_tail_reg] &lt;= &apos;0;
@@ -4159,14 +4166,14 @@ begin : ramulator_backend
       aw_burst_reg[aw_tail_reg] &lt;= aw_sample.burst;
       aw_resp_reg[aw_tail_reg] &lt;= next_write_resp_valid_reg ? next_write_resp_value_reg : &apos;0;
       next_write_resp_valid_reg &lt;= 0;
-      aw_due_reg[aw_tail_reg] &lt;= memory_cycle_reg + write_forward;
+      aw_due_ps[aw_tail_reg] &lt;= now_ps + write_forward_ps;
       aw_complete_reg[aw_tail_reg] &lt;= 0; aw_committed_reg[aw_tail_reg] &lt;= 0;
       aw_tail_reg &lt;= (aw_tail_reg + 1) % C_AW; aw_count_next = aw_count_next + 1;
     end
     if(front_step &amp;&amp; w_sample_push)
     begin
       w_data_reg[w_tail_reg] &lt;= w_sample_data; w_strb_reg[w_tail_reg] &lt;= w_sample_strb;
-      w_last_reg[w_tail_reg] &lt;= w_sample_last; w_due_reg[w_tail_reg] &lt;= memory_cycle_reg + write_forward;
+      w_last_reg[w_tail_reg] &lt;= w_sample_last; w_due_ps[w_tail_reg] &lt;= now_ps + write_forward_ps;
       w_tail_reg &lt;= (w_tail_reg + 1) % C_W; w_count_next = w_count_next + 1;
     end
     ar_count_reg &lt;= ar_count_next; aw_count_reg &lt;= aw_count_next; w_count_reg &lt;= w_count_next;
