@@ -75,9 +75,8 @@ file and line of the pragma.
 | `Loop pipelining initiation interval must be a decimal integer` | `II=` followed by a non-decimal number (e.g. `2.5`, `0x2`, `2u`) | write II in decimal |
 | `Loop pipelining … requested by the user for loop (BBx) not possible: the loop contains nested loops` | pragma on an outer loop | put it in the innermost loop |
 | `… not possible: the loop body has N basic blocks` | the body keeps control flow Bambu cannot if-convert (e.g. `break`, conditional calls to non-inlined functions) | simplify the body or let the callee be inlined |
-| `Useless loop pipelining requested by the user for loop (BBx): minII=X >= maxII=Y` | the non-pipelined iteration is already as short as any legal II | remove the pragma |
 | `Loop pipelining not possible with II=N requested by the user (minII=M)` | N is below the minimum II imposed by resources, multi-cycle operations or loop-carried dependencies | use `II>=M` |
-| `Useless loop pipelining with II=N requested by the user (maxII=M)` | N is not shorter than the non-pipelined iteration | use a smaller II or remove the pragma |
+| `Loop pipelining with II=N requested by the user for loop (BBx) is not faster than the non-pipelined schedule (maxII=M)` | N is not shorter than the non-pipelined iteration: the hardware would be no faster than without the pragma | use `II<M` or the bare pragma |
 | `Loop pipelining with II=N requested by the user not possible` | no schedule with exactly II=N was found | try a larger II or the bare pragma |
 | `Loop pipelining not possible` | bare pragma, no II in `[minII, maxII)` could be scheduled | remove the pragma or simplify the body |
 
@@ -86,6 +85,10 @@ for that loop:
 
 - `… ignored: loop pipelining is not supported with --discrepancy`
 - `… ignored: the loop is not in LP-BB-list` (`--bambu-parameter=LP-BB-list=…`)
+
+When pipelining cannot beat the non-pipelined schedule (`minII >= maxII`), the
+loop keeps that schedule and a warning says the pragma is useless:
+`Useless loop pipelining requested by the user for loop (BBx): minII=X >= maxII=Y, the loop is not pipelined`.
 
 ## Checking the result
 
@@ -253,4 +256,4 @@ groups one aspect, and each case is selected with `-DLP_<variant>`:
 | `loop_pipeline_unbraced.cpp` | unbraced `for`, `while`, `do`, range-based `for`, dangling `else` | `tb_loop_pipeline_sum.cpp` |
 | `loop_pipeline_position.cpp` | function vs loop pragma, rejected positions | `tb_loop_pipeline_sum.cpp` |
 | `loop_pipeline_binding.cpp` | innermost loop, two loops, outer loop, duplicate pragmas | `tb_loop_pipeline_binding.cpp` |
-| `loop_pipeline_scheduling.cpp` | scheduler errors and the LP-BB-list warning | `tb_loop_pipeline_sum.cpp` |
+| `loop_pipeline_scheduling.cpp` | scheduler errors, the useless-request and LP-BB-list warnings | `tb_loop_pipeline_sum.cpp`, inline values for `lp_short` |
