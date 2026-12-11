@@ -1272,7 +1272,10 @@ void CompilerWrapper::SetCompilerDefault()
       }
    }
    /// required by PandA
+   /// LLVM 13 LoopFlatten computes the trip count of a loop without checking that its backedge-taken count is
+   /// computable, and crashes on such a loop (fixed in LLVM 14).
    if(isCurrentOrNewer(compiler_target, CompilerWrapper_CompilerTarget::CT_I386_CLANG12) &&
+      compiler_target != CompilerWrapper_CompilerTarget::CT_I386_CLANG13 &&
       optimization_set != CompilerWrapper_OptimizationSet::O0 // -O0 optimization creates problems to clang
                                                               // when loop flattening is enabled.
       && (!Param->isOption(OPT_openmp) || !Param->getOption<bool>(OPT_openmp)))
@@ -1939,11 +1942,8 @@ std::string CompilerWrapper::clang_recipes(const CompilerWrapper_OptimizationSet
    }
    else if(compiler_target == CompilerWrapper_CompilerTarget::CT_I386_CLANG13)
    {
+      // No LoopFlatten: it crashes on loops whose backedge-taken count is not computable in LLVM 13.
       recipe += " -O" + opt_level + " --disable-vector-combine -vectorize-loops=false -vectorize-slp=false -scalarizer";
-      if(!Param->isOption(OPT_openmp) || !Param->getOption<bool>(OPT_openmp))
-      {
-         recipe += " -enable-loop-flatten";
-      }
       recipe += " -" COMPILER_EXPANDMEMOPS_PLUGIN " -simplifycfg ";
    }
    else if(compiler_target == CompilerWrapper_CompilerTarget::CT_I386_CLANG16)
