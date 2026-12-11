@@ -636,7 +636,10 @@ void raw_writer::operator()(const bloc* obj, unsigned int& mask)
    mask = NO_VISIT;
    WRITE_UFIELD(os, obj->number);
    WRITE_NFIELD(os, STOK(TOK_LOOP_ID), obj->loop_id);
-   WRITE_NFIELD(os, STOK(TOK_PIPELINE_II), obj->get_pipeline_to_string());
+   if(obj->pipeline_conf.mode != bloc::PipelineMode::None)
+   {
+      WRITE_NFIELD(os, STOK(TOK_PIPELINE_II), obj->get_pipeline_to_string());
+   }
    auto vend1 = obj->list_of_pred.end();
    for(auto i = obj->list_of_pred.begin(); i != vend1; ++i)
    {
