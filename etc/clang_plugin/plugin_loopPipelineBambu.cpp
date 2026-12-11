@@ -48,7 +48,8 @@ using namespace llvm;
 
 namespace
 {
-   void bindPipelineHint(Loop* L, unsigned II)
+   /// Returns false, leaving the loop unchanged, when the loop already has a pipeline hint
+   bool bindPipelineHint(Loop* L, unsigned II)
    {
       LLVMContext& Ctx = L->getHeader()->getContext();
 
@@ -67,7 +68,13 @@ namespace
       // Preserve any pre-existing loop metadata (other pragmas, !llvm.loop.unroll, etc.)
       if(MDNode* Old = L->getLoopID())
          for(unsigned i = 1; i < Old->getNumOperands(); ++i)
+         {
+            auto* Entry = dyn_cast<MDNode>(Old->getOperand(i));
+            auto* Name = Entry && Entry->getNumOperands() ? dyn_cast<MDString>(Entry->getOperand(0)) : nullptr;
+            if(Name && Name->getString() == "bambu.pipeline")
+               return false;
             MDs.push_back(Old->getOperand(i));
+         }
 
       MDs.push_back(PipelineNode);
       MDs.push_back(IINode);
@@ -75,6 +82,7 @@ namespace
       MDNode* NewID = MDNode::getDistinct(Ctx, MDs);
       NewID->replaceOperandWith(0, NewID); // make it self-referential, as loop IDs must be
       L->setLoopID(NewID);
+      return true;
    }
 
 } // namespace
@@ -108,6 +116,12 @@ namespace llvm
       {
          bool changed = false;
          SmallVector<Instruction*, 16> toErase;
+         // Content of a constant C string argument (strip the inbound gep for LLVM <= 16), empty when it is not one
+         const auto CString = [](Value* V) -> StringRef {
+            auto* GV = dyn_cast<GlobalVariable>(V->stripInBoundsConstantOffsets());
+            auto* data = GV && GV->hasInitializer() ? dyn_cast<ConstantDataSequential>(GV->getInitializer()) : nullptr;
+            return data ? data->getAsCString() : StringRef();
+         };
 
          for(auto& F : M)
          {
@@ -123,56 +137,62 @@ namespace llvm
                   if(!CI || !CI->getCalledFunction())
                      continue;
 
+                  // #pragma HLS pipeline expands to if(__builtin_annotation(0, "pipeline;II=N")) {} [else], i.e.
+                  // llvm.annotation with the annotation string as argument 1
                   auto* fnCallee = CI->getCalledFunction();
 #if LLVM_VERSION_MAJOR <= 13
-                  if(!fnCallee->getName().startswith("llvm.var.annotation"))
+                  if(!fnCallee->getName().startswith("llvm.annotation"))
                      continue;
 #else
-                  if(fnCallee->getIntrinsicID() != llvm::Intrinsic::var_annotation)
+                  if(fnCallee->getIntrinsicID() != llvm::Intrinsic::annotation)
                      continue;
 #endif
-                  // retrieve the annotation and strip the inbound gep (for LLVM <= 16)
-                  auto* annoArg = dyn_cast<GlobalVariable>(CI->getArgOperand(1)->stripInBoundsConstantOffsets());
-                  if(!annoArg)
-                     continue;
-
-                  auto* data = dyn_cast<ConstantDataSequential>(annoArg->getInitializer());
-                  if(!data)
-                     continue;
-
-                  StringRef annotation = data->getAsCString();
+                  StringRef annotation = CString(CI->getArgOperand(1));
                   LLVM_DEBUG(dbgs() << PASS_PREFIX "Annotation from"; CI->print(dbgs());
                              dbgs() << " => " << annotation << "\n");
 
-                  // If the annotation does not start with pipeline return
-                  if(!annotation.consume_front("pipeline"))
+                  // Only "pipeline" or "pipeline;...": leave other user annotations alone
+                  if(!annotation.consume_front("pipeline") || (!annotation.empty() && annotation.front() != ';'))
                      continue;
 
+                  // User errors go through emitError: clang reports them as ordinary errors and fails at the end
+                  // of the compilation. The annotation is erased anyway, so that the IR stays well formed.
+                  // The annotation call also carries the file and line of the pragma (arguments 2 and 3)
+                  const auto file = CString(CI->getArgOperand(2));
+                  const auto* line = dyn_cast<ConstantInt>(CI->getArgOperand(3));
+                  const std::string where =
+                      !file.empty() && line ? (file + ":" + Twine(line->getZExtValue()) + ": ").str() : std::string();
+                  const std::string inFunction = (" in function '" + F.getName() + "'").str();
+                  const auto Error = [&](const Twine& msg) { M.getContext().emitError(where + msg + inFunction); };
+                  changed = true;
+                  toErase.push_back(CI);
+
+                  // The front-end accepts only a decimal II: a failure here means a hand-written annotation
                   unsigned int II = 0;
-                  if(annotation.consume_front(";II="))
+                  if(annotation.consume_front(";II=") && annotation.getAsInteger(10, II))
                   {
-                     if(annotation.getAsInteger(10, II))
-                     {
-                        REPORT_FATAL_ERROR_WITH_INFO("It was not possible to parse the integer after II=");
-                     }
+                     Error("#pragma HLS pipeline: II must be a decimal integer, not '" + annotation + "'");
+                     continue;
                   }
 
                   LLVM_DEBUG(dbgs() << "  Parsed II = " << II << "\n");
                   Loop* L = LI.getLoopFor(&BB);
                   if(!L)
                   {
-                     REPORT_FATAL_ERROR_WITH_INFO("Cannot bind pipeline annotation to loop: loop not found");
-                     continue;
+                     Error("Cannot bind pipeline annotation to loop: loop not found");
                   }
-
-                  bindPipelineHint(L, II);
-                  changed = true;
-                  toErase.push_back(CI);
+                  else if(!bindPipelineHint(L, II))
+                  {
+                     Error("Multiple #pragma HLS pipeline for the same loop");
+                  }
                }
             }
          }
          for(Instruction* I : toErase)
          {
+            // llvm.annotation returns its first operand (0): the injected if then folds and the loop body goes back to
+            // a single block
+            I->replaceAllUsesWith(cast<CallInst>(I)->getArgOperand(0));
             I->eraseFromParent();
          }
          return changed;

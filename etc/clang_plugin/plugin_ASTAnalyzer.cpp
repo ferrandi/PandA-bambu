@@ -46,8 +46,11 @@
 #include <clang/Frontend/CompilerInstance.h>
 #include <clang/Frontend/FrontendPluginRegistry.h>
 #include <clang/Lex/LexDiagnostic.h>
+#include <clang/Lex/Lexer.h>
 #include <clang/Lex/Preprocessor.h>
 #include <clang/Lex/Token.h>
+#include <clang/Parse/Parser.h>
+#include <clang/Sema/Scope.h>
 #include <clang/Sema/Sema.h>
 #include <llvm/Support/raw_ostream.h>
 
@@ -574,8 +577,53 @@ class HLSPragmaAnalyzer
    }
 };
 
+/**
+ * @brief #pragma HLS pipeline [II=N] ...: function pipelining at function scope, loop pipelining inside a loop body.
+ *
+ * Design notes (documentation/loop_pipelining.md, "Implementation notes", has the full rationale):
+ *
+ * - The decision is taken in HandlePragma, while the preprocessor reads the pragma, because the loop form must inject
+ *   tokens there. At that point the parser is one token ahead: it is consuming the token just before the pragma, so
+ *   Sema's scope stack is the scope of that token. A '{' belongs to its block (right answer), a '}' or the ';'
+ *   that ends an unbraced body still has the closing scopes on the stack (wrong answer): Classify() pops them.
+ * - The previous token comes from the token watcher (clang >= 9, sees macro-expanded tokens) or, before clang 9, from
+ *   Parser::getEndOfPreviousToken() re-lexed from the source (a token from a macro expansion maps to the macro name).
+ * - Loop body in braces: inject if(__builtin_annotation(0, "pipeline;II=N")) {}
+ *   Unbraced loop body (for(...)/while(...)/do just before the pragma): inject the same tokens followed by else, so
+ *   that the next statement becomes the else branch and the loop body is still that statement (without the else the
+ *   if would become the body and push the statement out of the loop). The else branch is part of the injection so
+ *   that a user else after the loop keeps binding to the user's if, and an if (not a switch) keeps break inside the
+ *   statement bound to the loop. The else cannot be injected in a braced body: a declaration or a '}' may follow.
+ * - Inside a function, any other position (if/else/switch body, braced or not, plain { } block, statement expression)
+ *   is an error reported here, as Vitis HLS accepts the pragma only directly in a loop body or in a function body.
+ * - Function scope (and class or file scope) goes through the generic attribute parsing to operator(), i.e. function
+ *   pipelining, which rejects a pragma that is not at function scope (e.g. a lambda, or a loop of a member function
+ *   defined in its class, whose tokens are read at class scope).
+ */
 class PipelineHLSPragmaHandler : public HLSPragmaAnalyzer, public HLSPragmaParser
 {
+   enum class PragmaPosition
+   {
+      UnbracedLoopBody,
+      LoopBody,
+      Function,
+      /// inside a function, but neither directly in a loop body nor at function scope
+      Invalid
+   };
+
+   static constexpr const char* PositionError =
+       "#pragma HLS pipeline must be at function scope or directly inside a loop body";
+
+   CompilerInstance& _CI;
+   const int _parseAction;
+#if PANDA_LLVM_CLANG_MAJOR >= 9
+   /// last token handed to the parser, set by the token watcher
+   Token _prevTok;
+#endif
+   /// location of the 'else' injected by the last unbraced-body pragma: a second pragma right after it is on the same
+   /// unbraced body
+   SourceLocation _injectedElseLoc;
+
    bool isFunctionScope(const FunctionDecl* FD, const clang::SourceLocation& pragmaLoc) const
    {
       for(const auto& stmt : FD->getBody()->children())
@@ -599,18 +647,280 @@ class PipelineHLSPragmaHandler : public HLSPragmaAnalyzer, public HLSPragmaParse
       return true;
    }
 
- public:
-   PipelineHLSPragmaHandler(ASTContext& ctx, PrintingPolicy& pp, std::map<std::string, func_attr_t>& func_attributes)
-       : HLSPragmaAnalyzer(ctx, pp, func_attributes), HLSPragmaParser()
+   /// Kind of the token the parser is consuming while the pragma is read (the token just before the pragma)
+   tok::TokenKind PrevTokenKind(Preprocessor& PP, bool& isInjectedElse) const
    {
+#if PANDA_LLVM_CLANG_MAJOR >= 9
+      isInjectedElse =
+          _injectedElseLoc.isValid() && _prevTok.is(tok::kw_else) && _prevTok.getLocation() == _injectedElseLoc;
+      return _prevTok.getKind();
+#else
+      isInjectedElse = false;
+      // The parser registers itself as the preprocessor's code completion handler; getEndOfPreviousToken() is public
+      auto P = static_cast<Parser*>(PP.getCodeCompletionHandler());
+      if(!P)
+      {
+         return tok::unknown;
+      }
+      const auto End = P->getEndOfPreviousToken();
+      if(End.isInvalid())
+      {
+         return tok::unknown;
+      }
+      auto& SM = PP.getSourceManager();
+      const auto Begin = Lexer::GetBeginningOfToken(End.getLocWithOffset(-1), SM, PP.getLangOpts());
+      if(_injectedElseLoc.isValid() && Begin == _injectedElseLoc)
+      {
+         isInjectedElse = true;
+         return tok::kw_else;
+      }
+      Token T;
+      if(Lexer::getRawToken(Begin, T, SM, PP.getLangOpts()))
+      {
+         return tok::unknown;
+      }
+      if(T.is(tok::raw_identifier))
+      {
+         return T.getRawIdentifier() == "do"   ? tok::kw_do :
+                T.getRawIdentifier() == "else" ? tok::kw_else :
+                                                 tok::identifier;
+      }
+      return T.getKind();
+#endif
+   }
+
+   /// A block or a function body: where the scopes of a finished statement end
+   static bool IsBlockScope(const Scope* S)
+   {
+#if PANDA_LLVM_CLANG_MAJOR >= 6
+      return S->getFlags() & (Scope::CompoundStmtScope | Scope::FnScope);
+#else
+      // No CompoundStmtScope before clang 6: a block is a scope without statement flags. The scope of an unbraced C99
+      // loop body has the same flags, so a pragma right after an unbraced loop body is taken as inside the loop.
+      return (S->getFlags() & Scope::FnScope) ||
+             !(S->getFlags() & (Scope::ControlScope | Scope::BreakScope | Scope::ContinueScope | Scope::SwitchScope));
+#endif
+   }
+
+   PragmaPosition Classify(Preprocessor& PP) const
+   {
+      if(!_CI.hasSema() || !_CI.getSema().getCurScope())
+      {
+         return PragmaPosition::Function;
+      }
+      bool isInjectedElse;
+      const auto prev = PrevTokenKind(PP, isInjectedElse);
+      const Scope* S = _CI.getSema().getCurScope();
+      const bool inFunction = S->getFnParent() != nullptr;
+      // 'do': the do scope is pushed after this token, so the token itself tells the position
+      if(prev == tok::kw_do || isInjectedElse)
+      {
+         return PragmaPosition::UnbracedLoopBody;
+      }
+      if(prev == tok::r_paren && inFunction)
+      {
+         // ')' of for(...)/while(...): the current scope is the loop scope itself, no block has been opened.
+         // Any other ')' just before a pragma closes an if(...)/switch(...) header (in C89 if has no scope of its own)
+         return (S->getFlags() & Scope::ContinueScope) ? PragmaPosition::UnbracedLoopBody : PragmaPosition::Invalid;
+      }
+      // A user 'else': the body of an else branch (C99/C++ also leave the if scope current, handled below)
+      if(prev == tok::kw_else && inFunction)
+      {
+         return PragmaPosition::Invalid;
+      }
+      // The parser pops a scope only after reading the token that follows the construct, and here that token is the
+      // pragma. So when the token before the pragma ends a construct, the scopes of that construct are still on the
+      // stack and must be skipped:
+      // - '}': the block it closes is still current, e.g. the body of
+      //      for(...) { ... }
+      //      #pragma HLS pipeline      <- function scope, not the loop
+      //   and so are the statements that end with that block (the for scope above, an if around it, ...).
+      // - ';': the statements that end with it are still current, e.g. the scopes of an unbraced loop body:
+      //      for(...)
+      //         acc += x;
+      //      #pragma HLS pipeline      <- function scope, not the loop
+      //   Inside a braced block a ';' changes nothing: the current scope already is the block.
+      if(prev == tok::r_brace)
+      {
+         S = S->getParent();
+      }
+      if(prev == tok::r_brace || prev == tok::semi)
+      {
+         while(S && !IsBlockScope(S))
+         {
+            S = S->getParent();
+         }
+      }
+      if(!S || !(S->getFnParent()))
+      {
+         // Class or file scope: generic path, operator() decides
+         return PragmaPosition::Function;
+      }
+      if(!IsBlockScope(S))
+      {
+         // Unbraced body of an if/else/switch (the scope of the statement, not of a block)
+         return PragmaPosition::Invalid;
+      }
+      if(S->getFlags() & Scope::FnScope)
+      {
+         // Function body (a lambda body too: operator() rejects it)
+         return PragmaPosition::Function;
+      }
+      // A braced loop body is a block whose parent is the loop scope (the C99 inner body scope is pushed only for an
+      // unbraced body). Any other block (if/else/switch body, plain { }, statement expression) is not a valid position,
+      // as in Vitis HLS, which ignores the pragma there with a warning.
+      return S->getParent() && (S->getParent()->getFlags() & Scope::ContinueScope) ? PragmaPosition::LoopBody :
+                                                                                       PragmaPosition::Invalid;
+   }
+
+   void InjectLoopAnnotation(Preprocessor& PP, const Token& PragmaTok, PragmaPosition pos, const std::string& Annot)
+   {
+      llvm::SmallVector<Token, 16> Toks;
+      const auto loc = PragmaTok.getLocation();
+      auto Ident = [&](llvm::StringRef Name) {
+         Token T;
+         T.startToken();
+         IdentifierInfo* IInfo = PP.getIdentifierInfo(Name);
+         T.setIdentifierInfo(IInfo);
+         T.setKind(IInfo->getTokenID());
+         T.setLocation(loc);
+         Toks.push_back(T);
+      };
+      auto Punct = [&](tok::TokenKind K) {
+         Token T;
+         T.startToken();
+         T.setKind(K);
+         T.setLocation(loc);
+         Toks.push_back(T);
+      };
+      auto Literal = [&](tok::TokenKind K, llvm::StringRef Text) {
+         Token T;
+         T.startToken();
+         T.setKind(K);
+         PP.CreateString(Text, T);
+         T.setLocation(loc);
+         Toks.push_back(T);
+      };
+      // if(__builtin_annotation(0, "pipeline;II=N")) {} [else]
+      // {} and not ;: without an else, an empty ; body on the pragma line triggers -Wempty-body
+      Ident("if");
+      Punct(tok::l_paren);
+      Ident("__builtin_annotation");
+      Punct(tok::l_paren);
+      Literal(tok::numeric_constant, "0");
+      Punct(tok::comma);
+      Literal(tok::string_literal, "\"" + Annot + "\"");
+      Punct(tok::r_paren);
+      Punct(tok::r_paren);
+      Punct(tok::l_brace);
+      Punct(tok::r_brace);
+      if(pos == PragmaPosition::UnbracedLoopBody)
+      {
+         Ident("else");
+         _injectedElseLoc = loc;
+      }
+
+      auto Buffer = make_unique<Token[]>(Toks.size());
+      std::copy(Toks.begin(), Toks.end(), Buffer.get());
+      PP.EnterTokenStream(std::move(Buffer), Toks.size(),
+                          /*DisableMacroExpansion=*/true
+#if PANDA_LLVM_CLANG_MAJOR >= 9
+                          ,
+                          /*IsReinject=*/false
+#endif
+      );
+   }
+
+ public:
+   PipelineHLSPragmaHandler(CompilerInstance& CI, PrintingPolicy& pp, int ParseAction,
+                            std::map<std::string, func_attr_t>& func_attributes)
+       : HLSPragmaAnalyzer(CI.getASTContext(), pp, func_attributes),
+         HLSPragmaParser(),
+         _CI(CI),
+         _parseAction(ParseAction)
+   {
+#if PANDA_LLVM_CLANG_MAJOR >= 9
+      _prevTok.startToken();
+#endif
    }
    ~PipelineHLSPragmaHandler() = default;
 
+#if PANDA_LLVM_CLANG_MAJOR >= 9
+   /// Called by the token watcher for every token handed to the parser
+   void TokenSeen(const Token& T)
+   {
+      _prevTok = T;
+   }
+#endif
+
+   bool HandlePragma(Preprocessor& PP,
+#if PANDA_LLVM_CLANG_MAJOR >= 9
+                     PragmaIntroducer
+#else
+                     PragmaIntroducerKind
+#endif
+                         Introducer,
+                     Token& PragmaTok, Token& PipelineTok) override
+   {
+      // Classify before lexing anything else: the position is the one of the token just before the pragma
+      const auto pos = Classify(PP);
+      if(pos == PragmaPosition::Function)
+      {
+         return false;
+      }
+
+      // On an early return the preprocessor discards the rest of the pragma line
+      if(pos == PragmaPosition::Invalid)
+      {
+         ReportError(PragmaTok.getLocation(), PositionError);
+         return true;
+      }
+
+      // Bare pragma, or exactly one II = N. The whole line must be read before injecting tokens.
+      Token Tok;
+      const auto LexIs = [&](tok::TokenKind K) {
+         PP.Lex(Tok);
+         return Tok.is(K);
+      };
+      std::string Annot = "pipeline";
+      if(!LexIs(tok::eod))
+      {
+         const bool isII = iequals(PP.getSpelling(Tok), "II") && LexIs(tok::equal) && LexIs(tok::numeric_constant);
+         if(isII)
+         {
+            // numeric_constant also covers 2.5, 0x2, 2u: only a decimal integer is accepted (0 = bare pragma)
+            unsigned II;
+            if(llvm::StringRef(PP.getSpelling(Tok)).getAsInteger(10, II))
+            {
+               ReportError(Tok.getLocation(), "Loop pipelining initiation interval must be a decimal integer");
+               return true;
+            }
+            Annot += ";II=" + std::to_string(II);
+         }
+         if(!isII || !LexIs(tok::eod))
+         {
+            ReportError(Tok.getLocation(), "Unexpected token");
+            return true;
+         }
+      }
+
+      if(_parseAction & ParseAction_Optimize)
+      {
+         InjectLoopAnnotation(PP, PragmaTok, pos, Annot);
+      }
+      return true;
+   }
+
    void operator()(FunctionDecl* FD, const pragma_line_t& p) override
    {
+      if(!(_parseAction & ParseAction_Analyze))
+      {
+         return;
+      }
       if(!isFunctionScope(FD, p.pragmaLoc))
       {
-         ReportError(p.pragmaLoc, "Loop pipelining pragma not supported.");
+         // Also reached by a loop inside a member function defined in its class: its tokens are read at class scope
+         ReportError(p.pragmaLoc, PositionError);
          return;
       }
       auto& func_attr = GetFuncAttr(FD).attrs;
@@ -625,7 +935,9 @@ class PipelineHLSPragmaHandler : public HLSPragmaAnalyzer, public HLSPragmaParse
          }
          else if(iequals(attr.first.id, "II"))
          {
-            if(std::stoi(attr.second) <= 0)
+            // Not std::stoi: it throws (and aborts clang) on II=abc or on an out-of-range value
+            unsigned II;
+            if(llvm::StringRef(attr.second).getAsInteger(10, II) || II == 0)
             {
                ReportError(attr.first.loc, "Pipelining initiation interval must be a positive integer value");
             }
@@ -658,167 +970,6 @@ class PipelineHLSPragmaHandler : public HLSPragmaAnalyzer, public HLSPragmaParse
    static const char* PragmaKeyword;
 };
 const char* PipelineHLSPragmaHandler::PragmaKeyword = "pipeline";
-
-class LoopPipelineHLSPragmaHandler : public HLSPragmaAnalyzer, public HLSPragmaParser
-{
- public:
-   LoopPipelineHLSPragmaHandler(ASTContext& ctx, PrintingPolicy& pp,
-                                std::map<std::string, func_attr_t>& func_attributes)
-       : HLSPragmaAnalyzer(ctx, pp, func_attributes), HLSPragmaParser()
-   {
-   }
-
-   ~LoopPipelineHLSPragmaHandler() = default;
-
-   bool HandlePragma(Preprocessor& PP,
-#if PANDA_LLVM_CLANG_MAJOR >= 9
-                     PragmaIntroducer
-#else
-                     PragmaIntroducerKind
-#endif
-                         Introducer,
-                     Token& PragmaTok, Token& LoopTok) override
-   {
-      Token Tok;
-      Token IITok;
-      IITok.startToken();
-      std::string id;
-
-      for(PP.Lex(Tok); Tok.isNot(tok::eod);)
-      {
-         id = PP.getSpelling(Tok);
-         if(iequals(id, "II"))
-         {
-            PP.Lex(Tok);
-            if(Tok.is(tok::equal))
-            {
-               PP.Lex(Tok);
-               if(Tok.is(tok::numeric_constant))
-               {
-                  IITok = Tok;
-                  PP.Lex(Tok);
-                  continue;
-               }
-            }
-         }
-         ReportError(Tok.getLocation(), "Unexpected token");
-         return true;
-      }
-
-      /// This is done to support both #pragma HLS loop_pipeline and #pragma HLS loop_pipeline II=<numeric_constant>
-      std::string Annot = "pipeline";
-      if(IITok.is(tok::numeric_constant))
-      {
-         Annot += ";II=" + PP.getSpelling(IITok);
-      }
-      llvm::SmallVector<Token, 12> Toks;
-      auto& identTable = PP.getIdentifierTable();
-      auto MakeIdent = [&](llvm::StringRef Name) {
-         Token T;
-         T.startToken();
-         IdentifierInfo* IInfo = PP.getIdentifierInfo(Name);
-         T.setIdentifierInfo(IInfo);
-         T.setKind(IInfo->getTokenID());
-         T.setLocation(PragmaTok.getLocation());
-         return T;
-      };
-
-      auto MakePunct = [&](tok::TokenKind K) {
-         Token T;
-         T.startToken();
-         T.setKind(K);
-         T.setLocation(PragmaTok.getLocation());
-         return T;
-      };
-
-      auto MakeString = [&](llvm::StringRef Str) {
-         llvm::SmallString<64> Quoted;
-         Quoted += '"';
-         Quoted += Str;
-         Quoted += '"';
-         Token T;
-         T.startToken();
-         T.setKind(tok::string_literal);
-         PP.CreateString(Quoted, T);
-         T.setLocation(PragmaTok.getLocation());
-         return T;
-      };
-
-      // int
-      Toks.push_back(MakeIdent("int"));
-      // __pipeline_annot__
-      Toks.push_back(MakeIdent("__pipeline_annot__"));
-      // __attribute__
-      Toks.push_back(MakeIdent("__attribute__"));
-      // ((
-      Toks.push_back(MakePunct(tok::l_paren));
-      Toks.push_back(MakePunct(tok::l_paren));
-      // annotate
-      Toks.push_back(MakeIdent("annotate"));
-      // (
-      Toks.push_back(MakePunct(tok::l_paren));
-      // "pipeline;II=1"
-      Toks.push_back(MakeString(Annot));
-      // )))
-      Toks.push_back(MakePunct(tok::r_paren));
-      Toks.push_back(MakePunct(tok::r_paren));
-      Toks.push_back(MakePunct(tok::r_paren));
-      // ;
-      Toks.push_back(MakePunct(tok::semi));
-
-      auto Buffer = make_unique<Token[]>(Toks.size());
-      std::copy(Toks.begin(), Toks.end(), Buffer.get());
-
-      PP.EnterTokenStream(std::move(Buffer), Toks.size(),
-                          /*DisableMacroExpansion=*/true
-#if PANDA_LLVM_CLANG_MAJOR >= 9
-                          ,
-                          /*IsReinject=*/false
-#endif
-      );
-
-      return true;
-   }
-
-   static const char* PragmaKeyword;
-};
-const char* LoopPipelineHLSPragmaHandler::PragmaKeyword = "loop_pipeline";
-
-/// #pragma HLS loop_pipeline is expanded into the declaration of __pipeline_annot__. Outside a { } block (e.g., an
-/// unbraced loop or if body) that declaration becomes the whole body and pushes the user's statement out of it.
-class LoopPipelinePlacementChecker : public RecursiveASTVisitor<LoopPipelinePlacementChecker>
-{
-   DiagnosticsEngine& _D;
-
- public:
-   explicit LoopPipelinePlacementChecker(DiagnosticsEngine& D) : _D(D)
-   {
-   }
-
-   bool VisitStmt(Stmt* S)
-   {
-      if(isa<CompoundStmt>(S))
-      {
-         return true;
-      }
-      for(auto* child : S->children())
-      {
-         if(auto* DS = dyn_cast_or_null<DeclStmt>(child))
-         {
-            for(auto* decl : DS->decls())
-            {
-               auto* VD = dyn_cast<VarDecl>(decl);
-               if(VD && VD->getName() == "__pipeline_annot__")
-               {
-                  Report(_D, VD->getLocation(), DiagnosticsEngine::Error,
-                         "#pragma HLS loop_pipeline must be placed inside a braced { } loop body");
-               }
-            }
-         }
-      }
-      return true;
-   }
-};
 
 class InlineHLSPragmaHandler : public HLSPragmaAnalyzer, public HLSPragmaParser
 {
@@ -2790,10 +2941,11 @@ class HLSASTConsumer : public ASTConsumer
 
       ADD_HANDLER(InterfaceHLSPragmaHandler, CI, _PP, _pa, _func_attributes);
       ADD_HANDLER(DataflowHLSPragmaHandler, ctx, _PP, _pa, _func_attributes);
+      // Function pipelining needs ParseAction_Analyze, loop pipelining ParseAction_Optimize: the handler checks them
+      ADD_HANDLER(PipelineHLSPragmaHandler, CI, _PP, _pa, _func_attributes);
 
       if(_pa & ParseAction_Analyze)
       {
-         ADD_HANDLER(PipelineHLSPragmaHandler, ctx, _PP, _func_attributes);
          ADD_HANDLER(CacheHLSPragmaHandler, ctx, _PP, _func_attributes);
          ADD_HANDLER(BusHLSPragmaHandler, ctx, _PP, _func_attributes);
       }
@@ -2803,7 +2955,6 @@ class HLSASTConsumer : public ASTConsumer
          ADD_HANDLER(InlineHLSPragmaHandler, ctx, _PP, _func_attributes);
          ADD_HANDLER(UnrollHLSPragmaHandler, ctx, _PP, _func_attributes);
          ADD_HANDLER(ArrayPartitionHLSPragmaHandler, ctx, _PP, _func_attributes);
-         ADD_HANDLER(LoopPipelineHLSPragmaHandler, ctx, _PP, _func_attributes);
       }
 
 #undef ADD_HANDLER
@@ -2827,6 +2978,15 @@ class HLSASTConsumer : public ASTConsumer
       PP.AddPragmaHandler(new HLSPragmaHandler("HLS", _parsers, _pragmas));
       PP.AddPragmaHandler(new HLSPragmaHandler("hls", _parsers, _pragmas));
       PP.AddPragmaHandler(new HLSPragmaHandler("bambu", _parsers, _pragmas));
+#if PANDA_LLVM_CLANG_MAJOR >= 9
+      // #pragma HLS pipeline needs the token just before the pragma to tell a loop pragma from a function one
+      const auto pipeline_it = _parsers.find(PipelineHLSPragmaHandler::PragmaKeyword);
+      if(pipeline_it != _parsers.end())
+      {
+         const auto pipelineHandler = std::static_pointer_cast<PipelineHLSPragmaHandler>(pipeline_it->second);
+         PP.setTokenWatcher([pipelineHandler](const Token& T) { pipelineHandler->TokenSeen(T); });
+      }
+#endif
    }
 
    bool HandleTopLevelDecl(DeclGroupRef DG) override
@@ -2887,8 +3047,6 @@ class HLSASTConsumer : public ASTConsumer
 
    void HandleTranslationUnit(ASTContext& ctx) override
    {
-      LoopPipelinePlacementChecker(_D).TraverseDecl(ctx.getTranslationUnitDecl());
-
       while(_pragmas.size())
       {
          const pragma_line_t p = _pragmas.front();
