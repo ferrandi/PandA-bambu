@@ -713,6 +713,11 @@ void CompilerWrapper::CompileFile(std::string& input_filename, const std::string
       {
          append_arg("-panda-csroa-partial-module");
       }
+      // LLVM IR given as input: nothing says that its indices stay in their arrays, as C and C++ require.
+      if((cm & CM_COMPILER_OPT) && isCurrentOrNewer(compiler_target, CompilerWrapper_CompilerTarget::CT_I386_CLANG13))
+      {
+         append_arg("-panda-static-field-split-ir-bounds");
+      }
       load_and_run_plugin(COMPILER_CUSTOMSROA_PLUGIN);
    }
    if(cm & CM_OPT_EXPANDMEMOPS)
