@@ -34,8 +34,8 @@
 #include "llvm/IR/GlobalVariable.h"
 #include "llvm/IR/IRBuilder.h"
 #include "llvm/IR/Instructions.h"
-#include "llvm/IR/Operator.h"
 #include "llvm/IR/Module.h"
+#include "llvm/IR/Operator.h"
 #include "llvm/Support/CommandLine.h"
 #include "llvm/Support/raw_ostream.h"
 #include "llvm/Transforms/Utils/SSAUpdater.h"
@@ -52,16 +52,16 @@ static cl::opt<bool> StaticStateReport("panda-static-state-report", cl::init(fal
 
 namespace
 {
-   /// The loads and stores of a static, all of the same scalar type, which covers the whole object.
+   /// The loads and stores of a static, all of the same scalar type, at the start of the object.
    struct StaticAccesses
    {
       Type* type = nullptr;
       std::vector<Instruction*> accesses;
    };
 
-   /// Collects the loads and stores of F that access the whole of G, directly or through zero-offset GEPs and
+   /// Collects the loads and stores of F that access G at offset 0, directly or through zero-offset GEPs and
    /// bitcasts (the singleton wrappers of the banks of a partitioned array, the casts of typed pointers). False when
-   /// another user can take its address or when an access is partial, of another type, volatile or atomic.
+   /// another user can take its address or when an access is of another type, volatile or atomic.
    bool collectAccesses(Value& V, Function& F, StaticAccesses& info)
    {
       for(auto& U : V.uses())
@@ -119,8 +119,10 @@ namespace
       return true;
    }
 
-   /// The accesses of G when it is an internal static of F whose address is never taken, accessed as a whole as one
-   /// integer, floating point or pointer value.
+   /// The accesses of G when it is an internal static of F whose address is never taken, accessed at offset 0 as one
+   /// integer, floating point or pointer value. The value may be smaller than the object: the padding of an
+   /// [1 x {i18}] bank read as i18, or a wider static read as a narrower type. The bytes past it are never
+   /// accessed, since no other access and no pointer reach them.
    bool collectStatic(GlobalVariable& G, Function& F, StaticAccesses& info)
    {
       info = StaticAccesses();
@@ -135,7 +137,7 @@ namespace
          return false;
       }
       const auto& DL = F.getParent()->getDataLayout();
-      return G.getValueType()->isSized() && DL.getTypeStoreSize(T) == DL.getTypeStoreSize(G.getValueType());
+      return G.getValueType()->isSized() && DL.getTypeStoreSize(T) <= DL.getTypeStoreSize(G.getValueType());
    }
 
    /// The internal statics of F that can be kept in registers, in the order of the module.
@@ -203,6 +205,13 @@ namespace
       {
          for(const auto& I : *BB)
          {
+            // A fence or an atomic access synchronizes with another thread that may run this function: the accesses
+            // to the statics must stay where they are, between the acquire and the release, and an exit that did not
+            // store must not store.
+            if(I.isAtomic())
+            {
+               return false;
+            }
             if(const auto CB = dyn_cast<CallBase>(&I))
             {
                if(!callCannotReachStatics(*CB))
@@ -274,8 +283,7 @@ namespace
       const auto address = B.CreatePointerCast(&G, PointerType::get(info.type, G.getAddressSpace()));
       const auto alignment = accessAlignment(*in_loop.front());
 
-      SmallVector<PHINode*, 8> new_phis;
-      SSAUpdater SSA(&new_phis);
+      SSAUpdater SSA;
       SmallVector<const Instruction*, 16> const_in_loop(in_loop.begin(), in_loop.end());
       StaticPromoter promoter(const_in_loop, SSA, *address, G.getName(), exits, alignment);
       const auto initial = B.CreateAlignedLoad(info.type, address, alignment, G.getName() + ".promoted");
