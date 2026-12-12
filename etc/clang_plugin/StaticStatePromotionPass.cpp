@@ -28,12 +28,17 @@
 #include "StaticStatePromotionPass.hpp"
 
 #if LLVM_VERSION_MAJOR >= 13
+#include "plugin_includes.hpp"
+
 #include "llvm/ADT/MapVector.h"
+#include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/Analysis/LoopInfo.h"
+#include "llvm/IR/Constants.h"
 #include "llvm/IR/GlobalVariable.h"
 #include "llvm/IR/IRBuilder.h"
 #include "llvm/IR/Instructions.h"
+#include "llvm/IR/IntrinsicInst.h"
 #include "llvm/IR/Module.h"
 #include "llvm/IR/Operator.h"
 #include "llvm/Support/CommandLine.h"
@@ -160,11 +165,28 @@ namespace
       return candidates;
    }
 
+   /// A call that cannot let another thread see the statics between two accesses of the loop. A lock only touches
+   /// its argument (memory(argmem: readwrite)), whether it is a function of the module or a declaration, so the call
+   /// must be known not to synchronize (nosync), or not access memory at all. The exceptions are the intrinsics that
+   /// only copy or mark memory, and the channel seams: the other end of a channel is another process, which cannot
+   /// access a static whose only users are in this function.
+   bool callCannotSynchronize(const CallBase& CB)
+   {
+      if(CB.hasFnAttr(Attribute::NoSync) || CB.doesNotAccessMemory())
+      {
+         return true;
+      }
+      if(const auto II = dyn_cast<IntrinsicInst>(&CB))
+      {
+         return isa<MemIntrinsic>(II) || II->isLifetimeStartOrEnd() || isa<DbgInfoIntrinsic>(II);
+      }
+      return bambu_ac_channel_primitives::classifyFunction(CB.getCalledFunction()) !=
+             bambu_ac_channel_primitives::Op::None;
+   }
+
    /// A call that cannot touch a global whose address is never taken: no memory, or only the memory of its pointer
    /// arguments or memory not visible to the module. It must not unwind either, or the loop would be left without
-   /// the write-back of the statics. A function with a body, or a call through a pointer, may also take a lock with
-   /// atomics on its argument (memory(argmem: readwrite) says nothing about it): it must be known not to synchronize
-   /// with another thread (nosync). The declarations, the channel seams and the intrinsics among them, are accepted.
+   /// the write-back of the statics, nor synchronize with another thread.
    bool callCannotReachStatics(const CallBase& CB)
    {
       // The array partitioning requests of the locals of the loop body: markers that CSROA removes, never executed.
@@ -180,8 +202,7 @@ namespace
       {
          return CB.doesNotAccessMemory();
       }
-      if(const auto callee = CB.getCalledFunction();
-         (!callee || !callee->isDeclaration()) && !CB.hasFnAttr(Attribute::NoSync))
+      if(!callCannotSynchronize(CB))
       {
          return false;
       }
@@ -231,18 +252,32 @@ namespace
       return true;
    }
 
-   /// Rewrites the loads and stores of the loop on the values, then stores the value live at each exit.
+   /// Rewrites the loads and stores of the loop on the values, then stores the value live at each exit, only when
+   /// the path to that exit stored the static: dirty, a flag carried like the value, false before the loop and true
+   /// at the end of each block of the loop with a store. A path without a store keeps its exit without a store, so
+   /// the loop never writes the static where the original program did not.
    class StaticPromoter : public LoadAndStorePromoter
    {
       Value& address;
       SSAUpdater& SSA;
+      SSAUpdater& dirty;
       const SmallVectorImpl<BasicBlock*>& exits;
       MaybeAlign alignment;
+      LoopInfo& LI;
 
     public:
-      StaticPromoter(ArrayRef<const Instruction*> Insts, SSAUpdater& S, Value& address, StringRef name,
-                     const SmallVectorImpl<BasicBlock*>& exits, MaybeAlign alignment)
-          : LoadAndStorePromoter(Insts, S, name), address(address), SSA(S), exits(exits), alignment(alignment)
+      /// Whether an exit got a conditional store, which splits it.
+      bool split_exits = false;
+
+      StaticPromoter(ArrayRef<const Instruction*> Insts, SSAUpdater& S, SSAUpdater& D, Value& address, StringRef name,
+                     const SmallVectorImpl<BasicBlock*>& exits, MaybeAlign alignment, LoopInfo& LI)
+          : LoadAndStorePromoter(Insts, S, name),
+            address(address),
+            SSA(S),
+            dirty(D),
+            exits(exits),
+            alignment(alignment),
+            LI(LI)
       {
       }
 
@@ -251,13 +286,37 @@ namespace
          for(const auto BB : exits)
          {
             const auto live_out = SSA.GetValueInMiddleOfBlock(BB);
-            IRBuilder<> B(BB, BB->getFirstInsertionPt());
+            const auto written = dirty.GetValueInMiddleOfBlock(BB);
+            if(const auto C = dyn_cast<ConstantInt>(written))
+            {
+               if(C->isOne())
+               {
+                  IRBuilder<> B(BB, BB->getFirstInsertionPt());
+                  B.CreateAlignedStore(live_out, &address, alignment);
+               }
+               continue;
+            }
+            // BB: phis, then a branch on dirty to the store block or to the rest of BB.
+            const auto tail = BB->splitBasicBlock(BB->getFirstInsertionPt(), BB->getName() + ".rest");
+            const auto store_block =
+                BasicBlock::Create(BB->getContext(), BB->getName() + ".writeback", BB->getParent(), tail);
+            BB->getTerminator()->eraseFromParent();
+            BranchInst::Create(store_block, tail, written, BB);
+            IRBuilder<> B(store_block);
             B.CreateAlignedStore(live_out, &address, alignment);
+            B.CreateBr(tail);
+            if(const auto outer = LI.getLoopFor(BB))
+            {
+               outer->addBasicBlockToLoop(store_block, LI);
+               outer->addBasicBlockToLoop(tail, LI);
+            }
+            split_exits = true;
          }
       }
    };
 
-   bool promoteInLoop(Loop& L, GlobalVariable& G, const StaticAccesses& info)
+   /// Promotes G across L. True when it did, and sets cfg_changed when an exit was split for a conditional store.
+   bool promoteInLoop(Loop& L, GlobalVariable& G, const StaticAccesses& info, LoopInfo& LI, bool& cfg_changed)
    {
       SmallVector<Instruction*, 16> in_loop;
       bool has_store = false;
@@ -285,10 +344,24 @@ namespace
 
       SSAUpdater SSA;
       SmallVector<const Instruction*, 16> const_in_loop(in_loop.begin(), in_loop.end());
-      StaticPromoter promoter(const_in_loop, SSA, *address, G.getName(), exits, alignment);
+      auto& Ctx = G.getContext();
+      SSAUpdater dirty;
+      dirty.Initialize(Type::getInt1Ty(Ctx), (G.getName() + ".dirty").str());
+      dirty.AddAvailableValue(preheader, ConstantInt::getFalse(Ctx));
+      SmallPtrSet<BasicBlock*, 8> store_blocks;
+      for(const auto I : in_loop)
+      {
+         if(isa<StoreInst>(I) && store_blocks.insert(I->getParent()).second)
+         {
+            dirty.AddAvailableValue(I->getParent(), ConstantInt::getTrue(Ctx));
+         }
+      }
+      StaticPromoter promoter(const_in_loop, SSA, dirty, *address, G.getName(), exits, alignment, LI);
+      // The load may run on a path that does not read the static: its value is used only where the loop read it.
       const auto initial = B.CreateAlignedLoad(info.type, address, alignment, G.getName() + ".promoted");
       SSA.AddAvailableValue(preheader, initial);
       promoter.run(in_loop);
+      cfg_changed |= promoter.split_exits;
       if(StaticStateReport)
       {
          errs() << "static-state-promotion: " << G.getName() << " in " << preheader->getParent()->getName()
@@ -312,6 +385,7 @@ PreservedAnalyses StaticStatePromotionPass::run(Function& F, FunctionAnalysisMan
    }
    auto& LI = AM.getResult<LoopAnalysis>(F);
    bool changed = false;
+   bool cfg_changed = false;
    for(const auto L : LI.getLoopsInPreorder())
    {
       if(!isPromotableLoop(*L))
@@ -320,7 +394,7 @@ PreservedAnalyses StaticStatePromotionPass::run(Function& F, FunctionAnalysisMan
       }
       for(auto& [G, info] : candidates)
       {
-         if(info.type && promoteInLoop(*L, *G, info))
+         if(info.type && promoteInLoop(*L, *G, info, LI, cfg_changed))
          {
             changed = true;
             // The accesses of the loop are gone, the preheader load and the exit stores are new.
@@ -334,6 +408,10 @@ PreservedAnalyses StaticStatePromotionPass::run(Function& F, FunctionAnalysisMan
    if(!changed)
    {
       return PreservedAnalyses::all();
+   }
+   if(cfg_changed)
+   {
+      return PreservedAnalyses::none();
    }
    PreservedAnalyses PA;
    PA.preserveSet<CFGAnalyses>();

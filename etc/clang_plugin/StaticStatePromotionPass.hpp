@@ -47,10 +47,12 @@ namespace llvm
    ///
    /// This pass promotes such a static across an innermost loop: it is loaded once in the preheader, carried from one
    /// iteration to the next in registers (the SSA updater adds the phis, so the value of an iteration that skips a
-   /// store is the one it had, as G = c ? v : G), and stored back on every exit edge. The static keeps its value
-   /// from one call of the function to the next. Storing on the exits also when no iteration wrote is correct when
-   /// a single thread runs the function, as in hardware. A loop that synchronizes with other threads, through a
-   /// fence or an atomic access, is left as it is.
+   /// store is the one it had, as G = c ? v : G), and stored back on the exits reached after a store: a flag carried
+   /// the same way says whether the path stored, and an exit that may be reached either way gets a conditional
+   /// store. The static keeps its value from one call of the function to the next, and the loop never writes it on
+   /// a path where the original program did not. The load before the loop may read it on such a path; its value is
+   /// only used where the loop read the static. Within the loop, no other thread can see the static between two
+   /// accesses without a data race: the loop has no fence, no atomic instruction and no call that may synchronize.
    ///
    /// A global qualifies when:
    /// - it has local linkage, is not constant, not thread-local and not externally initialized;
@@ -63,9 +65,10 @@ namespace llvm
    /// A loop qualifies when it is innermost, in simplified form (preheader and dedicated exits), has no fence and no
    /// atomic instruction, and every call in it can only access argument or inaccessible memory, or no memory at all,
    /// and does not unwind: the channel seams (memory(argmem: ...)) and the intrinsics. Such a call cannot reach a
-   /// global whose address is never taken, and the loop is left only through its exits. A call to a function with a
-   /// body, or through a pointer, must also be nosync: the function could take a lock on its argument. The array
-   /// partitioning requests (__bambu_csroa_partition__) are markers, not executed.
+   /// global whose address is never taken, and the loop is left only through its exits. A call must also be nosync,
+   /// since a lock only touches its argument, except the intrinsics that copy or mark memory and the channel seams:
+   /// the other end of a channel is another process, which cannot access a static used only by this function. The
+   /// array partitioning requests (__bambu_csroa_partition__) are markers, not executed.
    struct StaticStatePromotionPass : public PassInfoMixin<StaticStatePromotionPass>
    {
       PreservedAnalyses run(Function& F, FunctionAnalysisManager& AM);
