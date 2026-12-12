@@ -6,7 +6,10 @@
 bambu assumes absent (the CSROA plugin may split a static record into one object per field). LLVM IR cannot tell the
 walk from an index of the first field, so the plugin warns on the source. Every line marked WARN below must get the
 warning, once, and no other line: indexing a field, walking the bytes, reading the first member, index 0, a decayed
-field array, a record with one field and a cast that only changes the qualifiers of the record are well defined.
+field array, a record with one field and a cast that only changes the qualifiers of the record are well defined;
+a record that starts with a scalar, a union and a pointer assigned after its initialization are not reported, since
+the split cannot cut them or the pointer may not be the converted one. A template instantiated with several types
+is reported once.
 """
 import argparse
 import os
@@ -74,6 +77,41 @@ int legit_qualified(struct P a[2])
 {
    return ((const struct P*)a)[1].b + ((volatile struct P*)a)[0].a;
 }
+struct G2 { int a[2]; int n; };
+static struct G2 g2[2];
+int decayed(unsigned i)
+{
+   return ((int*)g2)[i]; /* WARN */
+}
+int decayed_variable(unsigned i)
+{
+   int* p = (int*)g2;
+   return p[i]; /* WARN */
+}
+int step(unsigned i)
+{
+   int* p = (int*)&s;
+   p += i; /* WARN */
+   return *p;
+}
+struct V { float x, y, z; };
+static struct V v;
+float legit_scalar_first(unsigned i)
+{
+   return ((float*)&v)[i];
+}
+union H { short h[4]; struct { int lo, hi; } p; };
+static union H hu;
+short legit_union(unsigned i)
+{
+   return ((short*)&hu)[i];
+}
+int legit_reassigned(unsigned i, int* q)
+{
+   int* p = (int*)&s;
+   p = q;
+   return p[i];
+}
 '''
 
 CXX_SOURCE = r'''
@@ -95,7 +133,20 @@ T walk(unsigned n)
 }
 int use(unsigned n)
 {
-   return walk<int>(n) + walk<char>(n);
+   return walk<int>(n) + walk<char>(n) + walk<short>(n);
+}
+struct B
+{
+   int a[2];
+};
+struct D : B
+{
+   int n;
+};
+static D d;
+int derived(unsigned i)
+{
+   return reinterpret_cast<int*>(&d)[i]; // WARN
 }
 int legit(unsigned i)
 {
