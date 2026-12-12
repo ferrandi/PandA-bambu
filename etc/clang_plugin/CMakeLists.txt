@@ -294,14 +294,16 @@ function(_panda_add_clang_plugins ver)
       if(_channel_seam_test_libs_result EQUAL 0)
          separate_arguments(_channel_seam_test_libs NATIVE_COMMAND "${_channel_seam_test_libs}")
          # Each control is named after what it pins down, and its source is
-         # test_<name>.cpp. The labels allow to select the whole group by feature
-         # (ctest -L ac_channel) or by toolchain.
+         # panda_regressions/clang_plugins/ac_channel/test_<name>.cpp. The labels allow to select the whole group by
+         # feature (ctest -L ac_channel) or by toolchain.
+         set(_plugin_tests_dir "${PROJECT_SOURCE_DIR}/panda_regressions/clang_plugins")
          set(_ac_channel_controls
             ac_channel_abi_recognition
             ac_channel_disjoint_channels
          )
          foreach(_ac_channel_control IN LISTS _ac_channel_controls)
-            add_executable(${_ac_channel_control}_clang${ver}_test EXCLUDE_FROM_ALL "${_src_base}/test_${_ac_channel_control}.cpp")
+            add_executable(${_ac_channel_control}_clang${ver}_test EXCLUDE_FROM_ALL
+               "${_plugin_tests_dir}/ac_channel/test_${_ac_channel_control}.cpp")
             add_dependencies(ac_channel_tests ${_ac_channel_control}_clang${ver}_test)
             set_target_properties(${_ac_channel_control}_clang${ver}_test PROPERTIES
                CXX_STANDARD 17
@@ -319,8 +321,9 @@ function(_panda_add_clang_plugins ver)
                set(_ac_types_include "${PROJECT_SOURCE_DIR}/etc/ac_types/include")
                add_custom_command(OUTPUT "${_abi_fixture}"
                   COMMAND "${PANDA_CLANG${ver}_EXE}" -x c++ -std=c++14 -O1 -S -emit-llvm
-                     -I "${_ac_types_include}" "${_src_base}/test_ac_channel_abi_fixture.cpp" -o "${_abi_fixture}"
-                  DEPENDS "${_src_base}/test_ac_channel_abi_fixture.cpp"
+                     -I "${_ac_types_include}" "${_plugin_tests_dir}/ac_channel/test_ac_channel_abi_fixture.cpp"
+                     -o "${_abi_fixture}"
+                  DEPENDS "${_plugin_tests_dir}/ac_channel/test_ac_channel_abi_fixture.cpp"
                      "${_ac_types_include}/ac_channel.h" "${_ac_types_include}/ac_int.h"
                      "${_ac_types_include}/ac_fixed.h" "${_ac_types_include}/ac_compat.h"
                   VERBATIM)
@@ -335,7 +338,8 @@ function(_panda_add_clang_plugins ver)
          endforeach()
 
          # Drivers that run one plugin pass on IR they carry and check the verifier accepts the
-         # result: the pass source is compiled into the driver. Source: test_<name>.cpp.
+         # result: the pass source is compiled into the driver. Source:
+         # panda_regressions/clang_plugins/frontend_passes/test_<name>.cpp.
          set(_frontend_pass_controls
             unreachable_default_to_last_case:${_unreachable_default_src}
          )
@@ -344,7 +348,8 @@ function(_panda_add_clang_plugins ver)
             list(GET _control_spec 0 _control)
             list(GET _control_spec 1 _control_pass_src)
             set(_control_tgt ${_control}_clang${ver}_test)
-            add_executable(${_control_tgt} EXCLUDE_FROM_ALL "${_src_base}/test_${_control}.cpp" "${_control_pass_src}")
+            add_executable(${_control_tgt} EXCLUDE_FROM_ALL "${_plugin_tests_dir}/frontend_passes/test_${_control}.cpp"
+               "${_control_pass_src}")
             add_dependencies(frontend_pass_tests ${_control_tgt})
             set_target_properties(${_control_tgt} PROPERTIES
                CXX_STANDARD 17
