@@ -224,8 +224,9 @@ bool Meet::narrow(OpNode* op, const std::vector<APInt>& constantvector)
 
             // An anti-range with inverted bounds would be normalized to the complement of the hole, a small regular
             // range that does not hold the values and that the narrowing would then grow one step at a time. When no
-            // hole can be built, the old range is kept: it comes from the post-fixpoint of the widening and only
-            // shrank since, so it still holds every value, and keeping it ends the narrowing of this variable.
+            // hole can be built, the old range is kept. Every range holds the values of its variable when the narrowing
+            // starts, and every result of the narrowing either holds the new evaluation or is the old range, so the
+            // old range still holds them; keeping it also ends the narrowing of this variable.
             if(oldLower < nlconstant && oldUpper > nuconstant)
             {
                if(nlconstant <= nuconstant)
