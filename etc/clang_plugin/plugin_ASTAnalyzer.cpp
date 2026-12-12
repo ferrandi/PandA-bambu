@@ -2691,8 +2691,10 @@ class RecordWalkChecker : public RecursiveASTVisitor<RecordWalkChecker>
          return nullptr;
       }
       const auto element = CE->getType()->getPointeeType();
+      // A cast to another record type, a base to derived cast in particular, still moves over whole objects: an
+      // index of static_cast<D *>(b) steps over Ds, as on an array of them.
       if(element->isDependentType() || element->isVoidType() || element->isFunctionType() ||
-         element->isIncompleteType() || _ctx.getTypeSizeInChars(element).isOne())
+         element->isIncompleteType() || element->isRecordType() || _ctx.getTypeSizeInChars(element).isOne())
       {
          return nullptr;
       }

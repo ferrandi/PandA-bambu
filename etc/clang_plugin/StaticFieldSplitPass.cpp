@@ -184,6 +184,20 @@ namespace
       return false;
    }
 
+   /// True for a typed pointer (clang up to 15, and clang 16 as bambu runs it, with -no-opaque-pointers).
+   bool isTypedPointer(Type* T)
+   {
+#if LLVM_VERSION_MAJOR >= 17
+      (void)T;
+      return false;
+#elif LLVM_VERSION_MAJOR >= 14
+      return !T->isOpaquePointerTy();
+#else
+      (void)T;
+      return true;
+#endif
+   }
+
    /// The pointee of a typed pointer, null for an opaque pointer.
    Type* pointeeType(Type* T)
    {
@@ -389,6 +403,20 @@ namespace
                 (Q.size() > 1 || !inbounds) && !boundedIndex(step);
       }
 
+      /// A variable index of an array of bytes, with typed pointers: C and C++ let a pointer to a character type walk
+      /// the bytes of the whole object, and LLVM folds ((unsigned char *)&g)[i], or ((unsigned char *)&g + 4)[i], into
+      /// the GEP of the array of bytes at that offset, as if it were g.a[i] or g.b[i]. Unless the array is the whole
+      /// global or the index is known to stay in it, the walk may reach the other fields.
+      bool byteWalkMayLeaveArray(const Position& Q, bool typed) const
+      {
+         const auto& step = Q.back();
+         return typed && !step.isStruct() && step.constantIndex() < 0 &&
+                static_cast<uint64_t>(DL.getTypeAllocSize(step.element())) == 1 &&
+                static_cast<uint64_t>(DL.getTypeAllocSize(step.container)) <
+                    static_cast<uint64_t>(DL.getTypeAllocSize(root)) &&
+                !boundedIndex(step);
+      }
+
       /// True when an element of type T can end right before the array that the last step of Q enters: T is the type of
       /// the object before it, or of the last element or field of that object, and so on down. LLVM folds pointer
       /// arithmetic across such a boundary into an index of the later array: the constant folder turns s.a + 4, one
@@ -473,6 +501,7 @@ namespace
             return true;
          }
          const auto SE = GEP.getSourceElementType();
+         const auto typed = isTypedPointer(GEP.getPointerOperandType());
          // An access through a union type: the object is also seen as another member, which the split ignores.
          if(containsUnion(SE))
          {
@@ -507,7 +536,8 @@ namespace
                return false;
             }
             Q.back().addends.push_back(*it);
-            if(!Q.back().inRange() || !indexStaysInArray(Q) || indexMayLeaveArray(Q, GEP.isInBounds()))
+            if(!Q.back().inRange() || !indexStaysInArray(Q) || indexMayLeaveArray(Q, GEP.isInBounds()) ||
+               byteWalkMayLeaveArray(Q, typed))
             {
                return false;
             }
@@ -529,7 +559,8 @@ namespace
             {
                const auto zero = isa<ConstantInt>(*it) && cast<ConstantInt>(*it)->isZero();
                Q.push_back(Step{AT, {*it}, !Q.empty() && Q.back().boundary && zero});
-               if(!Q.back().inRange() || !indexStaysInArray(Q) || indexMayLeaveArray(Q, GEP.isInBounds()))
+               if(!Q.back().inRange() || !indexStaysInArray(Q) || indexMayLeaveArray(Q, GEP.isInBounds()) ||
+                  byteWalkMayLeaveArray(Q, typed))
                {
                   return false;
                }

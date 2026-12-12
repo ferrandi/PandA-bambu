@@ -338,3 +338,27 @@ exit:
 }
 
 attributes #0 = { nounwind memory(argmem: readwrite) }
+
+; CASE: split_byte_array
+; keep_byte_walk_typed with opaque pointers: clang leaves a byte walk over the whole object as a variable i8 offset of
+; the global, which is never split, so g.a[i], a GEP of the array of bytes, is an index of g.a and is split.
+; PASSES: staticFieldSplit,verify
+; EXPECT: @g.f0 = internal global [4 x i8]
+; EXPECT: getelementptr [4 x i8], ptr @g.f0, i32 0, i32 %i
+; EXPECT-NOT: @g = internal
+target datalayout = "e-m:e-p:32:32-p270:32:32-p271:32:32-p272:64:64-i128:128-f64:32:64-f80:32-n8:16:32-S128"
+target triple = "i386-pc-linux-gnu"
+
+%struct.S = type { [4 x i8], [4 x i8] }
+
+@g = internal global %struct.S { [4 x i8] c"\01\02\03\04", [4 x i8] c"\05\06\07\08" }, align 16
+
+define i32 @readbyte(i32 %i, i32 %x) {
+entry:
+  %t = trunc i32 %x to i8
+  store i8 %t, ptr getelementptr inbounds (%struct.S, ptr @g, i32 0, i32 1, i32 0), align 4
+  %p = getelementptr [4 x i8], ptr @g, i32 0, i32 %i
+  %v = load i8, ptr %p, align 1
+  %r = zext i8 %v to i32
+  ret i32 %r
+}
