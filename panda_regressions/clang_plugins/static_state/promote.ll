@@ -365,3 +365,87 @@ define internal void @entry(ptr %a, ptr %b) nounwind {
 }
 
 attributes #0 = { nounwind memory(argmem: readwrite) }
+
+; CASE: promote_partial_module_top
+; A module linked with other files afterwards: worker, local, has its one call site in top, the top function (given
+; to the plugin with -panda-TFN-csroa=top, as the IR cases do), which is external, as any top is: the hardware runs
+; one invocation of top at a time, worker runs as one instance and the static is carried in registers.
+; PASSES: function(staticStatePromotion),verify
+; ARGS: -panda-csroa-partial-module
+; EXPECT: %cnt.promoted = load i32, ptr @cnt
+; EXPECT: store i32 %n, ptr @cnt
+; EXPECT-NOT: %v = load
+@cnt = internal global i32 0, align 4
+
+declare i32 @_ZN10ac_channelIiE20_read_bambu_internalIiEEKT_v(ptr) #0
+declare void @_ZN10ac_channelIiE21_write_bambu_internalIiEEbT_(ptr, i32) #0
+
+define internal void @worker(ptr %tok_in, ptr %tok_out) nounwind {
+entry:
+  br label %loop
+
+loop:
+  %i = phi i32 [ 0, %entry ], [ %i.next, %loop ]
+  %t = call i32 @_ZN10ac_channelIiE20_read_bambu_internalIiEEKT_v(ptr %tok_in)
+  %v = load i32, ptr @cnt, align 4
+  %n = add i32 %v, 1
+  store i32 %n, ptr @cnt, align 4
+  call void @_ZN10ac_channelIiE21_write_bambu_internalIiEEbT_(ptr %tok_out, i32 %n)
+  %i.next = add i32 %i, 1
+  %d = icmp eq i32 %i.next, 4
+  br i1 %d, label %exit, label %loop
+
+exit:
+  ret void
+}
+
+define void @top(ptr %a, ptr %b) nounwind {
+  call void @worker(ptr %a, ptr %b)
+  ret void
+}
+
+attributes #0 = { nounwind memory(argmem: readwrite) }
+
+; CASE: promote_top_called_by_main
+; promote_one_instance.ll with a main that calls top twice, as a testbench in the same file would: the callers of a
+; top function are not hardware, top runs one invocation at a time, and the static is carried in registers.
+; PASSES: function(staticStatePromotion),verify
+; EXPECT: %cnt.promoted = load i32, ptr @cnt
+; EXPECT: store i32 %n, ptr @cnt
+; EXPECT-NOT: %v = load
+@cnt = internal global i32 0, align 4
+
+declare i32 @_ZN10ac_channelIiE20_read_bambu_internalIiEEKT_v(ptr) #0
+declare void @_ZN10ac_channelIiE21_write_bambu_internalIiEEbT_(ptr, i32) #0
+
+define internal void @worker(ptr %tok_in, ptr %tok_out) nounwind {
+entry:
+  br label %loop
+
+loop:
+  %i = phi i32 [ 0, %entry ], [ %i.next, %loop ]
+  %t = call i32 @_ZN10ac_channelIiE20_read_bambu_internalIiEEKT_v(ptr %tok_in)
+  %v = load i32, ptr @cnt, align 4
+  %n = add i32 %v, 1
+  store i32 %n, ptr @cnt, align 4
+  call void @_ZN10ac_channelIiE21_write_bambu_internalIiEEbT_(ptr %tok_out, i32 %n)
+  %i.next = add i32 %i, 1
+  %d = icmp eq i32 %i.next, 4
+  br i1 %d, label %exit, label %loop
+
+exit:
+  ret void
+}
+
+define void @top(ptr %a, ptr %b) nounwind {
+  call void @worker(ptr %a, ptr %b)
+  ret void
+}
+
+define i32 @main() {
+  call void @top(ptr null, ptr null)
+  call void @top(ptr null, ptr null)
+  ret i32 0
+}
+
+attributes #0 = { nounwind memory(argmem: readwrite) }

@@ -28,6 +28,7 @@
 #include "StaticStatePromotionPass.hpp"
 
 #if LLVM_VERSION_MAJOR >= 13
+#include "ArrPart.hpp"
 #include "plugin_includes.hpp"
 
 #include "llvm/ADT/MapVector.h"
@@ -40,12 +41,15 @@
 #include "llvm/IR/Instructions.h"
 #include "llvm/IR/IntrinsicInst.h"
 #include "llvm/IR/Module.h"
+#include "llvm/IR/ValueHandle.h"
 #include "llvm/IR/Operator.h"
 #include "llvm/Support/CommandLine.h"
 #include "llvm/Support/raw_ostream.h"
 #include "llvm/Transforms/Utils/SSAUpdater.h"
 
 #include <algorithm>
+#include <map>
+#include <memory>
 #include <vector>
 
 using namespace llvm;
@@ -181,16 +185,35 @@ namespace
       return std::all_of(user->user_begin(), user->user_end(), [](const User* U) { return onlyInLLVMBookkeeping(U); });
    }
 
-   /// True when at most one invocation of F can run at a time, so that F has its statics to itself: F has no caller in
-   /// the module (the top function, which the hardware runs one invocation at a time), or one call site, in a function
-   /// that is itself so, and its address is never taken. Two call sites may be two processes of a dataflow region
-   /// running at the same time, and a function whose address is taken may run on another thread. In a module linked
-   /// with others afterwards, every function of the chain must also be local: another file may call any other.
-   bool runsAsOneInstance(const Function& F, bool partial_module)
+   /// True when fn is one of the top functions given to the CSROA plugin (-panda-TFN-csroa, a comma-separated list
+   /// of names, demangled as for the array partitioning).
+   bool isTopFunction(const Function& fn, const std::vector<std::string>& top_names)
+   {
+      if(top_names.empty())
+      {
+         return false;
+      }
+      const auto name = fn.getName().str();
+      const auto demangled = getDemangled(name);
+      return std::any_of(top_names.begin(), top_names.end(),
+                         [&](const std::string& top) { return top == name || top == demangled; });
+   }
+
+   /// True when at most one invocation of F can run at a time, so that F has its statics to itself: F is a top
+   /// function, which the hardware runs one invocation at a time (a caller in the module, a testbench main, is not
+   /// hardware), or F has no caller in the module, or one call site, in a function that is itself so, and its address
+   /// is never taken. Two call sites may be two processes of a dataflow region running at the same time, and a
+   /// function whose address is taken may run on another thread. In a module linked with others afterwards, every
+   /// function of the chain below the top must also be local: another file may call any other.
+   bool runsAsOneInstance(const Function& F, bool partial_module, const std::vector<std::string>& top_names)
    {
       SmallPtrSet<const Function*, 8> visited;
       for(auto fn = &F; visited.insert(fn).second;)
       {
+         if(isTopFunction(*fn, top_names))
+         {
+            return true;
+         }
          if(partial_module && !fn->hasLocalLinkage())
          {
             return false;
@@ -307,10 +330,95 @@ namespace
       return true;
    }
 
-   /// Rewrites the loads and stores of the loop on the values, then stores the value live at each exit, only when
-   /// the path to that exit stored the static: dirty, a flag carried like the value, false before the loop and true
-   /// at the end of each block of the loop with a store. A path without a store keeps its exit without a store, so
-   /// the loop never writes the static where the original program did not.
+   /// A store of a promoted static on an exit of its loop, when the path to the exit stored it (written). The value
+   /// may be a load of another static that its own promotion replaces later: the handles follow the replacement.
+   struct WriteBack
+   {
+      BasicBlock* exit;
+      WeakTrackingVH written;
+      WeakTrackingVH value;
+      WeakTrackingVH address;
+      MaybeAlign alignment;
+   };
+
+   /// The write-backs of the statics promoted across one loop. The statics stored in the same blocks share their flag:
+   /// one SSA updater per set of store blocks, so that their exit stores go in one conditional block.
+   struct LoopWriteBacks
+   {
+      std::map<std::vector<BasicBlock*>, std::unique_ptr<SSAUpdater>> flags;
+      std::vector<WriteBack> pending;
+
+      SSAUpdater& flag(std::vector<BasicBlock*> store_blocks, BasicBlock* preheader, StringRef name)
+      {
+         std::sort(store_blocks.begin(), store_blocks.end());
+         auto& updater = flags[store_blocks];
+         if(!updater)
+         {
+            auto& Ctx = preheader->getContext();
+            updater = std::make_unique<SSAUpdater>();
+            updater->Initialize(Type::getInt1Ty(Ctx), (name + ".dirty").str());
+            updater->AddAvailableValue(preheader, ConstantInt::getFalse(Ctx));
+            for(const auto BB : store_blocks)
+            {
+               updater->AddAvailableValue(BB, ConstantInt::getTrue(Ctx));
+            }
+         }
+         return *updater;
+      }
+
+      /// Emits the stores, one static after the other, as each static would split the exits in turn: a store that
+      /// always runs goes at the start of the exit, after its phis; a conditional one in a block entered when its flag
+      /// is true, split from the start of the exit, unless a static with the same flag already has its block there.
+      /// The order of the blocks is the one the schedule was measured with. True when an exit was split.
+      bool emit(LoopInfo& LI)
+      {
+         bool split = false;
+         std::map<std::pair<BasicBlock*, Value*>, BasicBlock*> store_blocks;
+         for(const auto& WB : pending)
+         {
+            const auto BB = WB.exit;
+            Value* written = WB.written;
+            if(const auto C = dyn_cast<ConstantInt>(written))
+            {
+               if(C->isOne())
+               {
+                  IRBuilder<> B(BB, BB->getFirstInsertionPt());
+                  B.CreateAlignedStore(WB.value, WB.address, WB.alignment);
+               }
+               continue;
+            }
+            auto& store_block = store_blocks[{BB, written}];
+            if(store_block)
+            {
+               IRBuilder<> B(store_block->getTerminator());
+               B.CreateAlignedStore(WB.value, WB.address, WB.alignment);
+               continue;
+            }
+            // BB: phis, then a branch on the flag to the store block or to the rest of BB.
+            const auto tail = BB->splitBasicBlock(BB->getFirstInsertionPt(), BB->getName() + ".rest");
+            store_block = BasicBlock::Create(BB->getContext(), BB->getName() + ".writeback", BB->getParent(), tail);
+            BB->getTerminator()->eraseFromParent();
+            BranchInst::Create(store_block, tail, written, BB);
+            IRBuilder<> B(store_block);
+            B.CreateAlignedStore(WB.value, WB.address, WB.alignment);
+            B.CreateBr(tail);
+            if(const auto outer = LI.getLoopFor(BB))
+            {
+               outer->addBasicBlockToLoop(store_block, LI);
+               outer->addBasicBlockToLoop(tail, LI);
+            }
+            split = true;
+         }
+         pending.clear();
+         flags.clear();
+         return split;
+      }
+   };
+
+   /// Rewrites the loads and stores of the loop on the values, then records the store of the value live at each exit,
+   /// to be done only when the path to that exit stored the static: written, a flag carried like the value, false
+   /// before the loop and true at the end of each block of the loop with a store. A path without a store keeps its
+   /// exit without a store, so the loop never writes the static where the original program did not.
    class StaticPromoter : public LoadAndStorePromoter
    {
       Value& address;
@@ -318,21 +426,18 @@ namespace
       SSAUpdater& dirty;
       const SmallVectorImpl<BasicBlock*>& exits;
       MaybeAlign alignment;
-      LoopInfo& LI;
+      LoopWriteBacks& write_backs;
 
     public:
-      /// Whether an exit got a conditional store, which splits it.
-      bool split_exits = false;
-
       StaticPromoter(ArrayRef<const Instruction*> Insts, SSAUpdater& S, SSAUpdater& D, Value& address, StringRef name,
-                     const SmallVectorImpl<BasicBlock*>& exits, MaybeAlign alignment, LoopInfo& LI)
+                     const SmallVectorImpl<BasicBlock*>& exits, MaybeAlign alignment, LoopWriteBacks& WBs)
           : LoadAndStorePromoter(Insts, S, name),
             address(address),
             SSA(S),
             dirty(D),
             exits(exits),
             alignment(alignment),
-            LI(LI)
+            write_backs(WBs)
       {
       }
 
@@ -340,38 +445,20 @@ namespace
       {
          for(const auto BB : exits)
          {
+            // The value first, then the flag: the order of their phis is the one the schedule was measured with.
             const auto live_out = SSA.GetValueInMiddleOfBlock(BB);
             const auto written = dirty.GetValueInMiddleOfBlock(BB);
-            if(const auto C = dyn_cast<ConstantInt>(written))
+            if(const auto C = dyn_cast<ConstantInt>(written); C && C->isZero())
             {
-               if(C->isOne())
-               {
-                  IRBuilder<> B(BB, BB->getFirstInsertionPt());
-                  B.CreateAlignedStore(live_out, &address, alignment);
-               }
                continue;
             }
-            // BB: phis, then a branch on dirty to the store block or to the rest of BB.
-            const auto tail = BB->splitBasicBlock(BB->getFirstInsertionPt(), BB->getName() + ".rest");
-            const auto store_block =
-                BasicBlock::Create(BB->getContext(), BB->getName() + ".writeback", BB->getParent(), tail);
-            BB->getTerminator()->eraseFromParent();
-            BranchInst::Create(store_block, tail, written, BB);
-            IRBuilder<> B(store_block);
-            B.CreateAlignedStore(live_out, &address, alignment);
-            B.CreateBr(tail);
-            if(const auto outer = LI.getLoopFor(BB))
-            {
-               outer->addBasicBlockToLoop(store_block, LI);
-               outer->addBasicBlockToLoop(tail, LI);
-            }
-            split_exits = true;
+            write_backs.pending.push_back(WriteBack{BB, written, live_out, &address, alignment});
          }
       }
    };
 
-   /// Promotes G across L. True when it did, and sets cfg_changed when an exit was split for a conditional store.
-   bool promoteInLoop(Loop& L, GlobalVariable& G, const StaticAccesses& info, LoopInfo& LI, bool& cfg_changed)
+   /// Promotes G across L, recording its exit stores in WBs. True when it did.
+   bool promoteInLoop(Loop& L, GlobalVariable& G, const StaticAccesses& info, LoopWriteBacks& WBs)
    {
       SmallVector<Instruction*, 16> in_loop;
       bool has_store = false;
@@ -399,24 +486,21 @@ namespace
 
       SSAUpdater SSA;
       SmallVector<const Instruction*, 16> const_in_loop(in_loop.begin(), in_loop.end());
-      auto& Ctx = G.getContext();
-      SSAUpdater dirty;
-      dirty.Initialize(Type::getInt1Ty(Ctx), (G.getName() + ".dirty").str());
-      dirty.AddAvailableValue(preheader, ConstantInt::getFalse(Ctx));
-      SmallPtrSet<BasicBlock*, 8> store_blocks;
+      std::vector<BasicBlock*> store_blocks;
       for(const auto I : in_loop)
       {
-         if(isa<StoreInst>(I) && store_blocks.insert(I->getParent()).second)
+         if(isa<StoreInst>(I) &&
+            std::find(store_blocks.begin(), store_blocks.end(), I->getParent()) == store_blocks.end())
          {
-            dirty.AddAvailableValue(I->getParent(), ConstantInt::getTrue(Ctx));
+            store_blocks.push_back(I->getParent());
          }
       }
-      StaticPromoter promoter(const_in_loop, SSA, dirty, *address, G.getName(), exits, alignment, LI);
+      auto& dirty = WBs.flag(store_blocks, preheader, G.getName());
+      StaticPromoter promoter(const_in_loop, SSA, dirty, *address, G.getName(), exits, alignment, WBs);
       // The load may run on a path that does not read the static: its value is used only where the loop read it.
       const auto initial = B.CreateAlignedLoad(info.type, address, alignment, G.getName() + ".promoted");
       SSA.AddAvailableValue(preheader, initial);
       promoter.run(in_loop);
-      cfg_changed |= promoter.split_exits;
       if(StaticStateReport)
       {
          errs() << "static-state-promotion: " << G.getName() << " in " << preheader->getParent()->getName()
@@ -439,7 +523,7 @@ PreservedAnalyses StaticStatePromotionPass::run(Function& F, FunctionAnalysisMan
       return PreservedAnalyses::all();
    }
    auto& LI = AM.getResult<LoopAnalysis>(F);
-   const auto one_instance = runsAsOneInstance(F, partial_module);
+   const auto one_instance = runsAsOneInstance(F, partial_module, top_names);
    bool changed = false;
    bool cfg_changed = false;
    for(const auto L : LI.getLoopsInPreorder())
@@ -448,16 +532,24 @@ PreservedAnalyses StaticStatePromotionPass::run(Function& F, FunctionAnalysisMan
       {
          continue;
       }
+      LoopWriteBacks WBs;
+      std::vector<GlobalVariable*> promoted;
       for(auto& [G, info] : candidates)
       {
-         if(info.type && promoteInLoop(*L, *G, info, LI, cfg_changed))
+         if(info.type && promoteInLoop(*L, *G, info, WBs))
          {
-            changed = true;
-            // The accesses of the loop are gone, the preheader load and the exit stores are new.
-            if(!collectStatic(*G, F, info))
-            {
-               info.type = nullptr;
-            }
+            promoted.push_back(G);
+         }
+      }
+      cfg_changed |= WBs.emit(LI);
+      changed |= !promoted.empty();
+      // The accesses of the loop are gone, the preheader loads and the exit stores are new.
+      for(const auto G : promoted)
+      {
+         auto& info = candidates[G];
+         if(!collectStatic(*G, F, info))
+         {
+            info.type = nullptr;
          }
       }
    }
