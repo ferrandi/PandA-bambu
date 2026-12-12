@@ -19,7 +19,7 @@
 #define ENUM_ID(r, data, elem) elem,
 #define FUNC_ARCH_ATTR_ENUM                                                                             \
    (func_symbol)(func_name)(func_inline)(func_dataflow_top)(func_dataflow_module)(func_pipeline_style)( \
-       func_pipeline_ii)(func_csroa)(func_original)
+       func_pipeline_ii)(func_csroa)(func_original)(func_implicit_copy)
 #define FUNC_ARCH_PARM_ATTR_ENUM                                                                                \
    (parm_port)(parm_index)(parm_bundle)(parm_offset)(parm_includes)(parm_typename)(parm_original_typename)(     \
        parm_elem_count)(parm_size_in_bytes)(parm_bank_allocation)(parm_array_dims)(parm_array_partition_types)( \

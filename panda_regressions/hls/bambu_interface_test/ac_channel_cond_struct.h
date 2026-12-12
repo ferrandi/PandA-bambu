@@ -13,12 +13,14 @@ typedef ac_fixed<16, 6, true> elem_t;
 typedef ac_fixed<24, 10, true> acc_t;
 #endif
 
-// Stream payloads made of arrays, like the hls4ml packs: the copies are unrolled by hand since ac_fixed is not
-// trivially copyable (the implicit ones would be loops).
+// Stream payloads made of arrays, like the hls4ml packs. ac_fixed is not trivially copyable, so the copies the
+// compiler generates for the struct are element-wise loops: with COND_STRUCT_IMPLICIT they are left to the compiler
+// (the copy loops must then be removed or unrolled by the frontend), otherwise they are unrolled by hand.
 template <unsigned N>
 struct pack_t
 {
    elem_t data[N];
+#ifndef COND_STRUCT_IMPLICIT
    pack_t() = default;
    pack_t(const pack_t& other)
    {
@@ -37,6 +39,7 @@ struct pack_t
       }
       return *this;
    }
+#endif
 };
 
 typedef pack_t<2> pixel_t;
