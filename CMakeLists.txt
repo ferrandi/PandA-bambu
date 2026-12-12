@@ -617,21 +617,25 @@ foreach(_ver RANGE 13 30)
 endforeach()
 
 # StaticStatePromotionPass on small IR cases, with the same runner. The *_typed.ll cases use typed pointers, as bambu
-# asks of clang up to 16 (LLVM 13 to 16 read them); the others use opaque pointers (LLVM >= 16).
+# asks of clang up to 16 (LLVM 13 to 16 read them, LLVM 16 with -opaque-pointers=0 as bambu runs it); the others use
+# opaque pointers (LLVM >= 16).
 file(GLOB _static_state_cases CONFIGURE_DEPENDS "${CMAKE_SOURCE_DIR}/panda_regressions/clang_plugins/static_state/*.ll")
 foreach(_ver RANGE 13 30)
    if(BUILD_TESTING AND TARGET clang_plugin_${_ver}_opt_customsroa AND PANDA_CLANG${_ver}_LLVMOPT)
       foreach(_case IN LISTS _static_state_cases)
          get_filename_component(_case_name "${_case}" NAME_WE)
+         set(_opt_args "")
          if(_case_name MATCHES "_typed$")
             if(_ver GREATER 16)
                continue()
+            elseif(_ver EQUAL 16)
+               set(_opt_args "-opaque-pointers=0")
             endif()
          elseif(_ver LESS 16)
             continue()
          endif()
          add_test(NAME static_state_${_case_name}_clang${_ver}
-            COMMAND "${CMAKE_COMMAND}" "-DOPT=${PANDA_CLANG${_ver}_LLVMOPT}"
+            COMMAND "${CMAKE_COMMAND}" "-DOPT=${PANDA_CLANG${_ver}_LLVMOPT}" "-DOPT_ARGS=${_opt_args}"
                     "-DPLUGIN=$<TARGET_FILE:clang_plugin_${_ver}_opt_customsroa>" "-DCASE=${_case}"
                     "-DWORK=${CMAKE_BINARY_DIR}/static_state_tests/clang${_ver}/${_case_name}"
                     -P "${CMAKE_SOURCE_DIR}/panda_regressions/clang_plugins/run_ir_case.cmake")
