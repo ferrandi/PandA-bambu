@@ -55,14 +55,15 @@
 // #undef NDEBUG
 #include "ArrPart.hpp"
 #include "CopyLoopForwardingPass.hpp"
-#include "StaticFieldSplitPass.hpp"
-#include "StaticStatePromotionPass.hpp"
 #include "DFConstArgPass.hpp"
-#include "ScalarizeArrayOfFifo.hpp"
 #include "GEPChainFoldPass.hpp"
 #include "PointerIVToIndexPass.hpp"
 #include "PointerResolutionPass.hpp"
+#include "ScalarizeArrayOfFifo.hpp"
 #include "ScalarizeSingletonBanks.hpp"
+#include "StaticFieldSplitPass.hpp"
+#include "StaticStatePromotionPass.hpp"
+#include "TransformRemarks.hpp"
 #include "llvm/Transforms/Scalar/EarlyCSE.h"
 #include "llvm/Transforms/Scalar/SCCP.h"
 #include <algorithm>
@@ -1209,9 +1210,40 @@ namespace
          }
          if(!banks)
          {
+            if(transform_remarks::enabled() && partInfo.getNumPartitions() > 1)
+            {
+               remarkUnnarrowed(rootGep, partInfo, why);
+            }
             return nullptr;
          }
          return &narrowed.insert({rootGep, std::move(*banks)}).first->second;
+      }
+
+      static const Value* partitionedMemory(const AllocaPartInfo& info)
+      {
+         return info.inst;
+      }
+      static const Value* partitionedMemory(const ArgPartInfo& info)
+      {
+         return info.arg;
+      }
+      static const Value* partitionedMemory(const GlobalPartInfo& info)
+      {
+         return info.var;
+      }
+
+      template <typename PartInfoT>
+      static void remarkUnnarrowed(GEPOperator* rootGep, const PartInfoT& partInfo, const BankAnalysisFailure& why)
+      {
+         const auto I = dyn_cast<GetElementPtrInst>(rootGep);
+         transform_remarks::emit("array-partition", I ? I->getFunction() : nullptr, I,
+                                 "an access to " + transform_remarks::objectName(*partitionedMemory(partInfo)) +
+                                     " selects its bank at run time among all its " +
+                                     std::to_string(partInfo.getNumPartitions()) + " banks, so every bank is read " +
+                                     "and one is chosen: " +
+                                     (why.empty() ? std::string("its index can reach every bank; unroll the loop "
+                                                                "that computes it so that the index is a constant") :
+                                                    why));
       }
    };
 
@@ -4056,9 +4088,18 @@ llvm::PassPluginLibraryInfo getCustomSROAInfo()
                  MIWP.getPM().addPass(llvm::createCGSCCToFunctionPassAdaptor(std::move(FPM_Simpl)));
                  MPM.addPass(std::move(MIWP));
                  // MPM.addPass(llvm::PrintModulePass());
+                 // The copy loops left once every callee is inlined and simplified: only the remarks of a run that
+                 // changes nothing, which explain why they are still there.
+                 if(llvm::transform_remarks::enabled())
+                 {
+                    MPM.addPass(llvm::createModuleToFunctionPassAdaptor(
+                        llvm::CopyLoopForwardingPass(implicitCopyUnrollMax, /*remarksOnly=*/true)));
+                 }
 
-                 // Fold again what inlining exposed at module scope.
-                 MPM.addPass(llvm::DFConstArgPass(topFunctionName_CSROA, pandaTempPath, partialModule_CSROA));
+                 // Fold again what inlining exposed at module scope. Its remarks are the ones of this run: the
+                 // first one may still miss what inlining makes visible.
+                 MPM.addPass(llvm::DFConstArgPass(topFunctionName_CSROA, pandaTempPath, partialModule_CSROA,
+                                                  /*remarks=*/true));
                  MPM.addPass(llvm::IPSCCPPass());
                  MPM.addPass(llvm::GlobalOptPass());
                  MPM.addPass(llvm::DeadArgumentEliminationPass());
@@ -4176,7 +4217,8 @@ llvm::PassPluginLibraryInfo getCustomSROAInfo()
                  // DFConstArgPass alone, for the IR cases in panda_regressions/clang_plugins/dfconstarg.
                  if(Name == "dfConstArg")
                  {
-                    MPM.addPass(llvm::DFConstArgPass(topFunctionName_CSROA, pandaTempPath, partialModule_CSROA));
+                    MPM.addPass(llvm::DFConstArgPass(topFunctionName_CSROA, pandaTempPath, partialModule_CSROA,
+                                                     /*remarks=*/true));
                     return true;
                  }
                  // The copy loop passes alone, for the IR cases in panda_regressions/clang_plugins/copy_loop.
@@ -4192,6 +4234,12 @@ llvm::PassPluginLibraryInfo getCustomSROAInfo()
                  if(Name == "copyLoopForwarding")
                  {
                     FPM.addPass(llvm::CopyLoopForwardingPass(implicitCopyUnrollMax));
+                    return true;
+                 }
+                 // The remarks of the copy loops alone, as bambu runs them after the inliner.
+                 if(Name == "copyLoopForwardingRemarks")
+                 {
+                    FPM.addPass(llvm::CopyLoopForwardingPass(implicitCopyUnrollMax, /*remarksOnly=*/true));
                     return true;
                  }
                  // Alone, for the IR cases in panda_regressions/clang_plugins/static_state.
