@@ -2787,7 +2787,8 @@ class RecordWalkChecker : public RecursiveASTVisitor<RecordWalkChecker>
       const auto lhs_pointer = E->getLHS()->getType()->isPointerType();
       const auto pointer = lhs_pointer ? E->getLHS() : E->getRHS();
       const auto offset = lhs_pointer ? E->getRHS() : E->getLHS();
-      if(!pointer->getType()->isPointerType())
+      // A difference of two pointers moves nothing: only an integer offset walks.
+      if(!pointer->getType()->isPointerType() || !offset->getType()->isIntegralOrUnscopedEnumerationType())
       {
          return true;
       }

@@ -7,8 +7,8 @@ bambu assumes absent (the CSROA plugin may split a static record into one object
 walk from an index of the first field, so the plugin warns on the source. Every line marked WARN below must get the
 warning, once, and no other line: indexing a field, walking the bytes, reading the first member, index 0, a decayed
 field array, a record with one field and a cast that only changes the qualifiers of the record are well defined;
-a record that starts with a scalar, a union, a pointer assigned after its initialization and a cast to another
-record type (a base to derived cast) are not reported, since
+a record that starts with a scalar, a union, a pointer assigned after its initialization, a cast to another
+record type (a base to derived cast) and the difference of two pointers are not reported, since
 the split cannot cut them or the pointer may not be the converted one. A template instantiated with several types
 is reported once.
 """
@@ -113,6 +113,10 @@ int legit_reassigned(unsigned i, int* q)
    p = q;
    return p[i];
 }
+long legit_distance(struct S* x)
+{
+   return ((int(*)[4])x) - &x->a;
+}
 '''
 
 CXX_SOURCE = r'''
@@ -149,12 +153,17 @@ int derived(unsigned i)
 {
    return reinterpret_cast<int*>(&d)[i]; // WARN
 }
-struct E : B
+struct B2
+{
+   int a[2];
+   int n;
+};
+struct E : B2
 {
    int tag;
 };
 E objects[2];
-int legit_downcast(B* p)
+int legit_downcast(B2* p)
 {
    return static_cast<E*>(p)[1].tag;
 }

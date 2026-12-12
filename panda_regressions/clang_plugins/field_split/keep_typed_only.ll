@@ -1,6 +1,6 @@
 ; Author: Fabrizio Ferrandi <fabrizio.ferrandi@polimi.it>
-; StaticFieldSplitPass with typed pointers, on what only typed pointers tell apart (LLVM 13 to 15; LLVM 16 reads the
-; file as opaque pointers): the globals it must leave as they are.
+; StaticFieldSplitPass with typed pointers, on what only typed pointers tell apart (LLVM 13 to 15, and LLVM 16 with
+; -opaque-pointers=0, as bambu runs it): the globals it must leave as they are.
 
 ; CASE: keep_byte_walk_typed
 ; struct S { unsigned char a[4], b[4]; }; ((unsigned char *)&g)[i] reads the bytes of the whole object, as C and C++
