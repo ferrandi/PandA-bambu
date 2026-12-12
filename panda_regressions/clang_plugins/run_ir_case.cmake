@@ -2,6 +2,9 @@
 #
 #   cmake -DOPT=<opt> -DPLUGIN=<opt_plugin_customSROA.so> -DCASE=<dir>/<name>.ll -DWORK=<dir> -P run_ir_case.cmake
 #
+# OPT_ARGS, optional, holds opt arguments for every case of the run, such as -opaque-pointers=0 to read typed pointers
+# with LLVM 16 as bambu does.
+#
 # A file may hold several cases, each a whole module that starts with a line "; CASE: <case name>": the text before
 # the first one is put in front of each case, and each case runs on its own, in WORK/<case name>.
 #
@@ -54,7 +57,8 @@ if(NOT _first EQUAL -1 AND NOT IR_CASE_SECTION)
       file(MAKE_DIRECTORY "${WORK}/${_case}")
       file(WRITE "${WORK}/${_case}/${_case}.ll" "${_preamble}${_section}")
       execute_process(
-         COMMAND "${CMAKE_COMMAND}" "-DOPT=${OPT}" "-DPLUGIN=${PLUGIN}" "-DCASE=${WORK}/${_case}/${_case}.ll"
+         COMMAND "${CMAKE_COMMAND}" "-DOPT=${OPT}" "-DPLUGIN=${PLUGIN}" "-DOPT_ARGS=${OPT_ARGS}"
+                 "-DCASE=${WORK}/${_case}/${_case}.ll"
                  "-DWORK=${WORK}/${_case}/run" -DIR_CASE_SECTION=ON -P "${CMAKE_CURRENT_LIST_FILE}"
          RESULT_VARIABLE _case_rc
          OUTPUT_VARIABLE _case_out
@@ -78,7 +82,7 @@ file(READ "${CASE}" _content)
 string(REPLACE ";" "@SEMI@" _content "${_content}")
 string(REGEX MATCHALL "@SEMI@ [A-Z-]+: [^\n]*" _lines "${_content}")
 set(_passes "dfConstArg,verify")
-set(_args "")
+set(_args ${OPT_ARGS})
 set(_expect "")
 set(_expect_not "")
 set(_expect_xml "")
@@ -136,7 +140,7 @@ else()
       message(FATAL_ERROR "${_name}: opt failed (${_rc})\n${_stdout}\n${_stderr}")
    endif()
    # A second, plugin-free run of the verifier on the printed module.
-   execute_process(COMMAND "${OPT}" -passes=verify -disable-output "${_out}"
+   execute_process(COMMAND "${OPT}" ${OPT_ARGS} -passes=verify -disable-output "${_out}"
                    RESULT_VARIABLE _vrc ERROR_VARIABLE _verr)
    if(NOT _vrc EQUAL 0)
       list(APPEND _failures "the verifier rejects the output: ${_verr}")
