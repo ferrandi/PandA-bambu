@@ -4166,7 +4166,7 @@ llvm::PassPluginLibraryInfo getCustomSROAInfo()
                     MPM.addPass(llvm::ScalarizeSingletonBanksPass());
                     return true;
                  }
-                 // Alone, for the IR cases in etc/clang_plugin/test_StaticFieldSplit.
+                 // Alone, for the IR cases in panda_regressions/clang_plugins/field_split.
                  if(Name == "staticFieldSplit")
                  {
                     MPM.addPass(llvm::StaticFieldSplitPass());

@@ -645,7 +645,7 @@ endforeach()
 
 # StaticFieldSplitPass on small IR cases, with the same runner. The *_typed.ll cases use typed pointers, as bambu
 # asks of clang up to 16 (LLVM 13 to 16 read them); the others use opaque pointers (LLVM >= 16).
-file(GLOB _field_split_cases CONFIGURE_DEPENDS "${CMAKE_SOURCE_DIR}/etc/clang_plugin/test_StaticFieldSplit/*.ll")
+file(GLOB _field_split_cases CONFIGURE_DEPENDS "${CMAKE_SOURCE_DIR}/panda_regressions/clang_plugins/field_split/*.ll")
 foreach(_ver RANGE 13 30)
    if(BUILD_TESTING AND TARGET clang_plugin_${_ver}_opt_customsroa AND PANDA_CLANG${_ver}_LLVMOPT)
       foreach(_case IN LISTS _field_split_cases)
@@ -661,7 +661,7 @@ foreach(_ver RANGE 13 30)
             COMMAND "${CMAKE_COMMAND}" "-DOPT=${PANDA_CLANG${_ver}_LLVMOPT}"
                     "-DPLUGIN=$<TARGET_FILE:clang_plugin_${_ver}_opt_customsroa>" "-DCASE=${_case}"
                     "-DWORK=${CMAKE_BINARY_DIR}/field_split_tests/clang${_ver}/${_case_name}"
-                    -P "${CMAKE_SOURCE_DIR}/etc/clang_plugin/test_DFConstArgPass/run_case.cmake")
+                    -P "${CMAKE_SOURCE_DIR}/panda_regressions/clang_plugins/run_ir_case.cmake")
          set_tests_properties(field_split_${_case_name}_clang${_ver} PROPERTIES
             LABELS "frontend;field_split;clang-${_ver}" TIMEOUT 60)
       endforeach()
