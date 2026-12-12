@@ -4133,7 +4133,7 @@ llvm::PassPluginLibraryInfo getCustomSROAInfo()
                  {
                     FunctionPassManager FPM_Static;
                     FPM_Static.addPass(llvm::LoopSimplifyPass());
-                    FPM_Static.addPass(llvm::StaticStatePromotionPass());
+                    FPM_Static.addPass(llvm::StaticStatePromotionPass(partialModule_CSROA));
                     MPM.addPass(llvm::createModuleToFunctionPassAdaptor(std::move(FPM_Static)));
                     MPM.addPass(llvm::VerifierPass());
                  }

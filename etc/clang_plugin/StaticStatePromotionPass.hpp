@@ -66,12 +66,24 @@ namespace llvm
    /// atomic instruction, and every call in it can only access argument or inaccessible memory, or no memory at all,
    /// and does not unwind: the channel seams (memory(argmem: ...)) and the intrinsics. Such a call cannot reach a
    /// global whose address is never taken, and the loop is left only through its exits. A call must also be nosync,
-   /// since a lock only touches its argument, except the intrinsics that copy or mark memory and the channel seams:
-   /// the other end of a channel is another process, which cannot access a static used only by this function. The
-   /// array partitioning requests (__bambu_csroa_partition__) are markers, not executed.
+   /// since a lock only touches its argument, except the intrinsics that copy or mark memory and, when the function
+   /// runs as one instance, the channel seams: the other end of a channel is then another process, which cannot access
+   /// a static used only by this function. The function runs as one instance when it has no caller in the module (the
+   /// top function), or one call site in a function that runs as one instance, and its address is never taken: two
+   /// call sites may be two concurrent processes of a dataflow region, which would share the static and could
+   /// synchronize through a channel. The array partitioning requests (__bambu_csroa_partition__) are markers, not
+   /// executed.
    struct StaticStatePromotionPass : public PassInfoMixin<StaticStatePromotionPass>
    {
+      /// partial_module: the module is linked with other files afterwards, which may call its functions.
+      explicit StaticStatePromotionPass(bool _partial_module = false) : partial_module(_partial_module)
+      {
+      }
+
       PreservedAnalyses run(Function& F, FunctionAnalysisManager& AM);
+
+    private:
+      bool partial_module;
    };
 } // namespace llvm
 #endif
