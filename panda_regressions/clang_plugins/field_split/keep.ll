@@ -222,3 +222,49 @@ entry:
   store i32 1, ptr getelementptr (i8, ptr @s, i32 32), align 4
   ret i32 %a
 }
+
+; CASE: keep_union
+; union U { struct { int a[2]; int n; } s; int w[3]; }; int *p = u.w; ... p[i]: the LLVM type of the union is only
+; its struct member, but u.w[2] is u.s.n. Splitting the struct would make p[2] read past u.s.a. A global that holds a
+; union is left alone.
+; PASSES: staticFieldSplit,verify
+; EXPECT: @u = internal global %union.U
+; EXPECT-NOT: @u.f
+target datalayout = "e-m:e-p:32:32-p270:32:32-p271:32:32-p272:64:64-i128:128-f64:32:64-f80:32-n8:16:32-S128"
+target triple = "i386-pc-linux-gnu"
+
+%struct.anon = type { [2 x i32], i32 }
+%union.U = type { %struct.anon }
+
+@u = internal global %union.U zeroinitializer, align 4
+
+define i32 @f(i32 %i, i32 %v) {
+entry:
+  store i32 %v, ptr getelementptr inbounds (%union.U, ptr @u, i32 0, i32 0, i32 1), align 4
+  %m = and i32 %i, 1
+  %pa = getelementptr [2 x i32], ptr @u, i32 0, i32 %m
+  store i32 5, ptr %pa, align 4
+  %pw = getelementptr i32, ptr @u, i32 %i
+  %w = load i32, ptr %pw, align 4
+  ret i32 %w
+}
+
+; CASE: keep_union_initialized
+; keep_union.ll with the union initialized, as clang 19 leaves it: the global has a literal struct type, which
+; names no union, and its accesses are byte offsets and an i32 index. A global of literal struct type, the type clang
+; gives to an initialized union, is left alone.
+; PASSES: staticFieldSplit,verify
+; EXPECT: @u2 = internal global { { [2 x i32], i32 } }
+; EXPECT-NOT: @u2.f
+target datalayout = "e-m:e-p:32:32-p270:32:32-p271:32:32-p272:64:64-i128:128-f64:32:64-f80:32-n8:16:32-S128"
+target triple = "i386-pc-linux-gnu"
+
+@u2 = internal global { { [2 x i32], i32 } } { { [2 x i32], i32 } { [2 x i32] [i32 1, i32 2], i32 3 } }, align 4
+
+define i32 @g(i32 %i, i32 %v) {
+entry:
+  store i32 %v, ptr getelementptr inbounds (i8, ptr @u2, i32 8), align 4
+  %pw = getelementptr i32, ptr @u2, i32 %i
+  %w = load i32, ptr %pw, align 4
+  ret i32 %w
+}

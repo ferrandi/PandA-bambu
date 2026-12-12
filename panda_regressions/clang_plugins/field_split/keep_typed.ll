@@ -76,3 +76,24 @@ entry:
   %r = load i32, i32* %pe, align 4
   ret i32 %r
 }
+
+; CASE: keep_union_typed
+; keep_union.ll with typed pointers: the global holds a union and is left alone.
+; PASSES: staticFieldSplit,verify
+; EXPECT: @u = internal global %union.U
+; EXPECT-NOT: @u.f
+target datalayout = "e-m:e-p:32:32-p270:32:32-p271:32:32-p272:64:64-i128:128-f64:32:64-f80:32-n8:16:32-S128"
+target triple = "i386-pc-linux-gnu"
+
+%struct.anon = type { [2 x i32], i32 }
+%union.U = type { %struct.anon }
+
+@u = internal global %union.U zeroinitializer, align 4
+
+define i32 @f(i32 %i, i32 %v) {
+entry:
+  store i32 %v, i32* getelementptr inbounds (%union.U, %union.U* @u, i32 0, i32 0, i32 1), align 4
+  %pw = getelementptr %union.U, %union.U* @u, i32 0, i32 0, i32 0, i32 %i
+  %w = load i32, i32* %pw, align 4
+  ret i32 %w
+}

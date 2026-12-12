@@ -150,6 +150,27 @@ namespace
       return slot;
    }
 
+   /// True when T holds a union, whose members overlap: the LLVM type of a union is only one of them, so the layout
+   /// the pass sees is not the only way the object is accessed (union { struct { int a[2]; int n; } s; int w[3]; }:
+   /// u.w[2] is u.s.n). Clang names union types union.*, and gives a literal struct type to a global whose union is
+   /// initialized through another member than the one its type holds: both are left alone.
+   bool containsUnion(Type* T)
+   {
+      if(const auto ST = dyn_cast<StructType>(T))
+      {
+         if(ST->isLiteral() || (ST->hasName() && ST->getName().substr(0, 6) == "union."))
+         {
+            return true;
+         }
+         return std::any_of(ST->element_begin(), ST->element_end(), [](Type* E) { return containsUnion(E); });
+      }
+      if(const auto AT = dyn_cast<ArrayType>(T))
+      {
+         return containsUnion(AT->getElementType());
+      }
+      return false;
+   }
+
    bool containsStruct(Type* T)
    {
       if(T->isStructTy())
@@ -452,6 +473,11 @@ namespace
             return true;
          }
          const auto SE = GEP.getSourceElementType();
+         // An access through a union type: the object is also seen as another member, which the split ignores.
+         if(containsUnion(SE))
+         {
+            return false;
+         }
          APInt offset(DL.getIndexTypeSizeInBits(GEP.getType()), 0);
          const auto constant = GEP.accumulateConstantOffset(DL, offset);
          if(constant && !offset.isNegative())
@@ -783,7 +809,8 @@ namespace
    bool candidate(const GlobalVariable& G)
    {
       return G.hasLocalLinkage() && !G.isThreadLocal() && !G.isExternallyInitialized() && !G.hasSection() &&
-             G.hasInitializer() && G.getName().substr(0, 5) != "llvm." && containsStruct(G.getValueType());
+             G.hasInitializer() && G.getName().substr(0, 5) != "llvm." && containsStruct(G.getValueType()) &&
+             !containsUnion(G.getValueType());
    }
 
    bool splitGlobal(GlobalVariable& G)

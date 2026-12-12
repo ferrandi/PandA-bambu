@@ -2589,19 +2589,100 @@ class ImplicitCopyCollector : public RecursiveASTVisitor<ImplicitCopyCollector>
    }
 };
 
+/// Collects the local variables assigned after their initialization (p = q), for RecordWalkChecker.
+class AssignedVarCollector : public RecursiveASTVisitor<AssignedVarCollector>
+{
+ public:
+   std::set<const VarDecl*> assigned;
+
+   bool shouldVisitTemplateInstantiations() const
+   {
+      return true;
+   }
+
+   bool VisitBinaryOperator(clang::BinaryOperator* E)
+   {
+      if(E->getOpcode() == BO_Assign)
+      {
+         if(const auto DRE = dyn_cast<DeclRefExpr>(E->getLHS()->IgnoreParenImpCasts()))
+         {
+            if(const auto VD = dyn_cast<VarDecl>(DRE->getDecl()))
+            {
+               assigned.insert(VD);
+            }
+         }
+      }
+      return true;
+   }
+};
+
 /// Warns about pointer arithmetic on a record through a pointer to a type larger than a byte: ((int*)&s)[i] walks the
 /// object word by word, which C and C++ leave undefined past the first member (only a character type may walk the
 /// bytes of an object). bambu assumes the code has no undefined behavior: the CSROA plugin may split a static record
 /// into one object per field, and such a walk would then read past the field it starts in. LLVM IR cannot tell the
-/// walk from an index of the first field, so the warning is given on the source.
+/// walk from an index of the first field, so the warning is given on the source. It is given only for a record of
+/// more than one member (fields and bases) whose first leaf member is an array, the shape such a split can cut: a
+/// record that starts with a scalar, or a union, is not split that way.
 class RecordWalkChecker : public RecursiveASTVisitor<RecordWalkChecker>
 {
    ASTContext& _ctx;
    DiagnosticsEngine& _D;
-   /// The casts already reported: one warning per cast.
-   std::set<const Expr*> _reported;
+   /// The source locations already reported: one warning per location, also for the instantiations of a template.
+   std::set<unsigned> _reported;
+   /// The local variables assigned after their initialization: the pointer they hold may not be the converted one.
+   const std::set<const VarDecl*>& _assigned;
 
-   /// E when it converts a pointer to a record of more than one field into a pointer to a type larger than a byte.
+   /// The record type a pointer expression points to (an array of records decays to a pointer to its first one).
+   static QualType pointee(const Expr* E)
+   {
+      const auto T = E->IgnoreParens()->getType();
+      return T->isPointerType() ? T->getPointeeType() : QualType();
+   }
+
+   /// True when the first leaf member of RD, its first base or field, down through records, is an array: a pointer
+   /// to RD taken as a pointer to an element indexes that array, which is what a split of RD by field would cut.
+   /// Unions are not split, nor a record that starts with a scalar.
+   static bool startsWithArray(const RecordDecl* RD)
+   {
+      for(unsigned depth = 0; RD && !RD->isUnion() && depth < 32; ++depth)
+      {
+         const auto CXXRD = dyn_cast<CXXRecordDecl>(RD);
+         QualType first;
+         if(CXXRD && CXXRD->getNumBases() != 0)
+         {
+            first = CXXRD->bases_begin()->getType();
+         }
+         else if(RD->field_begin() != RD->field_end())
+         {
+            first = RD->field_begin()->getType();
+         }
+         else
+         {
+            return false;
+         }
+         if(first->isConstantArrayType())
+         {
+            return true;
+         }
+         const auto RT = first->getAs<RecordType>();
+         RD = RT ? RT->getDecl()->getDefinition() : nullptr;
+      }
+      return false;
+   }
+
+   /// The number of members of RD, its fields and its bases.
+   static size_t members(const RecordDecl* RD)
+   {
+      size_t n = static_cast<size_t>(std::distance(RD->field_begin(), RD->field_end()));
+      if(const auto CXXRD = dyn_cast<CXXRecordDecl>(RD))
+      {
+         n += CXXRD->getNumBases();
+      }
+      return n;
+   }
+
+   /// E when it converts a pointer to a record of more than one member, that starts with an array, into a pointer to
+   /// a type larger than a byte.
    const ExplicitCastExpr* recordCast(const Expr* E) const
    {
       const auto CE = dyn_cast<ExplicitCastExpr>(E->IgnoreParens());
@@ -2615,20 +2696,20 @@ class RecordWalkChecker : public RecursiveASTVisitor<RecordWalkChecker>
       {
          return nullptr;
       }
-      const auto from = CE->getSubExpr()->IgnoreParenImpCasts()->getType();
-      if(from->isDependentType() || !from->isPointerType())
+      const auto from = pointee(CE->getSubExpr());
+      if(from.isNull() || from->isDependentType())
       {
          return nullptr;
       }
       // A cast that only adds or drops qualifiers, (const struct S *)a, still points to records: an index moves over
       // whole records, as on the original pointer.
-      if(_ctx.hasSameUnqualifiedType(element, from->getPointeeType()))
+      if(_ctx.hasSameUnqualifiedType(element, from))
       {
          return nullptr;
       }
-      const auto RT = from->getPointeeType()->getAs<RecordType>();
+      const auto RT = from->getAs<RecordType>();
       const auto RD = RT ? RT->getDecl()->getDefinition() : nullptr;
-      if(!RD || std::distance(RD->field_begin(), RD->field_end()) < 2)
+      if(!RD || members(RD) < 2 || !startsWithArray(RD))
       {
          return nullptr;
       }
@@ -2645,7 +2726,7 @@ class RecordWalkChecker : public RecursiveASTVisitor<RecordWalkChecker>
       }
       const auto DRE = dyn_cast<DeclRefExpr>(E);
       const auto VD = DRE ? dyn_cast<VarDecl>(DRE->getDecl()) : nullptr;
-      if(VD && VD->hasLocalStorage() && VD->getInit())
+      if(VD && VD->hasLocalStorage() && VD->getInit() && !_assigned.count(VD))
       {
          return recordCast(VD->getInit()->IgnoreParenImpCasts());
       }
@@ -2661,20 +2742,21 @@ class RecordWalkChecker : public RecursiveASTVisitor<RecordWalkChecker>
    void warn(const Expr* use, const ExplicitCastExpr* CE)
    {
       const auto loc = use->getExprLoc();
-      if(_ctx.getSourceManager().isInSystemHeader(loc) || !_reported.insert(CE).second)
+      if(_ctx.getSourceManager().isInSystemHeader(loc) || !_reported.insert(loc.getRawEncoding()).second)
       {
          return;
       }
-      const auto record = CE->getSubExpr()->IgnoreParenImpCasts()->getType()->getPointeeType();
+      const auto record = pointee(CE->getSubExpr());
       Report(_D, loc, DiagnosticsEngine::Warning,
              "pointer arithmetic on '" + record.getAsString() + "' through '" + CE->getType().getAsString() +
-                 "' is undefined behavior past its first member: bambu assumes it does not happen, and may split the "
-                 "object into one per field");
+                 "' is undefined behavior past its first member: bambu assumes it does not happen, and its "
+                 "optimizations of static objects may change the result");
       Report(_D, CE->getExprLoc(), DiagnosticsEngine::Note, "pointer converted here");
    }
 
  public:
-   RecordWalkChecker(ASTContext& ctx, DiagnosticsEngine& D) : _ctx(ctx), _D(D)
+   RecordWalkChecker(ASTContext& ctx, DiagnosticsEngine& D, const std::set<const VarDecl*>& assigned)
+       : _ctx(ctx), _D(D), _assigned(assigned)
    {
    }
 
@@ -3326,7 +3408,9 @@ class HLSASTConsumer : public ASTConsumer
 
    void HandleTranslationUnit(ASTContext& ctx) override
    {
-      RecordWalkChecker(ctx, _D).TraverseDecl(ctx.getTranslationUnitDecl());
+      AssignedVarCollector assigned;
+      assigned.TraverseDecl(ctx.getTranslationUnitDecl());
+      RecordWalkChecker(ctx, _D, assigned.assigned).TraverseDecl(ctx.getTranslationUnitDecl());
       while(_pragmas.size())
       {
          const pragma_line_t p = _pragmas.front();
