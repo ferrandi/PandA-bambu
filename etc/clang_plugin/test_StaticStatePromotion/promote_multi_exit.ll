@@ -1,12 +1,11 @@
 ; Author: Fabrizio Ferrandi <fabrizio.ferrandi@polimi.it>
 ; The loop has two exits: an early one, taken before the static is updated, and the latch. Each exit stores the
 ; value the static has on its edge: the value at the start of the iteration on the early exit, the updated one on
-; the latch exit.
+; the latch exit. The stores of the loop go with its loads, so a store left in the output is one of the exits.
 ; PASSES: function(staticStatePromotion),verify
 ; EXPECT: %x.promoted = load i32, ptr @x
-; EXPECT: early:
-; EXPECT: normal:
 ; EXPECT: store i32 %x, ptr @x
+; EXPECT: store i32 %x.next, ptr @x
 ; EXPECT-NOT: %xv = load
 @x = internal global i32 0, align 4
 

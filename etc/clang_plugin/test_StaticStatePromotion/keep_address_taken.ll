@@ -1,6 +1,6 @@
 ; Author: Fabrizio Ferrandi <fabrizio.ferrandi@polimi.it>
-; The address of the static is passed to a call: another pointer may reach it, so it stays in memory, although the
-; call in the loop only accesses its argument memory.
+; The address of the static is passed to a call before the loop: another pointer may reach it, so it stays in
+; memory, although the loop itself has no call.
 ; PASSES: function(staticStatePromotion),verify
 ; EXPECT: store i32 %x.next, ptr @x
 ; EXPECT-NOT: x.promoted

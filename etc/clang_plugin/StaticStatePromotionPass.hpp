@@ -63,8 +63,9 @@ namespace llvm
    /// A loop qualifies when it is innermost, in simplified form (preheader and dedicated exits), has no fence and no
    /// atomic instruction, and every call in it can only access argument or inaccessible memory, or no memory at all,
    /// and does not unwind: the channel seams (memory(argmem: ...)) and the intrinsics. Such a call cannot reach a
-   /// global whose address is never taken, and the loop is left only through its exits. The array partitioning requests
-   /// (__bambu_csroa_partition__) are markers, not executed.
+   /// global whose address is never taken, and the loop is left only through its exits. A call to a function with a
+   /// body, or through a pointer, must also be nosync: the function could take a lock on its argument. The array
+   /// partitioning requests (__bambu_csroa_partition__) are markers, not executed.
    struct StaticStatePromotionPass : public PassInfoMixin<StaticStatePromotionPass>
    {
       PreservedAnalyses run(Function& F, FunctionAnalysisManager& AM);
