@@ -58,6 +58,7 @@
 #include "config_COMPILER_ASTANALYZER_PLUGIN.hpp"
 #include "config_COMPILER_CHANNELCTOR_PLUGIN.hpp"
 #include "config_COMPILER_CUSTOMSROA_PLUGIN.hpp"
+#include "config_COMPILER_LOOP_PIPELINE_PLUGIN.hpp"
 #include "config_COMPILER_DCE_PLUGIN.hpp"
 #include "config_COMPILER_DEDUPLICATE_LOAD_INST_PLUGIN.hpp"
 #include "config_COMPILER_EMPTY_PLUGIN.hpp"
@@ -193,8 +194,9 @@ enum CompilerMode : int64_t
    CM_OPT_EXPANDMEMOPS = 1LL << 9,        // Enable memory operation optimizer plugin
    CM_OPT_DUMPBAMBUIR = 1LL << 10,        // Enable IR dump plugin
    CM_OPT_CHANNELCTOR = 1LL << 11,        // Enable ac_channel/hls::stream construction cleanup plugin
-   CM_OPT_OPENMP = 1LL << 12,             // Enable OpenMP plugin
-   CM_OPT_ALL = 31LL << 7,                // Enable backend HLS optimization plugins
+   CM_OPT_LOOPPIPELINE = 1LL << 12,       // Enable LoopPipeline plugin
+   CM_OPT_OPENMP = 1LL << 13,             // Enable OpenMP plugin
+   CM_OPT_ALL = 63LL << 7,                // Enable backend HLS optimization plugins
    CM_LTO_FLAG = 1LL << 16,               // Enable LTO optimization flags
    CM_PARTIAL_MODULE = 1LL << 17,         // The file is linked with other files after its compilation
    CM_COMPILER_STD = 1LL << 24,           // Use default compiler
@@ -691,6 +693,11 @@ void CompilerWrapper::CompileFile(std::string& input_filename, const std::string
          append_arg("-panda-task-graph-topfname");
       }
       load_and_run_plugin(COMPILER_TOPFNAME_PLUGIN);
+   }
+   if(cm & CM_OPT_LOOPPIPELINE)
+   {
+      append_arg("-panda-outputdir-loopPipeline=" + output_temporary_directory);
+      load_and_run_plugin(COMPILER_LOOP_PIPELINE_PLUGIN);
    }
    // customSROA inlines: it must run after topfname has marked top/dataflow functions NoInline
    if((cm & CM_OPT_CUSTOMSROA) && compiler_target != CompilerWrapper_CompilerTarget::CT_I386_CLANG4)

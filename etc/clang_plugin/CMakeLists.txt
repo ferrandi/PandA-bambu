@@ -6,6 +6,7 @@
 # and installs to ${PANDA_LIB_INSTALLDIR_REL}/<plugin_dir>.
 
 set(_panda_clang_plugin_version "1.00")
+set(COMPILER_LOOP_PIPELINE_PLUGIN "loopPipeline")
 set(COMPILER_CUSTOMSROA_PLUGIN "customSROA")
 set(COMPILER_EMPTY_PLUGIN "dumpBambuIrEmpty")
 set(COMPILER_SSA_PLUGIN "dumpBambuIrSSA")
@@ -255,6 +256,7 @@ function(_panda_add_clang_plugins ver)
    _panda_make_plugin(clang_plugin_${ver}_expandmemops "${COMPILER_EXPANDMEMOPS_PLUGIN}"  1 "${_src_base}/plugin_expandMemOps.cpp")
    _panda_make_plugin(clang_plugin_${ver}_openmp       "${COMPILER_OPENMP_PLUGIN}"        1 "${_src_base}/plugin_openmp.cpp")
    _panda_make_plugin(clang_plugin_${ver}_ast          "${COMPILER_ASTANALYZER_PLUGIN}"   1 "${_src_base}/plugin_ASTAnalyzer.cpp")
+   _panda_make_plugin(clang_plugin_${ver}_looppipeline "${COMPILER_LOOP_PIPELINE_PLUGIN}" 1 "${_src_base}/plugin_loopPipelineBambu.cpp")
    _panda_make_plugin(clang_plugin_${ver}_channelctor  "${COMPILER_CHANNELCTOR_PLUGIN}" 1 "${_src_base}/plugin_channelCtorCleanup.cpp")
 
    _panda_make_plugin(clang_plugin_${ver}_opt_empty        "opt_${COMPILER_EMPTY_PLUGIN}"         0 "${_src_base}/plugin_dumpBambuIrEmpty.cpp" ${_dump_sources})
@@ -268,6 +270,7 @@ function(_panda_add_clang_plugins ver)
    _panda_make_plugin(clang_plugin_${ver}_opt_openmp       "opt_${COMPILER_OPENMP_PLUGIN}"        0 "${_src_base}/plugin_openmp.cpp")
    _panda_make_plugin(clang_plugin_${ver}_opt_ast          "opt_${COMPILER_ASTANALYZER_PLUGIN}"   0 "${_src_base}/plugin_ASTAnalyzer.cpp")
    _panda_make_plugin(clang_plugin_${ver}_opt_channelctor  "opt_${COMPILER_CHANNELCTOR_PLUGIN}" 0 "${_src_base}/plugin_channelCtorCleanup.cpp")
+   _panda_make_plugin(clang_plugin_${ver}_opt_looppipeline "opt_${COMPILER_LOOP_PIPELINE_PLUGIN}" 0 "${_src_base}/plugin_loopPipelineBambu.cpp")
 
    # Task extraction relies on the LLVM 19 pass API.
    if(ver GREATER_EQUAL 19)
@@ -373,6 +376,7 @@ function(_panda_add_clang_plugins ver)
       clang_plugin_${ver}_expandmemops
       clang_plugin_${ver}_openmp
       clang_plugin_${ver}_ast
+      clang_plugin_${ver}_looppipeline
       clang_plugin_${ver}_opt_empty
       clang_plugin_${ver}_opt_ssa
       clang_plugin_${ver}_opt_ssacpp
@@ -382,6 +386,7 @@ function(_panda_add_clang_plugins ver)
       clang_plugin_${ver}_opt_ast
       clang_plugin_${ver}_channelctor
       clang_plugin_${ver}_opt_channelctor
+      clang_plugin_${ver}_opt_looppipeline
    )
    if(ver GREATER_EQUAL 5)
       list(APPEND _all_plugins

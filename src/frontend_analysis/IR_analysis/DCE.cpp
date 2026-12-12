@@ -253,6 +253,7 @@ blocRef DCE::move2emptyBB(const ir_managerRef& TM, const unsigned int new_bbi, c
                   "---Created BB" + STR(bb_new->number) + " as new successor of BB" + STR(bb_pred->number));
 
    bb_new->loop_id = bb_pred->loop_id;
+   bb_new->pipeline_conf = bb_pred->pipeline_conf;
    bb_new->SetSSAUsesComputed();
    bb_new->schedule = bb_pred->schedule;
 

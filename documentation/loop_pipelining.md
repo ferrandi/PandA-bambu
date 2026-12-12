@@ -1,0 +1,259 @@
+# Loop pipelining
+
+`#pragma HLS pipeline` written inside a loop body asks Bambu to pipeline that
+loop: start a new iteration every *II* cycles (the initiation interval)
+instead of waiting for the previous iteration to finish. Written at function
+scope, the same pragma pipelines the function (see `--help` for function
+pipelining); this page covers the loop form.
+
+```c
+int sum(const int in[32], int a, int n)
+{
+   int acc = 0;
+   for(int i = 0; i < n; ++i)
+   {
+#pragma HLS pipeline II=2
+      acc += in[i] * a + 3;
+   }
+   return acc;
+}
+```
+
+## Syntax
+
+```c
+#pragma HLS pipeline          /* smallest II Bambu can find */
+#pragma HLS pipeline II=N     /* exactly II=N, with N > 0 */
+```
+
+- `HLS`, `hls` and `bambu` are accepted as prefix; `II` is case-insensitive
+  and spaces around `=` are allowed (`ii = 3`). `II=0` is the same as the bare
+  pragma. Any other token, `style`, `off` and a second `II` included, is
+  rejected with `Unexpected token` in the loop form.
+- The pragma applies to the *innermost* loop whose body contains it; to
+  pipeline the inner loop of a nest, put it in the inner loop's body.
+- It may be anywhere directly in the braced body of the loop (usually its first
+  line), or right before the single statement of an unbraced body. Inside a
+  function, any other position is an error: the body of an `if`, `else` or
+  `switch` (braced or not), a plain `{ }` block or a statement expression,
+  even when it is inside a loop. Vitis HLS ignores the pragma in those
+  positions with a warning.
+
+  ```c
+  for(int i = 0; i < n; ++i)
+  #pragma HLS pipeline II=2
+     acc += in[i] * a + 3;
+  ```
+
+  `for`, `while`, `do` and range-based `for` are supported.
+
+## What the pragma changes
+
+Without any pragma, Bambu already tries to pipeline every innermost loop whose
+body is a single basic block after if-conversion. It searches the smallest II
+and, when none works, silently schedules the loop without pipelining.
+
+The pragma turns this into a requirement:
+
+| | II chosen | when pipelining fails |
+|---|---|---|
+| no pragma | smallest feasible II | silent fallback to a non-pipelined schedule |
+| `pipeline` | smallest feasible II | error |
+| `pipeline II=N` | exactly N | error |
+
+## Errors and warnings
+
+The pragma is rejected with an error when the conditions below hold. The
+errors found after parsing (duplicate pragmas, loop not found) report the
+file and line of the pragma.
+
+
+| message | cause | fix |
+|---|---|---|
+| `#pragma HLS pipeline must be at function scope or directly inside a loop body` | the pragma is in the body of an `if`/`else`/`switch` (braced or not, inside a loop or not), in a plain `{ }` block, in a lambda, or in a loop of a member function defined inside its class (see Limitations) | move it directly into the loop body, or to the function body for function pipelining |
+| `Multiple #pragma HLS pipeline for the same loop` | two `pipeline` pragmas in the body of the same loop | keep one |
+| `Loop pipelining initiation interval must be a decimal integer` | `II=` followed by a non-decimal number (e.g. `2.5`, `0x2`, `2u`) | write II in decimal |
+| `Loop pipelining … requested by the user for loop (BBx) not possible: the loop contains nested loops` | pragma on an outer loop | put it in the innermost loop |
+| `… not possible: the loop body has N basic blocks` | the body keeps control flow Bambu cannot if-convert (e.g. `break`, conditional calls to non-inlined functions) | simplify the body or let the callee be inlined |
+| `Loop pipelining not possible with II=N requested by the user (minII=M)` | N is below the minimum II imposed by resources, multi-cycle operations or loop-carried dependencies | use `II>=M` |
+| `Loop pipelining with II=N requested by the user for loop (BBx) is not faster than the non-pipelined schedule (maxII=M)` | N is not shorter than the non-pipelined iteration: the hardware would be no faster than without the pragma | use `II<M` or the bare pragma |
+| `Loop pipelining with II=N requested by the user not possible` | no schedule with exactly II=N was found | try a larger II or the bare pragma |
+| `Loop pipelining not possible` | bare pragma, no II in `[minII, maxII)` could be scheduled | remove the pragma or simplify the body |
+
+The pragma is ignored with a warning when a tool option disables pipelining
+for that loop:
+
+- `… ignored: loop pipelining is not supported with --discrepancy`
+- `… ignored: the loop is not in LP-BB-list` (`--bambu-parameter=LP-BB-list=…`)
+
+When pipelining cannot beat the non-pipelined schedule (`minII >= maxII`), the
+loop keeps that schedule and a warning says the pragma is useless:
+`Useless loop pipelining requested by the user for loop (BBx): minII=X >= maxII=Y, the loop is not pipelined`.
+
+## Checking the result
+
+The scheduling log reports the II chosen for every pipelined loop:
+
+```
+  Scheduling Information of function sum:
+      minII=1
+      maxII=7
+      II=2 solution found for loop (BB3)
+```
+
+The same information is in `bambu_results.xml`, one `loop_<BB>` node per
+pipelined loop under the function in `hls_results`:
+
+```xml
+<hls_results>
+   <function_430302 id="430302" name="sum" function_pipelined="false" function_ii="0">
+      <loop_3 bb="3" ii="2" />
+   </function_430302>
+</hls_results>
+```
+
+## Limitations
+
+- **Multi-source and OpenMP designs**: when more than one source file is given,
+  or with `--openmp`, Bambu compiles through LTO and the pragma is currently
+  ignored without any message.
+- **Loops removed by LLVM**: a loop that LLVM fully unrolls or flattens before
+  scheduling loses the pragma silently. Variable trip counts avoid this.
+- **Member functions defined inside their class**: the loop form is rejected
+  there (`must be at function scope or directly inside a loop body`); define the
+  member function outside the class.
+- **Function pipelining**: Bambu disables function pipelining on a function
+  that contains loops (`Disabled function pipelining` in the log); the loop
+  pragmas inside it are then handled as described above.
+- **clang 8 and older**: a function-scope pragma right after a loop whose last
+  statement comes from a macro expansion is taken as a loop pragma.
+  **clang 4 and 5**: the same happens for a function-scope pragma right after
+  a loop with an unbraced body. In both cases compilation stops with
+  `Cannot bind pipeline annotation to loop`; move the pragma to the top of
+  the function body.
+
+## Implementation notes
+
+The pragma goes through three stages:
+
+1. **Front-end** (`PipelineHLSPragmaHandler` in
+   `etc/clang_plugin/plugin_ASTAnalyzer.cpp`): decides whether the pragma is a
+   loop or a function pragma and, for a loop, injects tokens that leave an
+   annotation in the IR.
+2. **LLVM** (`etc/clang_plugin/plugin_loopPipelineBambu.cpp`, at the start of
+   the optimization pipeline): binds each annotation to the innermost loop
+   containing it as `bambu.pipeline` / `bambu.pipeline.ii` loop metadata and
+   removes it.
+3. **Bambu**: `dumpBambuIr` writes the metadata as `pipeline_II` on the blocks
+   of the loop, and the scheduler (`parametric_list_based`) honours it.
+
+The design decisions of the front-end stage:
+
+- **One spelling, the meaning set by the position.** As in other HLS flows,
+  `pipeline` at function scope pipelines the function and inside a loop body
+  pipelines the loop. Vitis HLS takes the same decision on the AST (the pragma
+  becomes an attributed empty statement, later moved to the enclosing loop or
+  function); a Clang plugin cannot add statements to the parser, so Bambu
+  takes it in the pragma handler.
+- **The decision is taken while the pragma is read.** The loop form has to
+  inject tokens, so `HandlePragma` decides from Sema's scope stack
+  (`Sema::getCurScope()`) and from the token before the pragma. `Classify()`
+  returns one of four positions:
+  - *unbraced loop body*: the token before is `do`, the `)` of a
+    `for(...)`/`while(...)` header (the current scope is the loop scope), or
+    the `else` injected by a previous pragma;
+  - *braced loop body*: the innermost block scope is a block whose parent is a
+    loop scope. Clang pushes the C99 inner scope of a loop body only when the
+    body is unbraced, so a braced body is a block directly under the loop
+    scope;
+  - *function*: the innermost block scope is the function body, or the pragma
+    is at class or file scope. This goes back to the generic parsing and
+    reaches `operator()`, which checks that the pragma is at function scope;
+  - *invalid*, reported right away: anything else inside a function. That is
+    the `)` of an `if(...)`/`switch(...)` header, a user `else` (both checked
+    by token, because in C89 `if` pushes no scope of its own), a current scope
+    that is not a block (the unbraced body of an `if`/`else`/`switch`), or a
+    block whose parent is not a loop (`if`/`else`/`switch` body, plain `{ }`,
+    statement expression).
+- **The parser reads one token ahead.** The pragma handler runs while the
+  parser consumes the token just *before* the pragma, so it sees the scopes of
+  that token. The parser pops a scope only after it has read the token that
+  follows the construct, and here that token is the pragma. A `{` belongs to
+  its block, which is the right answer. A `}` or a `;` that *ends* a construct
+  still has that construct's scopes on the stack, so `Classify()` skips them:
+  - after `}`, the block it closes is still current. So are the statements
+    that end with it: the `for` scope in the example below, an `if` around
+    the loop, and so on. `Classify()` moves to the parent of the block, then
+    up to the closest block scope:
+
+    ```c
+    for(int i = 0; i < n; ++i)
+    {
+       acc += in[i];
+    }                          // for scope and body block still on the stack
+    #pragma HLS pipeline       // function scope, not the loop
+    ```
+
+  - after `;`, the statements that end with it are still current. For an
+    unbraced loop body these are the `for` scope and the C99 inner body scope.
+    `Classify()` moves up to the closest block scope:
+
+    ```c
+    for(int i = 0; i < n; ++i)
+       acc += in[i];           // for scope and body scope still on the stack
+    #pragma HLS pipeline       // function scope, not the loop
+    ```
+
+    Inside a braced block a `;` changes nothing: the current scope already
+    is the block.
+
+  Without these two adjustments, both pragmas above would be taken as loop
+  pragmas. Their annotation would land after the loop, and compilation would
+  stop with `Cannot bind pipeline annotation to loop`.
+  `loop_pipeline_function_after_brace` and `loop_pipeline_function_after_semi`
+  check both cases.
+- **The previous token.** From clang 9 the token watcher
+  (`Preprocessor::setTokenWatcher`) records the last token given to the
+  parser, macro expansions included. Before clang 9 there is no watcher: the
+  parser registers itself as the preprocessor's code-completion handler, and
+  its public `getEndOfPreviousToken()` locates the previous token in the
+  source, which is then re-lexed. For a token that comes from a macro
+  expansion this gives the macro name, hence the limitation above.
+- **One expansion, plus `else` for an unbraced loop body.** In a braced body the
+  pragma becomes `if(__builtin_annotation(0, "pipeline;II=N")) {}` (`{}` and
+  not `;`, which would trigger `-Wempty-body`). Right after `for(...)`,
+  `while(...)` or `do`, that statement would become the whole loop body and
+  push the user's statement out of the loop, so an `else` is appended: the
+  next statement becomes the `else` branch and the loop body is still a single
+  statement. The `else` cannot be appended in a braced body, where a
+  declaration or the closing `}` may follow the pragma.
+  - The `else` is part of the expansion so that an `else` the user writes after
+    the loop keeps binding to the user's `if` (`if(c) for(...) stmt; else ...`).
+  - It is an `if` and not a `switch`, so that a `break` in the statement still
+    exits the loop.
+  - A closing `}` after the next statement cannot be injected, so the
+    statement cannot be wrapped in braces as Vitis HLS does.
+- **Folding the expansion.** `__builtin_annotation` becomes `llvm.annotation`,
+  which returns its first operand. The LLVM plugin replaces the call with that
+  operand (0) before erasing it, so the injected branch folds and the loop body
+  goes back to a single basic block. A second pragma on the same loop is
+  rejected there, when the loop already has `bambu.pipeline` metadata; on an
+  unbraced body it follows the injected `else` and is recognised by its
+  location.
+- **Scope flags before clang 6.** Clang 4 and 5 have no `CompoundStmtScope`,
+  and the scope of an unbraced C99 loop body has the same flags as a block,
+  hence the clang 4/5 limitation above.
+
+## Regression tests
+
+`panda_regressions/hls/bambu_specific_test5` covers each case above, with
+the `loop_pipeline_*` entries of `bambu_specific_test5_list`. Each source
+groups one aspect, and each case is selected with `-DLP_<variant>`:
+
+| file | covers | testbench |
+|---|---|---|
+| `loop_pipeline_syntax.cpp` | pragma syntax and II value | `tb_loop_pipeline_sum.cpp` |
+| `loop_pipeline_unbraced.cpp` | unbraced `for`, `while`, `do`, range-based `for`, dangling `else` | `tb_loop_pipeline_sum.cpp` |
+| `loop_pipeline_position.cpp` | function vs loop pragma, rejected positions | `tb_loop_pipeline_sum.cpp` |
+| `loop_pipeline_binding.cpp` | innermost loop, two loops, outer loop, duplicate pragmas | `tb_loop_pipeline_binding.cpp` |
+| `loop_pipeline_scheduling.cpp` | scheduler errors, the useless-request and LP-BB-list warnings | `tb_loop_pipeline_sum.cpp`, inline values for `lp_short` |

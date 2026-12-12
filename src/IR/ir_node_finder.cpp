@@ -353,6 +353,7 @@ void ir_node_finder::operator()(const bloc* obj, unsigned int& mask)
    ir_node_mask::operator()(obj, mask);
    // WRITE_UFIELD(os, obj->number);
    find_res = find_res && CHECK_VALUE_OPT(TOK_LOOP_ID, obj->loop_id);
+   find_res = find_res && CHECK_VALUE_OPT(TOK_PIPELINE_II, obj->pipeline_conf);
 
    IR_NOT_YET_IMPLEMENTED(TOK_PRED);
    // std::vector<int>::const_iterator vend1 = obj->list_of_pred.end();

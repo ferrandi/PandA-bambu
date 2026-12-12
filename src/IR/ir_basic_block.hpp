@@ -96,6 +96,21 @@ struct bloc
    /// loop identifier
    unsigned int loop_id;
 
+   enum class PipelineMode
+   {
+      None,
+      Auto,
+      Fixed
+   };
+
+   struct PipelineConf {
+      PipelineMode mode;
+      unsigned ii;
+   };
+
+   /// pipeline configuration
+   PipelineConf pipeline_conf;
+
    /// Live_In of the basic block
    CustomOrderedSet<unsigned int> live_in;
 
@@ -208,6 +223,8 @@ struct bloc
     */
    const std::list<ir_nodeRef>& CGetStmtList() const;
 
+   std::string get_pipeline_to_string() const;
+
    /// constant identifying the entry basic block
    static const unsigned int ENTRY_BLOCK_ID;
 
@@ -230,5 +247,17 @@ struct bloc
       GETID(list_of_stmt)
    };
 };
+
+std::istream& operator>>(std::istream& is, bloc::PipelineConf& conf);
+
+inline bool operator==(const bloc::PipelineConf& a, const bloc::PipelineConf& b)
+{
+   return a.mode == b.mode && a.ii == b.ii;
+}
+
+inline bool operator!=(const bloc::PipelineConf& a, const bloc::PipelineConf& b)
+{
+   return !(a == b);
+}
 
 #endif
