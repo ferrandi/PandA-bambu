@@ -1,8 +1,12 @@
 ; Author: Fabrizio Ferrandi <fabrizio.ferrandi@polimi.it>
-; Typed pointers (LLVM 13 and 14): a bank of a partitioned array, reached through a constant GEP of its singleton
-; wrappers, and a float static accessed as i32 through a bitcast. Both are carried in registers across the loop,
-; whose channel read (a seam) only accesses its argument (argmemonly). A static accessed both as i32 and as float
-; stays in memory. The stores of the loop go with its loads, so a store left in the output is the one on the exit.
+; StaticStatePromotionPass with typed pointers, as bambu has clang up to 16 emit them (LLVM 16 reads them as opaque
+; pointers).
+
+; CASE: promote_typed_pointers
+; A bank of a partitioned array, reached through a constant GEP of its singleton wrappers, and a float static
+; accessed as i32 through a bitcast. Both are carried in registers across the loop, whose channel read (a seam) only
+; accesses its argument (argmemonly). A static accessed both as i32 and as float stays in memory. The stores of the
+; loop go with its loads, so a store left in the output is the one on the exit.
 ; PASSES: function(staticStatePromotion),verify
 ; EXPECT: %w.promoted = load i16,
 ; EXPECT: %f.promoted = load i32,
