@@ -815,7 +815,7 @@ void CompilerWrapper::CompileFile(std::string& input_filename, const std::string
       PRINT_OUT_MEX(OUTPUT_LEVEL_NONE, 0, "Error in compilation");
       if(std::filesystem::exists(std::filesystem::path(compiler_output_filename)))
       {
-         CopyStdout(compiler_output_filename);
+         CopyCommandOutput(Param, compiler_output_filename);
          THROW_ERROR_CODE(COMPILING_EC,
                           "Front-end compiler returns an error during compilation " + std::to_string(errno));
          THROW_ERROR("Front-end compiler returns an error during compilation " + std::to_string(errno));
@@ -829,7 +829,8 @@ void CompilerWrapper::CompileFile(std::string& input_filename, const std::string
    {
       if(output_level >= OUTPUT_LEVEL_VERBOSE)
       {
-         CopyStdout(compiler_output_filename);
+         // At OUTPUT_LEVEL_PEDANTIC and above PandaSystem may have shown it already, while the compiler ran.
+         CopyCommandOutput(Param, compiler_output_filename);
       }
       else
       {
@@ -1675,7 +1676,7 @@ void CompilerWrapper::QueryCompilerConfig(const std::string& compiler_option) co
       THROW_ERROR_USAGE(
           "Failed to query compiler configuration. Check compiler installation and command-line options.");
    }
-   CopyStdout(output_file_name);
+   CopyCommandOutput(Param, output_file_name);
 }
 
 std::string CompilerWrapper::GetCompilerParameters(const std::string& extra_compiler_options,
@@ -1745,7 +1746,7 @@ void CompilerWrapper::CreateExecutable(const std::vector<std::filesystem::path>&
 
    if(IsError(PandaSystem(Param, command, false, compiler_output_filename)))
    {
-      CopyStdout(compiler_output_filename);
+      CopyCommandOutput(Param, compiler_output_filename);
       THROW_ERROR_CODE(COMPILING_EC, "Front-end compiler returns an error during compilation " + std::to_string(errno) +
                                          " - Command is " + command);
    }
@@ -1753,7 +1754,7 @@ void CompilerWrapper::CreateExecutable(const std::vector<std::filesystem::path>&
    {
       if(output_level >= OUTPUT_LEVEL_VERBOSE)
       {
-         CopyStdout(compiler_output_filename);
+         CopyCommandOutput(Param, compiler_output_filename);
       }
    }
    INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level, "<--");
