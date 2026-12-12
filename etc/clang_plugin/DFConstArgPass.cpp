@@ -33,6 +33,7 @@
 
 #if LLVM_VERSION_MAJOR >= 13
 #include "ArrPart.hpp"
+#include "TransformRemarks.hpp"
 
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SmallPtrSet.h"
@@ -194,6 +195,92 @@ namespace
       const auto* CI = dyn_cast<CallInst>(CB);
       return CI && CI->isMustTailCall();
    }
+
+   constexpr const char* remarkPass = "dataflow-constant-arguments";
+
+   /// The arguments of F that every direct call passes the same eligible constant: the ones the pass would remove.
+   SmallVector<unsigned, 4> constantArguments(Function& F)
+   {
+      SmallVector<CallBase*, 8> calls;
+      for(auto& U : F.uses())
+      {
+         if(auto* CB = dyn_cast<CallBase>(U.getUser());
+            CB && CB->isCallee(&U) && CB->getFunctionType() == F.getFunctionType())
+         {
+            calls.push_back(CB);
+         }
+      }
+      SmallVector<unsigned, 4> args;
+      if(calls.empty())
+      {
+         return args;
+      }
+      for(auto& arg : F.args())
+      {
+         if(arg.use_empty() || arg.hasPassPointeeByValueCopyAttr() || arg.hasStructRetAttr())
+         {
+            continue;
+         }
+         auto* C = dyn_cast<Constant>(calls.front()->getArgOperand(arg.getArgNo()));
+         if(C && isEligible(C) &&
+            llvm::all_of(calls, [&](const CallBase* CB) { return CB->getArgOperand(arg.getArgNo()) == C; }))
+         {
+            args.push_back(arg.getArgNo());
+         }
+      }
+      return args;
+   }
+
+   /// The remark about a dataflow module whose signature is kept although some arguments are always the same
+   /// constant.
+   void remarkKeptSignature(Function& F, const std::string& why)
+   {
+      const auto args = constantArguments(F);
+      if(args.empty())
+      {
+         return;
+      }
+      std::string names;
+      for(const auto i : args)
+      {
+         names += (names.empty() ? "" : ", ") + transform_remarks::objectName(*F.getArg(i));
+      }
+      transform_remarks::emit(remarkPass, &F, nullptr,
+                              "the constants always passed to " + names +
+                                  " are not moved into the dataflow module: " + why);
+   }
+
+   /// The remark about an argument that is not replaced by the constant passed to it.
+   void remarkKeptArgument(Function& F, const Argument& arg, ArrayRef<CallBase*> calls)
+   {
+      const auto i = arg.getArgNo();
+      auto* C = dyn_cast<Constant>(calls.front()->getArgOperand(i));
+      const auto same = C && llvm::all_of(calls, [&](const CallBase* CB) { return CB->getArgOperand(i) == C; });
+      const auto what = "the value of " + transform_remarks::objectName(arg) + " is not moved into the dataflow module";
+      if(!same)
+      {
+         // Only when some call passes an eligible constant: a channel or a state is never a constant.
+         if(llvm::any_of(calls, [&](const CallBase* CB) {
+               auto* K = dyn_cast<Constant>(CB->getArgOperand(i));
+               return K && isEligible(K);
+            }))
+         {
+            transform_remarks::emit(remarkPass, &F, nullptr,
+                                    what + ": the calls pass different values; a module of its own per value would "
+                                           "let each one fold it");
+         }
+         return;
+      }
+      // The same array every time, which the module may write.
+      const auto* GV = dyn_cast<GlobalVariable>(getUnderlyingObject(C));
+      if(GV && GV->getValueType()->isArrayTy() && !isEligible(C))
+      {
+         transform_remarks::emit(remarkPass, &F, nullptr,
+                                 what + ": every call passes " + transform_remarks::objectName(*GV) +
+                                     ", but it is not constant: it is written, or its address reaches a function "
+                                     "without a body; declare it const if it never changes");
+      }
+   }
 } // namespace
 
 namespace llvm
@@ -244,6 +331,11 @@ namespace llvm
             // they would keep the old signature. Only a module with local linkage has all its calls here.
             if(partialModule && !F->hasLocalLinkage())
             {
+               if(remarks && transform_remarks::enabled())
+               {
+                  remarkKeptSignature(*F, "the module can be called from the other files linked with this one; "
+                                          "compile them together or give it internal linkage");
+               }
                LLVM_DEBUG(dbgs() << "[DFConstArgProp] Dataflow module " << F->getName()
                                  << " skipped: it can be called from the other files linked with this one\n");
                continue;
@@ -297,8 +389,13 @@ namespace llvm
          for(auto& f_info : dataflow_functions)
          {
             auto*& F = f_info.F;
+            const auto remark = remarks && transform_remarks::enabled();
             if(F->hasAddressTaken())
             {
+               if(remark)
+               {
+                  remarkKeptSignature(*F, "its address is taken, so not all of its calls are known");
+               }
                continue;
             }
             std::vector<CallBase*> calls;
@@ -318,6 +415,11 @@ namespace llvm
             }
             if(calls.empty() || !same_type || keep_signature)
             {
+               if(remark && !calls.empty())
+               {
+                  remarkKeptSignature(*F, !same_type ? "a call uses another function type" :
+                                                       "it is called recursively or by a musttail call");
+               }
                continue;
             }
             if(llvm::any_of(instructions(*F), [](const Instruction& I) {
@@ -325,6 +427,10 @@ namespace llvm
                   return CB && isMustTail(CB);
                }))
             {
+               if(remark)
+               {
+                  remarkKeptSignature(*F, "it makes a musttail call");
+               }
                continue;
             }
 
@@ -345,6 +451,10 @@ namespace llvm
                    C && llvm::all_of(calls, [&](const CallBase* CB) { return CB->getArgOperand(arg_i) == C; });
                if(!same_constant || !isEligible(C))
                {
+                  if(remark)
+                  {
+                     remarkKeptArgument(*F, arg, calls);
+                  }
                   params.push_back(arg.getType());
                   continue;
                }

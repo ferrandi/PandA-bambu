@@ -63,8 +63,13 @@ namespace llvm
       /// outdirName: directory holding the architecture.xml that lists the dataflow modules.
       /// partialModule: the module is one of several files linked afterwards, so the calls of an external
       /// module are not all visible and only the modules with local linkage are rewritten.
-      DFConstArgPass(std::string topFnNames, std::string outdirName, bool partialModule = false)
-          : topFnNames(std::move(topFnNames)), outdirName(std::move(outdirName)), partialModule(partialModule)
+      /// remarks: with -panda-transform-remarks, explain why a constant argument is not removed (bambu sets it on the
+      /// last run of the pass only).
+      DFConstArgPass(std::string topFnNames, std::string outdirName, bool partialModule = false, bool remarks = false)
+          : topFnNames(std::move(topFnNames)),
+            outdirName(std::move(outdirName)),
+            partialModule(partialModule),
+            remarks(remarks)
       {
       }
 
@@ -74,6 +79,7 @@ namespace llvm
       std::string topFnNames;
       std::string outdirName;
       bool partialModule;
+      bool remarks;
 
       bool isTop(const Function& F) const;
    };
