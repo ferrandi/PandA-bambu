@@ -162,7 +162,9 @@ namespace
 
    /// A call that cannot touch a global whose address is never taken: no memory, or only the memory of its pointer
    /// arguments or memory not visible to the module. It must not unwind either, or the loop would be left without
-   /// the write-back of the statics.
+   /// the write-back of the statics. A function with a body, or a call through a pointer, may also take a lock with
+   /// atomics on its argument (memory(argmem: readwrite) says nothing about it): it must be known not to synchronize
+   /// with another thread (nosync). The declarations, the channel seams and the intrinsics among them, are accepted.
    bool callCannotReachStatics(const CallBase& CB)
    {
       // The array partitioning requests of the locals of the loop body: markers that CSROA removes, never executed.
@@ -177,6 +179,11 @@ namespace
       if(CB.isInlineAsm())
       {
          return CB.doesNotAccessMemory();
+      }
+      if(const auto callee = CB.getCalledFunction();
+         (!callee || !callee->isDeclaration()) && !CB.hasFnAttr(Attribute::NoSync))
+      {
+         return false;
       }
       return CB.doesNotAccessMemory() || CB.onlyAccessesArgMemory() || CB.onlyAccessesInaccessibleMemory() ||
              CB.onlyAccessesInaccessibleMemOrArgMem();
@@ -250,15 +257,6 @@ namespace
       }
    };
 
-   MaybeAlign accessAlignment(const Instruction& I)
-   {
-      if(const auto LI = dyn_cast<LoadInst>(&I))
-      {
-         return LI->getAlign();
-      }
-      return cast<StoreInst>(I).getAlign();
-   }
-
    bool promoteInLoop(Loop& L, GlobalVariable& G, const StaticAccesses& info)
    {
       SmallVector<Instruction*, 16> in_loop;
@@ -281,7 +279,9 @@ namespace
       IRBuilder<> B(preheader->getTerminator());
       // The whole object, as the type of its accesses (a no-op with opaque pointers).
       const auto address = B.CreatePointerCast(&G, PointerType::get(info.type, G.getAddressSpace()));
-      const auto alignment = accessAlignment(*in_loop.front());
+      // The load before the loop and the stores on its exits always run, unlike an access of the loop that may sit
+      // on a branch: take the alignment of the object, not the one an access claims.
+      const MaybeAlign alignment = G.getPointerAlignment(preheader->getModule()->getDataLayout());
 
       SSAUpdater SSA;
       SmallVector<const Instruction*, 16> const_in_loop(in_loop.begin(), in_loop.end());

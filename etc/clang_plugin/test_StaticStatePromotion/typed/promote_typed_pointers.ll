@@ -2,7 +2,7 @@
 ; Typed pointers (LLVM 13 and 14): a bank of a partitioned array, reached through a constant GEP of its singleton
 ; wrappers, and a float static accessed as i32 through a bitcast. Both are carried in registers across the loop,
 ; whose channel read only accesses its argument (argmemonly). A static accessed both as i32 and as float stays in
-; memory.
+; memory. The stores of the loop go with its loads, so a store left in the output is the one on the exit.
 ; PASSES: function(staticStatePromotion),verify
 ; EXPECT: %w.promoted = load i16,
 ; EXPECT: %f.promoted = load i32,
