@@ -258,3 +258,44 @@ loop:
 exit:
   ret void
 }
+
+; CASE: remark_two_instances
+; worker is called twice: the two calls may be two processes of a dataflow region ordered by the channel, so the
+; channel accesses may synchronize and the static stays in memory.
+; PASSES: function(staticStatePromotion),verify
+; ARGS: -panda-transform-remarks
+; EXPECT: store i32 %n, ptr @cnt
+; EXPECT-NOT: cnt.promoted
+; EXPECT-STDERR: remark: static-state-promotion: in function 'worker': static 'cnt' stays in memory across the loop that writes it, at depth 1: the loop accesses a channel ('
+; EXPECT-STDERR: and the function may run as more than one instance (it has several call sites, or its address is taken)
+@cnt = internal global i32 0, align 4
+
+declare i32 @_ZN10ac_channelIiE20_read_bambu_internalIiEEKT_v(ptr) #0
+declare void @_ZN10ac_channelIiE21_write_bambu_internalIiEEbT_(ptr, i32) #0
+
+define internal void @worker(ptr %tok_in, ptr %tok_out) nounwind {
+entry:
+  br label %loop
+
+loop:
+  %i = phi i32 [ 0, %entry ], [ %i.next, %loop ]
+  %t = call i32 @_ZN10ac_channelIiE20_read_bambu_internalIiEEKT_v(ptr %tok_in)
+  %v = load i32, ptr @cnt, align 4
+  %n = add i32 %v, 1
+  store i32 %n, ptr @cnt, align 4
+  call void @_ZN10ac_channelIiE21_write_bambu_internalIiEEbT_(ptr %tok_out, i32 %n)
+  %i.next = add i32 %i, 1
+  %d = icmp eq i32 %i.next, 4
+  br i1 %d, label %exit, label %loop
+
+exit:
+  ret void
+}
+
+define void @top(ptr %a, ptr %b, ptr %c) nounwind {
+  call void @worker(ptr %a, ptr %b)
+  call void @worker(ptr %b, ptr %c)
+  ret void
+}
+
+attributes #0 = { nounwind memory(argmem: readwrite) }
