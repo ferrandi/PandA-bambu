@@ -133,6 +133,7 @@ ctest --test-dir "${BUILD_DIR}" -L copy_loop --output-on-failure --parallel "${J
 ctest --test-dir "${BUILD_DIR}" -L static_state --output-on-failure --parallel "${J:-1}" --no-tests=error
 ctest --test-dir "${BUILD_DIR}" -L field_split --output-on-failure --parallel "${J:-1}" --no-tests=error
 ctest --test-dir "${BUILD_DIR}" -L template_pragmas --output-on-failure --parallel "${J:-1}" --no-tests=error
+ctest --test-dir "${BUILD_DIR}" -L record_walk --output-on-failure --parallel "${J:-1}" --no-tests=error
 # The Boost suite carries the cases that no label selects, so it is also run whole.
 ctest --test-dir "${BUILD_DIR}" -R '^libbambu_unit$' --output-on-failure --parallel "${J:-1}" --no-tests=error
 echo "::endgroup::"
