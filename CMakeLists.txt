@@ -659,26 +659,25 @@ foreach(_ver RANGE 13 30)
 endforeach()
 
 # StaticFieldSplitPass on small IR cases, with the same runner. The *_typed.ll cases use typed pointers, as bambu
-# asks of clang up to 16 (LLVM 13 to 16 read them); the others use opaque pointers (LLVM >= 16). The *_typed_only.ll
-# cases check what only typed pointers tell apart (LLVM 16 reads them as opaque pointers), so they run up to LLVM 15.
+# asks of clang up to 16 (LLVM 13 to 16 read them, LLVM 16 with -opaque-pointers=0 as bambu runs it); the others use
+# opaque pointers (LLVM >= 16). The *_typed_only.ll cases check what only typed pointers tell apart.
 file(GLOB _field_split_cases CONFIGURE_DEPENDS "${CMAKE_SOURCE_DIR}/panda_regressions/clang_plugins/field_split/*.ll")
 foreach(_ver RANGE 13 30)
    if(BUILD_TESTING AND TARGET clang_plugin_${_ver}_opt_customsroa AND PANDA_CLANG${_ver}_LLVMOPT)
       foreach(_case IN LISTS _field_split_cases)
          get_filename_component(_case_name "${_case}" NAME_WE)
-         if(_case_name MATCHES "_typed_only$")
-            if(_ver GREATER 15)
-               continue()
-            endif()
-         elseif(_case_name MATCHES "_typed$")
+         set(_opt_args "")
+         if(_case_name MATCHES "_typed(_only)?$")
             if(_ver GREATER 16)
                continue()
+            elseif(_ver EQUAL 16)
+               set(_opt_args "-opaque-pointers=0")
             endif()
          elseif(_ver LESS 16)
             continue()
          endif()
          add_test(NAME field_split_${_case_name}_clang${_ver}
-            COMMAND "${CMAKE_COMMAND}" "-DOPT=${PANDA_CLANG${_ver}_LLVMOPT}"
+            COMMAND "${CMAKE_COMMAND}" "-DOPT=${PANDA_CLANG${_ver}_LLVMOPT}" "-DOPT_ARGS=${_opt_args}"
                     "-DPLUGIN=$<TARGET_FILE:clang_plugin_${_ver}_opt_customsroa>" "-DCASE=${_case}"
                     "-DWORK=${CMAKE_BINARY_DIR}/field_split_tests/clang${_ver}/${_case_name}"
                     -P "${CMAKE_SOURCE_DIR}/panda_regressions/clang_plugins/run_ir_case.cmake")
