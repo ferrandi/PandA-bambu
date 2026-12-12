@@ -323,7 +323,15 @@ time over_time;
 // Ramulator runs in physical time, so convert sampled edges back to that scale.
 function automatic time result_time();
   if(RAMULATOR_PERIOD_PS &gt; 0)
-    return 2 * time&apos;($realtime / (RAMULATOR_PERIOD_PS * 1ps));
+  begin
+`ifdef VERILATOR
+    // This module declares a 1 ps time unit under Verilator.
+    return 2 * time&apos;($realtime / RAMULATOR_PERIOD_PS);
+`else
+    // The generated testbench uses a 1 ns time unit.
+    return 2 * time&apos;(($realtime * 1000.0) / RAMULATOR_PERIOD_PS);
+`endif
+  end
   return $time;
 endfunction
 
