@@ -1,5 +1,6 @@
 ; Author: Fabrizio Ferrandi <fabrizio.ferrandi@polimi.it>
-; Remarks of StaticFieldSplitPass (-panda-transform-remarks) on what only typed pointers tell apart (LLVM 13 to 15).
+; Remarks of StaticFieldSplitPass (-panda-transform-remarks) on what only typed pointers tell apart (LLVM 13 to 16,
+; LLVM 16 with -opaque-pointers=0).
 ; The output IR is the one of the same case without remarks, in field_split/keep_typed_only.ll.
 
 ; CASE: remark_byte_walk_typed
