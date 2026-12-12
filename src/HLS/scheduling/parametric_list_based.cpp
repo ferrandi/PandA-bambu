@@ -714,6 +714,7 @@ bool parametric_list_based::compute_minmaxII(
          }
       }
    }
+   const auto minIIBC = minII;
    double resMII = 1.0;
    for(auto fu : ResourceContrainUse)
    {
@@ -844,6 +845,8 @@ bool parametric_list_based::compute_minmaxII(
    }
    ssspSolver.init();
    double recMII = 1.0;
+   /// the variables of the recurrence that gives recMII, for the explanation of a refusal
+   std::pair<unsigned, unsigned> recMII_edge(0, 0);
    auto setupDelay = HLS->allocation_information->get_setup_hold_time();
    for(const auto& back_edge : feedbacks)
    {
@@ -856,7 +859,12 @@ bool parametric_list_based::compute_minmaxII(
          if(del >= 0)
          {
             auto localDelay = del + op_timing.at(dest) + setupDelay;
-            recMII = std::max(recMII, round(localDelay / clock_cycle));
+            const auto destMII = round(localDelay / clock_cycle);
+            if(destMII > recMII)
+            {
+               recMII_edge = {start, dest};
+            }
+            recMII = std::max(recMII, destMII);
          }
       }
    }
@@ -875,6 +883,44 @@ bool parametric_list_based::compute_minmaxII(
       INDENT_OUT_MEX(OUTPUT_LEVEL_MINIMUM, output_level,
                      "---  Loop pipelining not interesting for loop (BB" + STR(bb_index) + ")");
       INDENT_OUT_MEX(OUTPUT_LEVEL_MINIMUM, output_level, "---    Estimated maxII=" + STR(maxII));
+      if(output_level >= OUTPUT_LEVEL_VERY_PEDANTIC)
+      {
+         /// what bounds minII, so that the code can be rewritten
+         std::string bound;
+         if(recMII >= resMII && static_cast<unsigned>(recMII) >= minIIBC && recMII > 1.0)
+         {
+            std::string carried;
+            for(const auto& op_var : operation_to_varindex)
+            {
+               if(op_var.second == recMII_edge.first)
+               {
+                  const auto& op_info = flow_graph.CGetNodeInfo(op_var.first);
+                  carried = " (" + op_info.vertex_name + ", " + op_info.GetOperation() + ")";
+               }
+            }
+            bound = "a recurrence: a value carried from one iteration to the next" + carried + " takes recMII=" +
+                    STR(recMII) +
+                    " cycles to compute; shorten that computation, or split it (several partial accumulators, "
+                    "for example)";
+         }
+         else if(resMII >= recMII && static_cast<unsigned>(resMII) >= minIIBC && resMII > 1.0)
+         {
+            bound = "the resources: resMII=" + STR(resMII) +
+                    " (see Res= above); more units of the resource or fewer operations on it in the loop body";
+         }
+         else
+         {
+            bound = "the multi-cycle operations of the loop body, minimum II=" + STR(minIIBC);
+         }
+         INDENT_OUT_MEX(OUTPUT_LEVEL_VERY_PEDANTIC, output_level,
+                        "---    Loop (BB" + STR(bb_index) + ") not pipelined: " +
+                            (maxII <= 1 ? std::string("one iteration already takes a single cycle, so a pipeline "
+                                                      "cannot start iterations more often") :
+                                          "its minimum initiation interval minII=" + STR(minII) +
+                                              " is not below maxII=" + STR(maxII) +
+                                              ", the cycles of one iteration scheduled alone. minII comes from " +
+                                              bound));
+      }
       return false;
    }
    for(auto& op : Operations)
@@ -2601,6 +2647,19 @@ DesignFlowStep_Status parametric_list_based::InternalExec()
    {
       for(const auto& loop : FB->getLoops()->getList())
       {
+         if(loop->getLoopId() != 0 && !loop->isPipelinable() && output_level >= OUTPUT_LEVEL_VERY_PEDANTIC)
+         {
+            /// only the innermost loops made of a single basic block are pipelined
+            const auto header_bb = bbg.CGetNodeInfo(loop->getHeader()).block->number;
+            INDENT_OUT_MEX(OUTPUT_LEVEL_VERY_PEDANTIC, output_level,
+                           "---  Loop (BB" + STR(header_bb) + ") not considered for loop pipelining: " +
+                               (loop->isInnermost() ?
+                                    "its body has " + STR(loop->numBlocks()) +
+                                        " basic blocks, the conditional code could not be merged into one; "
+                                        "a body without branches, or with branches that can be predicated, is one "
+                                        "block" :
+                                    std::string("it contains other loops; unroll them fully to pipeline it")));
+         }
          if(loop->isPipelinable())
          {
             if(parameters->IsParameter("LP-BB-list"))
