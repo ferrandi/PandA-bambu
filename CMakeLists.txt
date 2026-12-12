@@ -570,6 +570,19 @@ foreach(_ver RANGE 4 30)
    endif()
 endforeach()
 
+# The ASTAnalyzer plugin warns about pointer arithmetic over a record through a converted pointer (((int *)&s)[i]),
+# undefined behavior that the CSROA plugin assumes absent: checked on C and C++ with every LLVM version.
+foreach(_ver RANGE 4 30)
+   if(BUILD_TESTING AND TARGET clang_plugin_${_ver}_ast AND PANDA_CLANG${_ver}_EXE)
+      add_test(NAME record_walk_warning_clang${_ver}
+         COMMAND "${Python3_EXECUTABLE}"
+                 "${CMAKE_SOURCE_DIR}/panda_regressions/clang_plugins/record_walk/test_record_walk_warning.py"
+                 --clang "${PANDA_CLANG${_ver}_EXE}" --plugin "$<TARGET_FILE:clang_plugin_${_ver}_ast>")
+      set_tests_properties(record_walk_warning_clang${_ver} PROPERTIES
+         LABELS "frontend;record_walk;clang-${_ver}" TIMEOUT 60)
+   endif()
+endforeach()
+
 # DFConstArgPass run alone on small IR cases, one test per case and LLVM version (the pass needs LLVM >= 13).
 file(GLOB _dfconstarg_cases CONFIGURE_DEPENDS "${CMAKE_SOURCE_DIR}/panda_regressions/clang_plugins/dfconstarg/*.ll")
 foreach(_ver RANGE 13 30)
@@ -626,6 +639,31 @@ foreach(_ver RANGE 13 30)
                     -P "${CMAKE_SOURCE_DIR}/panda_regressions/clang_plugins/run_ir_case.cmake")
          set_tests_properties(static_state_${_case_name}_clang${_ver} PROPERTIES
             LABELS "frontend;static_state;clang-${_ver}" TIMEOUT 60)
+      endforeach()
+   endif()
+endforeach()
+
+# StaticFieldSplitPass on small IR cases, with the same runner. The *_typed.ll cases use typed pointers, as bambu
+# asks of clang up to 16 (LLVM 13 to 16 read them); the others use opaque pointers (LLVM >= 16).
+file(GLOB _field_split_cases CONFIGURE_DEPENDS "${CMAKE_SOURCE_DIR}/panda_regressions/clang_plugins/field_split/*.ll")
+foreach(_ver RANGE 13 30)
+   if(BUILD_TESTING AND TARGET clang_plugin_${_ver}_opt_customsroa AND PANDA_CLANG${_ver}_LLVMOPT)
+      foreach(_case IN LISTS _field_split_cases)
+         get_filename_component(_case_name "${_case}" NAME_WE)
+         if(_case_name MATCHES "_typed$")
+            if(_ver GREATER 16)
+               continue()
+            endif()
+         elseif(_ver LESS 16)
+            continue()
+         endif()
+         add_test(NAME field_split_${_case_name}_clang${_ver}
+            COMMAND "${CMAKE_COMMAND}" "-DOPT=${PANDA_CLANG${_ver}_LLVMOPT}"
+                    "-DPLUGIN=$<TARGET_FILE:clang_plugin_${_ver}_opt_customsroa>" "-DCASE=${_case}"
+                    "-DWORK=${CMAKE_BINARY_DIR}/field_split_tests/clang${_ver}/${_case_name}"
+                    -P "${CMAKE_SOURCE_DIR}/panda_regressions/clang_plugins/run_ir_case.cmake")
+         set_tests_properties(field_split_${_case_name}_clang${_ver} PROPERTIES
+            LABELS "frontend;field_split;clang-${_ver}" TIMEOUT 60)
       endforeach()
    endif()
 endforeach()

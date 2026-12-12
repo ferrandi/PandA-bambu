@@ -713,6 +713,11 @@ void CompilerWrapper::CompileFile(std::string& input_filename, const std::string
       {
          append_arg("-panda-csroa-partial-module");
       }
+      // LLVM IR given as input: nothing says that its indices stay in their arrays, as C and C++ require.
+      if((cm & CM_COMPILER_OPT) && isCurrentOrNewer(compiler_target, CompilerWrapper_CompilerTarget::CT_I386_CLANG13))
+      {
+         append_arg("-panda-static-field-split-ir-bounds");
+      }
       load_and_run_plugin(COMPILER_CUSTOMSROA_PLUGIN);
    }
    if(cm & CM_OPT_EXPANDMEMOPS)
@@ -825,6 +830,20 @@ void CompilerWrapper::CompileFile(std::string& input_filename, const std::string
       if(output_level >= OUTPUT_LEVEL_VERBOSE)
       {
          CopyStdout(compiler_output_filename);
+      }
+      else
+      {
+         // The undefined behavior the compiler plugins assume absent is reported at every verbosity: the warning of
+         // the ASTAnalyzer plugin about pointer arithmetic over a record through a converted pointer.
+         std::ifstream compiler_output(compiler_output_filename);
+         std::string line;
+         while(std::getline(compiler_output, line))
+         {
+            if(line.find(": warning: pointer arithmetic on '") != std::string::npos)
+            {
+               THROW_WARNING(line);
+            }
+         }
       }
    }
    input_filename = real_filename;
