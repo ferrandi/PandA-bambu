@@ -149,6 +149,21 @@ int PandaSystem(const ParameterConstRef& Param, const std::string& system_comman
                 const std::filesystem::path& output = "");
 
 /**
+ * Return true if PandaSystem copies the output of the command to the console while it runs, besides saving it: at
+ * verbosity OUTPUT_LEVEL_PEDANTIC or higher, when the record_output tool is available
+ * @param Param is the set of input parameters
+ */
+bool PandaSystemCopiesOutput(const ParameterConstRef& Param);
+
+/**
+ * Copy to the standard output the output file of a command run by PandaSystem, unless PandaSystem already copied it
+ * to the console while the command ran
+ * @param Param is the set of input parameters
+ * @param filename is the output file given to PandaSystem
+ */
+void CopyCommandOutput(const ParameterConstRef& Param, const std::string& filename);
+
+/**
  * Return true if wstatus corresponds to an error
  * @param wstatus is the return value of PandaSystem
  * @return true if wstatus corresponds to an error

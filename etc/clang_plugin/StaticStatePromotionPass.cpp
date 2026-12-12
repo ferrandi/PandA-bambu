@@ -30,6 +30,8 @@
 #if LLVM_VERSION_MAJOR >= 13
 #include "plugin_includes.hpp"
 
+#include "TransformRemarks.hpp"
+
 #include "llvm/ADT/MapVector.h"
 #include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/SmallVector.h"
@@ -46,6 +48,7 @@
 #include "llvm/Transforms/Utils/SSAUpdater.h"
 
 #include <algorithm>
+#include <string>
 #include <vector>
 
 using namespace llvm;
@@ -65,24 +68,52 @@ namespace
       std::vector<Instruction*> accesses;
    };
 
+   /// Why a static or a loop was not promoted, for the remarks: a sentence and the instruction it is about.
+   struct Rejection
+   {
+      std::string why;
+      const Instruction* at = nullptr;
+
+      /// Records the first reason (the one that decided) and returns false.
+      bool fail(const Twine& reason, const User* where = nullptr)
+      {
+         if(why.empty())
+         {
+            why = reason.str();
+            at = dyn_cast_or_null<Instruction>(where);
+         }
+         return false;
+      }
+   };
+
+   std::string typeName(const Type* T)
+   {
+      std::string name;
+      raw_string_ostream os(name);
+      T->print(os);
+      return os.str();
+   }
+
    /// Collects the loads and stores of F that access G at offset 0, directly or through zero-offset GEPs and
    /// bitcasts (the singleton wrappers of the banks of a partitioned array, the casts of typed pointers). False when
    /// another user can take its address or when an access is of another type, volatile or atomic.
-   bool collectAccesses(Value& V, Function& F, StaticAccesses& info)
+   bool collectAccesses(Value& V, Function& F, StaticAccesses& info, Rejection& rejection)
    {
       for(auto& U : V.uses())
       {
          const auto user = U.getUser();
          if(const auto I = dyn_cast<Instruction>(user); I && I->getFunction() != &F)
          {
-            return false;
+            return rejection.fail("it is also accessed in function '" +
+                                  transform_remarks::functionName(*I->getFunction()) +
+                                  "'; only a static used by a single function is carried in a register");
          }
          Type* type = nullptr;
          if(const auto LI = dyn_cast<LoadInst>(user))
          {
             if(!LI->isSimple())
             {
-               return false;
+               return rejection.fail("it has a volatile or atomic load", LI);
             }
             type = LI->getType();
             info.accesses.push_back(LI);
@@ -91,14 +122,24 @@ namespace
          {
             if(!SI->isSimple() || U.getOperandNo() != SI->getPointerOperandIndex())
             {
-               return false;
+               return rejection.fail(transform_remarks::describeEscape(*SI, &V), SI);
             }
             type = SI->getValueOperand()->getType();
             info.accesses.push_back(SI);
          }
          else if(const auto GEP = dyn_cast<GEPOperator>(user))
          {
-            if(GEP->getPointerOperand() != &V || !GEP->hasAllZeroIndices() || !collectAccesses(*GEP, F, info))
+            if(GEP->getPointerOperand() != &V)
+            {
+               return rejection.fail(transform_remarks::describeEscape(*user, &V), user);
+            }
+            if(!GEP->hasAllZeroIndices())
+            {
+               return rejection.fail("it is accessed at an offset, as an element of an array or a field of a record: "
+                                     "only a static accessed as one scalar value is carried in a register",
+                                     user);
+            }
+            if(!collectAccesses(*GEP, F, info, rejection))
             {
                return false;
             }
@@ -106,7 +147,7 @@ namespace
          }
          else if(isa<BitCastOperator>(user))
          {
-            if(!collectAccesses(*user, F, info))
+            if(!collectAccesses(*user, F, info, rejection))
             {
                return false;
             }
@@ -114,36 +155,60 @@ namespace
          }
          else
          {
-            return false;
+            return rejection.fail(transform_remarks::describeEscape(*user, &V), user);
          }
          if(info.type && info.type != type)
          {
-            return false;
+            return rejection.fail("it is accessed both as " + typeName(info.type) + " and as " + typeName(type), user);
          }
          info.type = type;
       }
       return true;
    }
 
+   bool collectAccesses(Value& V, Function& F, StaticAccesses& info)
+   {
+      Rejection ignored;
+      return collectAccesses(V, F, info, ignored);
+   }
+
    /// The accesses of G when it is an internal static of F whose address is never taken, accessed at offset 0 as one
    /// integer, floating point or pointer value. The value may be smaller than the object: the padding of an
    /// [1 x {i18}] bank read as i18, or a wider static read as a narrower type. The bytes past it are never
    /// accessed, since no other access and no pointer reach them.
-   bool collectStatic(GlobalVariable& G, Function& F, StaticAccesses& info)
+   bool collectStatic(GlobalVariable& G, Function& F, StaticAccesses& info, Rejection& rejection)
    {
       info = StaticAccesses();
       G.removeDeadConstantUsers();
-      if(!collectAccesses(G, F, info) || !info.type)
+      if(!collectAccesses(G, F, info, rejection) || !info.type)
       {
          return false;
       }
       const auto T = info.type;
       if(!T->isIntegerTy() && !T->isFloatingPointTy() && !T->isPointerTy())
       {
-         return false;
+         return rejection.fail("it is accessed as " + typeName(T) +
+                               ", not as an integer, floating point or pointer value");
       }
       const auto& DL = F.getParent()->getDataLayout();
-      return G.getValueType()->isSized() && DL.getTypeStoreSize(T) <= DL.getTypeStoreSize(G.getValueType());
+      if(!(G.getValueType()->isSized() && DL.getTypeStoreSize(T) <= DL.getTypeStoreSize(G.getValueType())))
+      {
+         return rejection.fail("it is accessed as " + typeName(T) + ", larger than the object");
+      }
+      return true;
+   }
+
+   bool collectStatic(GlobalVariable& G, Function& F, StaticAccesses& info)
+   {
+      Rejection ignored;
+      return collectStatic(G, F, info, ignored);
+   }
+
+   /// The globals collectCandidates considers.
+   bool mayBeCandidate(const GlobalVariable& G)
+   {
+      return G.hasLocalLinkage() && !G.isConstant() && !G.isThreadLocal() && !G.isExternallyInitialized() &&
+             !G.hasSection();
    }
 
    /// The internal statics of F that can be kept in registers, in the order of the module.
@@ -152,8 +217,7 @@ namespace
       MapVector<GlobalVariable*, StaticAccesses> candidates;
       for(auto& G : F.getParent()->globals())
       {
-         if(!G.hasLocalLinkage() || G.isConstant() || G.isThreadLocal() || G.isExternallyInitialized() ||
-            G.hasSection())
+         if(!mayBeCandidate(G))
          {
             continue;
          }
@@ -242,47 +306,70 @@ namespace
    /// A call that cannot touch a global whose address is never taken: no memory, or only the memory of its pointer
    /// arguments or memory not visible to the module. It must not unwind either, or the loop would be left without
    /// the write-back of the statics, nor synchronize with another thread.
-   bool callCannotReachStatics(const CallBase& CB, bool one_instance)
+   std::string calleeName(const CallBase& CB)
+   {
+      const auto callee = CB.getCalledFunction();
+      return callee ? "'" + transform_remarks::functionName(*callee) + "'" :
+                      std::string("a function through a pointer");
+   }
+
+   bool callCannotReachStatics(const CallBase& CB, bool one_instance, Rejection& rejection)
    {
       // The array partitioning requests of the locals of the loop body: markers that CSROA removes, never executed.
       if(const auto callee = CB.getCalledFunction(); callee && callee->getName() == "__bambu_csroa_partition__")
       {
          return true;
       }
+      static const char* hint = "; inline the call or move it out of the loop";
       if(!CB.doesNotThrow())
       {
-         return false;
+         return rejection.fail("the loop calls " + calleeName(CB) +
+                                   ", which may throw an exception and leave the loop without storing the static" +
+                                   hint,
+                               &CB);
       }
       if(CB.isInlineAsm())
       {
-         return CB.doesNotAccessMemory();
+         return CB.doesNotAccessMemory() ||
+                rejection.fail("the loop contains inline assembly that may access memory", &CB);
       }
       if(!callCannotSynchronize(CB, one_instance))
       {
-         return false;
+         if(bambu_ac_channel_primitives::classifyFunction(CB.getCalledFunction()) !=
+            bambu_ac_channel_primitives::Op::None)
+         {
+            return rejection.fail("the loop accesses a channel (" + calleeName(CB) +
+                                      "), and the function may run as more than one instance (it has several call "
+                                      "sites, or its address is taken), which may synchronize through the channel",
+                                  &CB);
+         }
+         return rejection.fail("the loop calls " + calleeName(CB) +
+                                   ", which is not known to never synchronize with another thread (nosync)" + hint,
+                               &CB);
       }
       return CB.doesNotAccessMemory() || CB.onlyAccessesArgMemory() || CB.onlyAccessesInaccessibleMemory() ||
-             CB.onlyAccessesInaccessibleMemOrArgMem();
+             CB.onlyAccessesInaccessibleMemOrArgMem() ||
+             rejection.fail("the loop calls " + calleeName(CB) + ", which may access the static" + hint, &CB);
    }
 
    /// A loop, with the loops nested in it, across which a static can be carried in registers.
-   bool isPromotableLoop(const Loop& L, bool one_instance)
+   bool isPromotableLoop(const Loop& L, bool one_instance, Rejection& rejection)
    {
       if(!L.getLoopPreheader() || !L.hasDedicatedExits())
       {
-         return false;
+         return rejection.fail("the control flow of the loop has no single entry block or no dedicated exit blocks");
       }
       SmallVector<BasicBlock*, 4> exits;
       L.getUniqueExitBlocks(exits);
       if(exits.empty())
       {
-         return false;
+         return rejection.fail("the loop never exits, so there is no place to store the static back");
       }
       for(const auto BB : exits)
       {
          if(BB->isEHPad())
          {
-            return false;
+            return rejection.fail("the loop exits through an exception handler", BB->getFirstNonPHI());
          }
       }
       for(const auto BB : L.blocks())
@@ -294,11 +381,13 @@ namespace
             // store must not store.
             if(I.isAtomic())
             {
-               return false;
+               return rejection.fail("the loop contains an atomic access or a fence, which synchronizes with "
+                                     "another thread",
+                                     &I);
             }
             if(const auto CB = dyn_cast<CallBase>(&I))
             {
-               if(!callCannotReachStatics(*CB, one_instance))
+               if(!callCannotReachStatics(*CB, one_instance, rejection))
                {
                   return false;
                }
@@ -306,6 +395,119 @@ namespace
          }
       }
       return true;
+   }
+
+   bool isPromotableLoop(const Loop& L, bool one_instance)
+   {
+      Rejection ignored;
+      return isPromotableLoop(L, one_instance, ignored);
+   }
+
+   /// The outermost loops of each nest that qualify (see run).
+   SmallVector<Loop*, 8> promotableNests(LoopInfo& LI, bool one_instance)
+   {
+      SmallVector<Loop*, 8> worklist(LI.begin(), LI.end());
+      SmallVector<Loop*, 8> nests;
+      while(!worklist.empty())
+      {
+         const auto L = worklist.pop_back_val();
+         if(isPromotableLoop(*L, one_instance))
+         {
+            nests.push_back(L);
+         }
+         else
+         {
+            worklist.append(L->begin(), L->end());
+         }
+      }
+      return nests;
+   }
+
+   /// The stores of F to G inside a loop, whatever the address computation that leads to them.
+   SmallVector<const StoreInst*, 4> storesInLoops(const Value& V, const Function& F, const LoopInfo& LI)
+   {
+      SmallVector<const StoreInst*, 4> stores;
+      for(const auto& U : V.uses())
+      {
+         const auto user = U.getUser();
+         if(const auto SI = dyn_cast<StoreInst>(user))
+         {
+            if(U.getOperandNo() == SI->getPointerOperandIndex() && SI->getFunction() == &F &&
+               LI.getLoopFor(SI->getParent()))
+            {
+               stores.push_back(SI);
+            }
+         }
+         else if(isa<GEPOperator>(user) || isa<BitCastOperator>(user))
+         {
+            stores.append(storesInLoops(*user, F, LI));
+         }
+      }
+      return stores;
+   }
+
+   /// The remarks about the statics of F written in a loop that stay in memory: why the static does not qualify, or
+   /// why no loop around the store does. The same checks as the promotion, which they do not change.
+   void remarkMissedPromotions(Function& F, LoopInfo& LI, const MapVector<GlobalVariable*, StaticAccesses>& candidates,
+                               bool one_instance)
+   {
+      if(LI.empty())
+      {
+         return;
+      }
+      static const char* pass = "static-state-promotion";
+      const auto nests = promotableNests(LI, one_instance);
+      for(auto& G : F.getParent()->globals())
+      {
+         if(!mayBeCandidate(G))
+         {
+            continue;
+         }
+         const auto stores = storesInLoops(G, F, LI);
+         if(stores.empty())
+         {
+            continue;
+         }
+         const auto name = transform_remarks::objectName(G);
+         if(!candidates.count(&G))
+         {
+            StaticAccesses info;
+            Rejection rejection;
+            collectStatic(G, F, info, rejection);
+            if(!rejection.why.empty())
+            {
+               // The banks of a completely partitioned array are scalar statics.
+               const std::string hint =
+                   G.getValueType()->isArrayTy() && rejection.why.find("at an offset") != std::string::npos ?
+                       "; when its indices are constants once the loops are unrolled, partitioning it completely "
+                       "(#pragma HLS array_partition complete) makes each element a scalar" :
+                       "";
+               transform_remarks::emitForGlobal(
+                   pass, G, &F, rejection.at ? rejection.at : stores.front(),
+                   "static " + name + " is written in a loop and stays in memory: " + rejection.why + hint);
+            }
+            continue;
+         }
+         for(const auto SI : stores)
+         {
+            const auto L = LI.getLoopFor(SI->getParent());
+            bool covered = false;
+            for(auto outer = L; outer && !covered; outer = outer->getParentLoop())
+            {
+               covered = llvm::is_contained(nests, outer);
+            }
+            if(covered)
+            {
+               continue;
+            }
+            Rejection rejection;
+            isPromotableLoop(*L, one_instance, rejection);
+            transform_remarks::emitForLoop(pass, &F, *L,
+                                           "static " + name +
+                                               " stays in memory across the loop that writes it, at depth " +
+                                               std::to_string(L->getLoopDepth()) + ": " + rejection.why);
+         }
+      }
    }
 
    /// Rewrites the loads and stores of the loop on the values, then stores the value live at each exit, only when
@@ -434,6 +636,10 @@ PreservedAnalyses StaticStatePromotionPass::run(Function& F, FunctionAnalysisMan
       return PreservedAnalyses::all();
    }
    auto candidates = collectCandidates(F);
+   if(transform_remarks::enabled())
+   {
+      remarkMissedPromotions(F, AM.getResult<LoopAnalysis>(F), candidates, runsAsOneInstance(F, partial_module));
+   }
    if(candidates.empty())
    {
       return PreservedAnalyses::all();
@@ -445,20 +651,7 @@ PreservedAnalyses StaticStatePromotionPass::run(Function& F, FunctionAnalysisMan
    // The outermost loops of each nest that qualify: a static is loaded before the whole nest and stored back after it,
    // so no store is left between the loops of the nest (it would keep the nest from being flattened), and a static
    // accessed only in an inner loop is still carried across all the iterations of the nest.
-   SmallVector<Loop*, 8> worklist(LI.begin(), LI.end());
-   SmallVector<Loop*, 8> nests;
-   while(!worklist.empty())
-   {
-      const auto L = worklist.pop_back_val();
-      if(isPromotableLoop(*L, one_instance))
-      {
-         nests.push_back(L);
-      }
-      else
-      {
-         worklist.append(L->begin(), L->end());
-      }
-   }
+   const auto nests = promotableNests(LI, one_instance);
    for(const auto L : nests)
    {
       for(auto& [G, info] : candidates)

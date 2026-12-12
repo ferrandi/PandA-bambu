@@ -77,7 +77,7 @@ int ToolManager::execute_command(const std::string& _command_, const std::string
          /// Safe approach for release where assertions are disabled
          if(!log_file.empty())
          {
-            CopyStdout(log_file);
+            CopyCommandOutput(Param, log_file);
          }
          THROW_ERROR(error_message);
       }

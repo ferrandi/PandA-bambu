@@ -668,6 +668,39 @@ foreach(_ver RANGE 13 30)
    endif()
 endforeach()
 
+# The remark of the ASTAnalyzer plugin (-transform-remarks, passed by bambu at verbosity 4 or higher) on a loop of a
+# pipelined function that keeps its own unroll request: checked with every LLVM version, and absent without the option.
+foreach(_ver RANGE 4 30)
+   if(BUILD_TESTING AND TARGET clang_plugin_${_ver}_ast AND PANDA_CLANG${_ver}_EXE)
+      add_test(NAME transform_remarks_pipeline_unroll_clang${_ver}
+         COMMAND "${Python3_EXECUTABLE}"
+                 "${CMAKE_SOURCE_DIR}/panda_regressions/clang_plugins/transform_remarks/test_pipeline_unroll_remark.py"
+                 --clang "${PANDA_CLANG${_ver}_EXE}" --plugin "$<TARGET_FILE:clang_plugin_${_ver}_ast>")
+      set_tests_properties(transform_remarks_pipeline_unroll_clang${_ver} PROPERTIES
+         LABELS "frontend;transform_remarks;clang-${_ver}" TIMEOUT 60)
+   endif()
+endforeach()
+
+# The remarks of -panda-transform-remarks (bambu passes it at verbosity 4 or higher) about the transformations of the
+# customSROA plugin that were tried and not applied, with the same runner (EXPECT-STDERR directives). Opaque pointers:
+# LLVM >= 16.
+file(GLOB _transform_remarks_cases CONFIGURE_DEPENDS
+     "${CMAKE_SOURCE_DIR}/panda_regressions/clang_plugins/transform_remarks/*.ll")
+foreach(_ver RANGE 16 30)
+   if(BUILD_TESTING AND TARGET clang_plugin_${_ver}_opt_customsroa AND PANDA_CLANG${_ver}_LLVMOPT)
+      foreach(_case IN LISTS _transform_remarks_cases)
+         get_filename_component(_case_name "${_case}" NAME_WE)
+         add_test(NAME transform_remarks_${_case_name}_clang${_ver}
+            COMMAND "${CMAKE_COMMAND}" "-DOPT=${PANDA_CLANG${_ver}_LLVMOPT}"
+                    "-DPLUGIN=$<TARGET_FILE:clang_plugin_${_ver}_opt_customsroa>" "-DCASE=${_case}"
+                    "-DWORK=${CMAKE_BINARY_DIR}/transform_remarks_tests/clang${_ver}/${_case_name}"
+                    -P "${CMAKE_SOURCE_DIR}/panda_regressions/clang_plugins/run_ir_case.cmake")
+         set_tests_properties(transform_remarks_${_case_name}_clang${_ver} PROPERTIES
+            LABELS "frontend;transform_remarks;clang-${_ver}" TIMEOUT 60)
+      endforeach()
+   endif()
+endforeach()
+
 if(BUILD_TESTING AND TARGET clang_plugin_16_opt_openmp AND PANDA_CLANG16_EXE AND PANDA_CLANG16_CLANGPP
    AND PANDA_CLANG16_LLVMLINK AND PANDA_CLANG16_LLVMOPT)
    add_test(NAME openmp_reduction_16
