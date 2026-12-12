@@ -1,4 +1,7 @@
 ; Author: Fabrizio Ferrandi <fabrizio.ferrandi@polimi.it>
+; StaticFieldSplitPass with typed pointers, as bambu has clang up to 16 emit them: the globals it splits.
+
+; CASE: split_circular_buffer_typed
 ; The bank of split_circular_buffer.ll with typed pointers, as bambu has clang up to 16 emit it: the head index
 ; through a constant GEP, the data through a GEP and a bitcast of the element to its value (LLVM 16 reads the file
 ; as opaque pointers, where the bitcast is a no-op cast).
