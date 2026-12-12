@@ -357,3 +357,128 @@ loop:
 exit:
   ret void
 }
+
+; CASE: keep_two_instances
+; worker waits for a token on a channel before it increments a static counter, and passes the token on. top calls it
+; twice: the two calls may be two processes of a dataflow region, running at the same time on the same static and
+; ordered by the token. Promoting the static would load it in both before the wait, and one increment would be lost:
+; with two call sites the channel seams may synchronize, and the static stays in memory.
+; PASSES: function(staticStatePromotion),verify
+; EXPECT: %v = load i32, ptr @cnt
+; EXPECT: store i32 %n, ptr @cnt
+; EXPECT-NOT: cnt.promoted
+@cnt = internal global i32 0, align 4
+
+declare i32 @_ZN10ac_channelIiE20_read_bambu_internalIiEEKT_v(ptr) #0
+declare void @_ZN10ac_channelIiE21_write_bambu_internalIiEEbT_(ptr, i32) #0
+
+define internal void @worker(ptr %tok_in, ptr %tok_out) nounwind {
+entry:
+  br label %loop
+
+loop:
+  %i = phi i32 [ 0, %entry ], [ %i.next, %loop ]
+  %t = call i32 @_ZN10ac_channelIiE20_read_bambu_internalIiEEKT_v(ptr %tok_in)
+  %v = load i32, ptr @cnt, align 4
+  %n = add i32 %v, 1
+  store i32 %n, ptr @cnt, align 4
+  call void @_ZN10ac_channelIiE21_write_bambu_internalIiEEbT_(ptr %tok_out, i32 %n)
+  %i.next = add i32 %i, 1
+  %d = icmp eq i32 %i.next, 4
+  br i1 %d, label %exit, label %loop
+
+exit:
+  ret void
+}
+
+define void @top(ptr %a, ptr %b, ptr %c) nounwind {
+  call void @worker(ptr %a, ptr %b)
+  call void @worker(ptr %b, ptr %c)
+  ret void
+}
+
+attributes #0 = { nounwind memory(argmem: readwrite) }
+
+; CASE: keep_caller_two_instances
+; keep_two_instances.ll with one call site of worker, in mid, which top calls twice: two instances of mid, so of
+; worker, may run at the same time, and the static stays in memory.
+; PASSES: function(staticStatePromotion),verify
+; EXPECT: %v = load i32, ptr @cnt
+; EXPECT: store i32 %n, ptr @cnt
+; EXPECT-NOT: cnt.promoted
+@cnt = internal global i32 0, align 4
+
+declare i32 @_ZN10ac_channelIiE20_read_bambu_internalIiEEKT_v(ptr) #0
+declare void @_ZN10ac_channelIiE21_write_bambu_internalIiEEbT_(ptr, i32) #0
+
+define internal void @worker(ptr %tok_in, ptr %tok_out) nounwind {
+entry:
+  br label %loop
+
+loop:
+  %i = phi i32 [ 0, %entry ], [ %i.next, %loop ]
+  %t = call i32 @_ZN10ac_channelIiE20_read_bambu_internalIiEEKT_v(ptr %tok_in)
+  %v = load i32, ptr @cnt, align 4
+  %n = add i32 %v, 1
+  store i32 %n, ptr @cnt, align 4
+  call void @_ZN10ac_channelIiE21_write_bambu_internalIiEEbT_(ptr %tok_out, i32 %n)
+  %i.next = add i32 %i, 1
+  %d = icmp eq i32 %i.next, 4
+  br i1 %d, label %exit, label %loop
+
+exit:
+  ret void
+}
+
+define internal void @mid(ptr %a, ptr %b) nounwind {
+  call void @worker(ptr %a, ptr %b)
+  ret void
+}
+
+define void @top(ptr %a, ptr %b, ptr %c) nounwind {
+  call void @mid(ptr %a, ptr %b)
+  call void @mid(ptr %b, ptr %c)
+  ret void
+}
+
+attributes #0 = { nounwind memory(argmem: readwrite) }
+
+; CASE: keep_function_pointer
+; keep_two_instances.ll with one call of worker, but its address stored in a global: worker may also run, through the
+; pointer, on another thread, and the static stays in memory.
+; PASSES: function(staticStatePromotion),verify
+; EXPECT: %v = load i32, ptr @cnt
+; EXPECT: store i32 %n, ptr @cnt
+; EXPECT-NOT: cnt.promoted
+@cnt = internal global i32 0, align 4
+
+declare i32 @_ZN10ac_channelIiE20_read_bambu_internalIiEEKT_v(ptr) #0
+declare void @_ZN10ac_channelIiE21_write_bambu_internalIiEEbT_(ptr, i32) #0
+
+define internal void @worker(ptr %tok_in, ptr %tok_out) nounwind {
+entry:
+  br label %loop
+
+loop:
+  %i = phi i32 [ 0, %entry ], [ %i.next, %loop ]
+  %t = call i32 @_ZN10ac_channelIiE20_read_bambu_internalIiEEKT_v(ptr %tok_in)
+  %v = load i32, ptr @cnt, align 4
+  %n = add i32 %v, 1
+  store i32 %n, ptr @cnt, align 4
+  call void @_ZN10ac_channelIiE21_write_bambu_internalIiEEbT_(ptr %tok_out, i32 %n)
+  %i.next = add i32 %i, 1
+  %d = icmp eq i32 %i.next, 4
+  br i1 %d, label %exit, label %loop
+
+exit:
+  ret void
+}
+
+@fp = global ptr @worker
+
+define void @top(ptr %a, ptr %b) nounwind {
+  call void @worker(ptr %a, ptr %b)
+  ret void
+}
+
+attributes #0 = { nounwind memory(argmem: readwrite) }

@@ -45,6 +45,7 @@
 #include "llvm/Support/raw_ostream.h"
 #include "llvm/Transforms/Utils/SSAUpdater.h"
 
+#include <algorithm>
 #include <vector>
 
 using namespace llvm;
@@ -165,12 +166,62 @@ namespace
       return candidates;
    }
 
+   /// True when a user of a function only lists it in LLVM's bookkeeping globals (llvm.used, llvm.compiler.used,
+   /// llvm.global.annotations), which call nothing.
+   bool onlyInLLVMBookkeeping(const User* user)
+   {
+      if(const auto GV = dyn_cast<GlobalVariable>(user))
+      {
+         return GV->getName().substr(0, 5) == "llvm.";
+      }
+      if(!isa<Constant>(user) || isa<GlobalValue>(user) || user->user_empty())
+      {
+         return false;
+      }
+      return std::all_of(user->user_begin(), user->user_end(), [](const User* U) { return onlyInLLVMBookkeeping(U); });
+   }
+
+   /// True when at most one invocation of F can run at a time, so that F has its statics to itself: F has no caller in
+   /// the module (the top function, which the hardware runs one invocation at a time; in a module linked with others
+   /// afterwards, only when no other file can call it), or one call site, in a function that is itself so, and its
+   /// address is never taken. Two call sites may be two processes of a dataflow region running at the same time, and a
+   /// function whose address is taken may run on another thread.
+   bool runsAsOneInstance(const Function& F, bool partial_module)
+   {
+      SmallPtrSet<const Function*, 8> visited;
+      for(auto fn = &F; visited.insert(fn).second;)
+      {
+         const CallBase* site = nullptr;
+         for(const auto& U : fn->uses())
+         {
+            if(onlyInLLVMBookkeeping(U.getUser()))
+            {
+               continue;
+            }
+            const auto CB = dyn_cast<CallBase>(U.getUser());
+            if(!CB || !CB->isCallee(&U) || site)
+            {
+               return false;
+            }
+            site = CB;
+         }
+         if(!site)
+         {
+            return !partial_module || fn->hasLocalLinkage();
+         }
+         fn = site->getFunction();
+      }
+      // A recursive call.
+      return false;
+   }
+
    /// A call that cannot let another thread see the statics between two accesses of the loop. A lock only touches
    /// its argument (memory(argmem: readwrite)), whether it is a function of the module or a declaration, so the call
    /// must be known not to synchronize (nosync), or not access memory at all. The exceptions are the intrinsics that
-   /// only copy or mark memory, and the channel seams: the other end of a channel is another process, which cannot
-   /// access a static whose only users are in this function.
-   bool callCannotSynchronize(const CallBase& CB)
+   /// only copy or mark memory, and the channel seams when the function runs as one instance (one_instance): the
+   /// other end of a channel is then another process, which cannot access a static whose only users are in this
+   /// function. Two instances of the function, instead, share the static and may synchronize through a channel.
+   bool callCannotSynchronize(const CallBase& CB, bool one_instance)
    {
       if(CB.hasFnAttr(Attribute::NoSync) || CB.doesNotAccessMemory())
       {
@@ -180,14 +231,14 @@ namespace
       {
          return isa<MemIntrinsic>(II) || II->isLifetimeStartOrEnd() || isa<DbgInfoIntrinsic>(II);
       }
-      return bambu_ac_channel_primitives::classifyFunction(CB.getCalledFunction()) !=
-             bambu_ac_channel_primitives::Op::None;
+      return one_instance && bambu_ac_channel_primitives::classifyFunction(CB.getCalledFunction()) !=
+                                 bambu_ac_channel_primitives::Op::None;
    }
 
    /// A call that cannot touch a global whose address is never taken: no memory, or only the memory of its pointer
    /// arguments or memory not visible to the module. It must not unwind either, or the loop would be left without
    /// the write-back of the statics, nor synchronize with another thread.
-   bool callCannotReachStatics(const CallBase& CB)
+   bool callCannotReachStatics(const CallBase& CB, bool one_instance)
    {
       // The array partitioning requests of the locals of the loop body: markers that CSROA removes, never executed.
       if(const auto callee = CB.getCalledFunction(); callee && callee->getName() == "__bambu_csroa_partition__")
@@ -202,7 +253,7 @@ namespace
       {
          return CB.doesNotAccessMemory();
       }
-      if(!callCannotSynchronize(CB))
+      if(!callCannotSynchronize(CB, one_instance))
       {
          return false;
       }
@@ -210,7 +261,7 @@ namespace
              CB.onlyAccessesInaccessibleMemOrArgMem();
    }
 
-   bool isPromotableLoop(const Loop& L)
+   bool isPromotableLoop(const Loop& L, bool one_instance)
    {
       if(!L.isInnermost() || !L.getLoopPreheader() || !L.hasDedicatedExits())
       {
@@ -242,7 +293,7 @@ namespace
             }
             if(const auto CB = dyn_cast<CallBase>(&I))
             {
-               if(!callCannotReachStatics(*CB))
+               if(!callCannotReachStatics(*CB, one_instance))
                {
                   return false;
                }
@@ -384,11 +435,12 @@ PreservedAnalyses StaticStatePromotionPass::run(Function& F, FunctionAnalysisMan
       return PreservedAnalyses::all();
    }
    auto& LI = AM.getResult<LoopAnalysis>(F);
+   const auto one_instance = runsAsOneInstance(F, partial_module);
    bool changed = false;
    bool cfg_changed = false;
    for(const auto L : LI.getLoopsInPreorder())
    {
-      if(!isPromotableLoop(*L))
+      if(!isPromotableLoop(*L, one_instance))
       {
          continue;
       }
