@@ -1,12 +1,12 @@
 ; Author: Fabrizio Ferrandi <fabrizio.ferrandi@polimi.it>
-; The loop calls a function that may access any memory, and could reach the static through a callback into the
-; module: the static stays in memory.
+; The loop calls a function that does not unwind but may access any memory, and could reach the static through a
+; callback into the module: the static stays in memory.
 ; PASSES: function(staticStatePromotion),verify
 ; EXPECT: store i32 %x.next, ptr @x
 ; EXPECT-NOT: x.promoted
 @x = internal global i32 0, align 4
 
-declare void @g(i32)
+declare void @g(i32) nounwind
 
 define void @f() {
 entry:

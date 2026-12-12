@@ -1,8 +1,8 @@
 ; Author: Fabrizio Ferrandi <fabrizio.ferrandi@polimi.it>
 ; The window of a line buffer after CSROA: each cell of the partitioned static array is a bank of its own, the
 ; element wrapped in singleton types, accessed through zero-offset GEPs. At every iteration the window shifts
-; (w0 = w1, w1 = input). Both banks are carried in registers; the bank of another type of access (a partial access
-; of @half) stays in memory.
+; (w0 = w1, w1 = input). Both banks are carried in registers, and so is @half, a 32-bit static accessed only as its
+; first 16 bits.
 ; PASSES: function(staticStatePromotion),verify
 ; EXPECT: %w0.promoted = load i16, ptr @w0
 ; EXPECT: %w1.promoted = load i16, ptr @w1
@@ -10,7 +10,8 @@
 ; EXPECT: store i16 %w1, ptr @w0
 ; EXPECT-NOT: %a = load
 ; EXPECT-NOT: %b = load
-; EXPECT-NOT: half.promoted
+; EXPECT: %half.promoted = load i16, ptr @half
+; EXPECT-NOT: %h = load
 %struct.fx = type { i16 }
 
 @w0 = internal global [1 x %struct.fx] zeroinitializer, align 2
