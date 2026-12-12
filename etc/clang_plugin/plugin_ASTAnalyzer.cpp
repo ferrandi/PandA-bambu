@@ -2620,6 +2620,12 @@ class RecordWalkChecker : public RecursiveASTVisitor<RecordWalkChecker>
       {
          return nullptr;
       }
+      // A cast that only adds or drops qualifiers, (const struct S *)a, still points to records: an index moves over
+      // whole records, as on the original pointer.
+      if(_ctx.hasSameUnqualifiedType(element, from->getPointeeType()))
+      {
+         return nullptr;
+      }
       const auto RT = from->getPointeeType()->getAs<RecordType>();
       const auto RD = RT ? RT->getDecl()->getDefinition() : nullptr;
       if(!RD || std::distance(RD->field_begin(), RD->field_end()) < 2)

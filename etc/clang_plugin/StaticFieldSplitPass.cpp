@@ -358,12 +358,14 @@ namespace
 
       /// In LLVM IR a GEP only has to stay in the global, so a variable index may leave the array it indexes for
       /// whatever is around it. Unless the source language rules that out (StaticFieldSplitIRBounds off, the input is
-      /// C or C++), the index of an array that is not the whole global must be known to stay in it.
-      bool indexMayLeaveArray(const Position& Q) const
+      /// C or C++), the index of an array that is not the whole global must be known to stay in it. So must the index
+      /// of the whole global when the GEP is not inbounds: its offset wraps around the address space, and the split
+      /// changes the stride (2^29 elements of 8 bytes wrap to offset 0 on 32 bits, of 4 bytes they do not).
+      bool indexMayLeaveArray(const Position& Q, bool inbounds) const
       {
          const auto& step = Q.back();
-         return StaticFieldSplitIRBounds && !step.isStruct() && step.constantIndex() < 0 && Q.size() > 1 &&
-                !boundedIndex(step);
+         return StaticFieldSplitIRBounds && !step.isStruct() && step.constantIndex() < 0 &&
+                (Q.size() > 1 || !inbounds) && !boundedIndex(step);
       }
 
       /// True when an element of type T can end right before the array that the last step of Q enters: T is the type of
@@ -479,7 +481,7 @@ namespace
                return false;
             }
             Q.back().addends.push_back(*it);
-            if(!Q.back().inRange() || !indexStaysInArray(Q) || indexMayLeaveArray(Q))
+            if(!Q.back().inRange() || !indexStaysInArray(Q) || indexMayLeaveArray(Q, GEP.isInBounds()))
             {
                return false;
             }
@@ -501,7 +503,7 @@ namespace
             {
                const auto zero = isa<ConstantInt>(*it) && cast<ConstantInt>(*it)->isZero();
                Q.push_back(Step{AT, {*it}, !Q.empty() && Q.back().boundary && zero});
-               if(!Q.back().inRange() || !indexStaysInArray(Q) || indexMayLeaveArray(Q))
+               if(!Q.back().inRange() || !indexStaysInArray(Q) || indexMayLeaveArray(Q, GEP.isInBounds()))
                {
                   return false;
                }
