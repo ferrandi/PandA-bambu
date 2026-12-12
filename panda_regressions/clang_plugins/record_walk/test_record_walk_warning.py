@@ -1,0 +1,146 @@
+#!/usr/bin/env python3
+# Author: Fabrizio Ferrandi <fabrizio.ferrandi@polimi.it>
+"""Check the warning of the ASTAnalyzer plugin on pointer arithmetic over a record through a converted pointer.
+
+((int *)&s)[i] walks a record word by word: past its first member it is undefined behavior in C and C++, which
+bambu assumes absent (the CSROA plugin may split a static record into one object per field). LLVM IR cannot tell the
+walk from an index of the first field, so the plugin warns on the source. Every line marked WARN below must get the
+warning, once, and no other line: indexing a field, walking the bytes, reading the first member, index 0, a decayed
+field array and a record with one field are well defined.
+"""
+import argparse
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import tempfile
+
+C_SOURCE = r'''
+struct S { int a[4]; int b[4]; int n; };
+struct R { unsigned data[8]; unsigned head; unsigned sum; };
+struct One { int a[4]; };
+static struct S s;
+static struct R r;
+static struct One one;
+int walk(void)
+{
+   const int* w = (const int*)&s;
+   int sum = 0;
+   for(unsigned i = 0; i < sizeof(s) / sizeof(int); i++)
+      sum += w[i]; /* WARN */
+   return sum;
+}
+int direct(unsigned i)
+{
+   return ((int*)&s)[i]; /* WARN */
+}
+int bump(void)
+{
+   int* p = (int*)&s;
+   int t = 0;
+   for(int i = 0; i < 9; i++)
+      t += *p++; /* WARN */
+   return t;
+}
+int offset(unsigned i)
+{
+   int* p = (int*)&s;
+   return *(p + i); /* WARN */
+}
+int legit_field(unsigned k)
+{
+   return r.data[r.head] + s.a[k & 3];
+}
+int legit_bytes(unsigned i)
+{
+   return ((unsigned char*)&s)[i];
+}
+int legit_first(void)
+{
+   return *(int*)&s + ((int*)&s)[0];
+}
+int legit_decay(unsigned i)
+{
+   int* p = s.b;
+   return p[i];
+}
+int legit_one(unsigned i)
+{
+   return ((int*)&one)[i];
+}
+'''
+
+CXX_SOURCE = r'''
+struct S
+{
+   int a[4];
+   int b[4];
+   int n;
+};
+static S s;
+template <class T>
+T walk(unsigned n)
+{
+   auto w = reinterpret_cast<const T*>(&s);
+   T t = 0;
+   for(unsigned i = 0; i < n; i++)
+      t += w[i]; // WARN
+   return t;
+}
+int use(unsigned n)
+{
+   return walk<int>(n) + walk<char>(n);
+}
+int legit(unsigned i)
+{
+   return s.b[i & 3];
+}
+'''
+
+WARNING = re.compile(r':(\d+):\d+: warning: pointer arithmetic on ')
+
+
+def expected_lines(source):
+    return sorted(n for n, line in enumerate(source.split('\n'), 1) if 'WARN' in line)
+
+
+def check(clang, plugin, work, name, source, language):
+    path = work / name
+    path.write_text(source)
+    plugin_arg = ['-Xclang', '-plugin-arg-ASTAnalyzer', '-Xclang']
+    cmd = [clang, '-fplugin=' + str(plugin.resolve()), '-Xclang', '-add-plugin', '-Xclang', 'ASTAnalyzer']
+    cmd += plugin_arg + ['-action'] + plugin_arg + ['analyze'] + plugin_arg + ['-action'] + plugin_arg + ['optimize']
+    cmd += plugin_arg + ['-outputdir'] + plugin_arg + [str(work)]
+    cmd += language + ['-O0', '-S', '-emit-llvm', str(path), '-o', str(work / (name + '.ll'))]
+    # Python 3.5 (the CI container): no capture_output/text arguments.
+    result = subprocess.run(cmd, cwd=str(work), universal_newlines=True, stdout=subprocess.PIPE,
+                            stderr=subprocess.PIPE, env=dict(os.environ, TMPDIR=str(work)))
+    if result.returncode:
+        return ['{}: exit code {}\n{}\n{}'.format(name, result.returncode, ' '.join(cmd), result.stderr)]
+    found = sorted(int(m.group(1)) for m in WARNING.finditer(result.stderr))
+    expected = expected_lines(source)
+    if found != expected:
+        return ['{}: warnings on lines {}, expected {}\n{}'.format(name, found, expected, result.stderr)]
+    return []
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--clang', required=True)
+    parser.add_argument('--plugin', required=True, type=Path)
+    args = parser.parse_args()
+
+    with tempfile.TemporaryDirectory(prefix='record-walk-') as tmp:
+        work = Path(tmp)
+        failures = check(args.clang, args.plugin, work, 'record_walk.c', C_SOURCE, ['-x', 'c'])
+        failures += check(args.clang, args.plugin, work, 'record_walk.cpp', CXX_SOURCE, ['-x', 'c++', '-std=c++14'])
+    if failures:
+        print('\n'.join(failures))
+        return 1
+    print('record walk warning: passed')
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())

@@ -2589,6 +2589,137 @@ class ImplicitCopyCollector : public RecursiveASTVisitor<ImplicitCopyCollector>
    }
 };
 
+/// Warns about pointer arithmetic on a record through a pointer to a type larger than a byte: ((int*)&s)[i] walks the
+/// object word by word, which C and C++ leave undefined past the first member (only a character type may walk the
+/// bytes of an object). bambu assumes the code has no undefined behavior: the CSROA plugin may split a static record
+/// into one object per field, and such a walk would then read past the field it starts in. LLVM IR cannot tell the
+/// walk from an index of the first field, so the warning is given on the source.
+class RecordWalkChecker : public RecursiveASTVisitor<RecordWalkChecker>
+{
+   ASTContext& _ctx;
+   DiagnosticsEngine& _D;
+   /// The casts already reported: one warning per cast.
+   std::set<const Expr*> _reported;
+
+   /// E when it converts a pointer to a record of more than one field into a pointer to a type larger than a byte.
+   const ExplicitCastExpr* recordCast(const Expr* E) const
+   {
+      const auto CE = dyn_cast<ExplicitCastExpr>(E->IgnoreParens());
+      if(!CE || !CE->getType()->isPointerType())
+      {
+         return nullptr;
+      }
+      const auto element = CE->getType()->getPointeeType();
+      if(element->isDependentType() || element->isVoidType() || element->isFunctionType() ||
+         element->isIncompleteType() || _ctx.getTypeSizeInChars(element).isOne())
+      {
+         return nullptr;
+      }
+      const auto from = CE->getSubExpr()->IgnoreParenImpCasts()->getType();
+      if(from->isDependentType() || !from->isPointerType())
+      {
+         return nullptr;
+      }
+      const auto RT = from->getPointeeType()->getAs<RecordType>();
+      const auto RD = RT ? RT->getDecl()->getDefinition() : nullptr;
+      if(!RD || std::distance(RD->field_begin(), RD->field_end()) < 2)
+      {
+         return nullptr;
+      }
+      return CE;
+   }
+
+   /// The cast a pointer comes from: the expression itself, or the initializer of the local variable it names.
+   const ExplicitCastExpr* walkOrigin(const Expr* E) const
+   {
+      E = E->IgnoreParenImpCasts();
+      if(const auto CE = recordCast(E))
+      {
+         return CE;
+      }
+      const auto DRE = dyn_cast<DeclRefExpr>(E);
+      const auto VD = DRE ? dyn_cast<VarDecl>(DRE->getDecl()) : nullptr;
+      if(VD && VD->hasLocalStorage() && VD->getInit())
+      {
+         return recordCast(VD->getInit()->IgnoreParenImpCasts());
+      }
+      return nullptr;
+   }
+
+   static bool isZero(const Expr* E)
+   {
+      const auto IL = dyn_cast<IntegerLiteral>(E->IgnoreParenImpCasts());
+      return IL && IL->getValue() == 0;
+   }
+
+   void warn(const Expr* use, const ExplicitCastExpr* CE)
+   {
+      const auto loc = use->getExprLoc();
+      if(_ctx.getSourceManager().isInSystemHeader(loc) || !_reported.insert(CE).second)
+      {
+         return;
+      }
+      const auto record = CE->getSubExpr()->IgnoreParenImpCasts()->getType()->getPointeeType();
+      Report(_D, loc, DiagnosticsEngine::Warning,
+             "pointer arithmetic on '" + record.getAsString() + "' through '" + CE->getType().getAsString() +
+                 "' is undefined behavior past its first member: bambu assumes it does not happen, and may split the "
+                 "object into one per field");
+      Report(_D, CE->getExprLoc(), DiagnosticsEngine::Note, "pointer converted here");
+   }
+
+ public:
+   RecordWalkChecker(ASTContext& ctx, DiagnosticsEngine& D) : _ctx(ctx), _D(D)
+   {
+   }
+
+   bool shouldVisitTemplateInstantiations() const
+   {
+      return true;
+   }
+
+   bool VisitArraySubscriptExpr(ArraySubscriptExpr* E)
+   {
+      const auto CE = walkOrigin(E->getBase());
+      if(CE && !isZero(E->getIdx()))
+      {
+         warn(E, CE);
+      }
+      return true;
+   }
+
+   bool VisitBinaryOperator(clang::BinaryOperator* E)
+   {
+      const auto op = E->getOpcode();
+      if(op != BO_Add && op != BO_Sub && op != BO_AddAssign && op != BO_SubAssign)
+      {
+         return true;
+      }
+      const auto lhs_pointer = E->getLHS()->getType()->isPointerType();
+      const auto pointer = lhs_pointer ? E->getLHS() : E->getRHS();
+      const auto offset = lhs_pointer ? E->getRHS() : E->getLHS();
+      if(!pointer->getType()->isPointerType())
+      {
+         return true;
+      }
+      const auto CE = walkOrigin(pointer);
+      if(CE && !isZero(offset))
+      {
+         warn(E, CE);
+      }
+      return true;
+   }
+
+   bool VisitUnaryOperator(clang::UnaryOperator* E)
+   {
+      const auto CE = E->isIncrementDecrementOp() ? walkOrigin(E->getSubExpr()) : nullptr;
+      if(CE)
+      {
+         warn(E, CE);
+      }
+      return true;
+   }
+};
+
 class HLSASTConsumer : public ASTConsumer
 {
    CompilerInstance& _CI;
@@ -3189,6 +3320,7 @@ class HLSASTConsumer : public ASTConsumer
 
    void HandleTranslationUnit(ASTContext& ctx) override
    {
+      RecordWalkChecker(ctx, _D).TraverseDecl(ctx.getTranslationUnitDecl());
       while(_pragmas.size())
       {
          const pragma_line_t p = _pragmas.front();

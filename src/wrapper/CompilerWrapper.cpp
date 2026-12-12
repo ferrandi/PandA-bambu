@@ -831,6 +831,20 @@ void CompilerWrapper::CompileFile(std::string& input_filename, const std::string
       {
          CopyStdout(compiler_output_filename);
       }
+      else
+      {
+         // The undefined behavior the compiler plugins assume absent is reported at every verbosity: the warning of
+         // the ASTAnalyzer plugin about pointer arithmetic over a record through a converted pointer.
+         std::ifstream compiler_output(compiler_output_filename);
+         std::string line;
+         while(std::getline(compiler_output, line))
+         {
+            if(line.find(": warning: pointer arithmetic on '") != std::string::npos)
+            {
+               THROW_WARNING(line);
+            }
+         }
+      }
    }
    input_filename = real_filename;
    INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level, "<--Compiled file");
