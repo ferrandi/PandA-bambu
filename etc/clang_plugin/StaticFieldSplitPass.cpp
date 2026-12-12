@@ -61,6 +61,10 @@ static cl::opt<unsigned> StaticFieldSplitMaxScalars(
     "panda-static-field-split-max-scalars", cl::init(64),
     cl::desc("Largest number of elements of a scalar field accessed only with constant indices that "
              "StaticFieldSplitPass splits into one global per element"));
+static cl::opt<bool> StaticFieldSplitIRBounds(
+    "panda-static-field-split-ir-bounds", cl::init(false),
+    cl::desc("Do not assume that a variable index stays in its array, as the source language requires and LLVM IR "
+             "does not: split only when the index is known to stay in it (bambu sets it for .ll and .bc inputs)"));
 
 namespace
 {
@@ -311,6 +315,57 @@ namespace
 #endif
       }
 
+      /// True when the index of the array step is known to stay below the number of elements of the array: every
+      /// addend is a constant or has known bits that bound it, at the width the GEP uses it, and their sum is in range.
+      bool boundedIndex(const Step& step) const
+      {
+         const auto bits = index_type->getBitWidth();
+         uint64_t max = 0;
+         for(const auto addend : step.addends)
+         {
+            uint64_t addend_max = 0;
+            if(const auto C = dyn_cast<ConstantInt>(addend))
+            {
+               if(C->isNegative())
+               {
+                  return false;
+               }
+               addend_max = C->getZExtValue();
+            }
+            else
+            {
+               auto known = computeKnownBits(addend, DL);
+               if(known.getBitWidth() > bits)
+               {
+                  known = known.trunc(bits);
+               }
+               // A narrower index is sign extended: it must not be negative at its own width either.
+               if(!known.isNonNegative())
+               {
+                  return false;
+               }
+               const auto known_max = known.getMaxValue();
+               if(known_max.getActiveBits() > 32)
+               {
+                  return false;
+               }
+               addend_max = known_max.getZExtValue();
+            }
+            max += addend_max;
+         }
+         return max < cast<ArrayType>(step.container)->getNumElements();
+      }
+
+      /// In LLVM IR a GEP only has to stay in the global, so a variable index may leave the array it indexes for
+      /// whatever is around it. Unless the source language rules that out (StaticFieldSplitIRBounds off, the input is
+      /// C or C++), the index of an array that is not the whole global must be known to stay in it.
+      bool indexMayLeaveArray(const Position& Q) const
+      {
+         const auto& step = Q.back();
+         return StaticFieldSplitIRBounds && !step.isStruct() && step.constantIndex() < 0 && Q.size() > 1 &&
+                !boundedIndex(step);
+      }
+
       /// True when an element of type T can end right before the array that the last step of Q enters: T is the type of
       /// the object before it, or of the last element or field of that object, and so on down. LLVM folds pointer
       /// arithmetic across such a boundary into an index of the later array: the constant folder turns s.a + 4, one
@@ -424,7 +479,7 @@ namespace
                return false;
             }
             Q.back().addends.push_back(*it);
-            if(!Q.back().inRange() || !indexStaysInArray(Q))
+            if(!Q.back().inRange() || !indexStaysInArray(Q) || indexMayLeaveArray(Q))
             {
                return false;
             }
@@ -446,7 +501,7 @@ namespace
             {
                const auto zero = isa<ConstantInt>(*it) && cast<ConstantInt>(*it)->isZero();
                Q.push_back(Step{AT, {*it}, !Q.empty() && Q.back().boundary && zero});
-               if(!Q.back().inRange() || !indexStaysInArray(Q))
+               if(!Q.back().inRange() || !indexStaysInArray(Q) || indexMayLeaveArray(Q))
                {
                   return false;
                }
