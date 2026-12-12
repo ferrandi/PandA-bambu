@@ -154,6 +154,21 @@ static std::filesystem::path find_record_output_tool()
    return std::filesystem::path();
 }
 
+bool PandaSystemCopiesOutput(const ParameterConstRef& Param)
+{
+   // A missing copier disables only the live console copy.
+   static const auto record_output_tool = find_record_output_tool();
+   return Param->getOption<unsigned int>(OPT_output_level) >= OUTPUT_LEVEL_PEDANTIC && !record_output_tool.empty();
+}
+
+void CopyCommandOutput(const ParameterConstRef& Param, const std::string& filename)
+{
+   if(!PandaSystemCopiesOutput(Param))
+   {
+      CopyStdout(filename);
+   }
+}
+
 int PandaSystem(const ParameterConstRef& Param, const std::string& system_command,
                 bool
 #if BUILD_APPIMAGE
@@ -183,20 +198,21 @@ int PandaSystem(const ParameterConstRef& Param, const std::string& system_comman
           << "fi\n";
    }
 #endif
-   // A missing copier disables only the live console copy.
    static const auto record_output_tool = find_record_output_tool();
-   const bool live_console_copy =
-       Param->getOption<unsigned int>(OPT_output_level) >= OUTPUT_LEVEL_PEDANTIC && !record_output_tool.empty();
+   const bool live_console_copy = PandaSystemCopiesOutput(Param);
    if(live_console_copy)
    {
-      // Probe after host_exec has adjusted the environment, before starting the producer.
+      // Probe after host_exec has adjusted the environment, before starting the producer. Without the copier the
+      // output is printed once the command is done: the callers do not copy it again (see PandaSystemCopiesOutput).
       script_file << "if ! " << shell_escape_argument(record_output_tool.string())
                   << " --help </dev/null >/dev/null 2>&1; then\n"
                   << "  printf '%s\\n' "
-                  << shell_escape_argument("WARNING: record_output cannot start; logging only to " +
+                  << shell_escape_argument("WARNING: record_output cannot start; output printed when the command ends, "
+                                           "logged to " +
                                            actual_output.string())
                   << " >&2\n(" << system_command << ") > " << shell_escape_argument(actual_output.string())
-                  << " 2>&1\nexit $?\nfi\n";
+                  << " 2>&1\npanda_status=$?\ncat " << shell_escape_argument(actual_output.string())
+                  << "\nexit $panda_status\nfi\n";
    }
    script_file << "(" << system_command << ") ";
    if(live_console_copy)
