@@ -52,10 +52,14 @@ int main(int argc, char** argv) try
    in.output = directory;
    in.profile = "alveo-u55c";
    const auto first = resolve_ramulator_config(in);
-   CHECK((first.cycles == std::array<unsigned, 4>{{1, 1, 1, 1}}));
+   CHECK((first.delay_fs == std::array<uint64_t, 4>{{10'000'000, 10'000'000, 10'000'000, 10'000'000}}));
    ++checks;
    pugi::xml_document initial_report;
    initial_report.load_file((directory / "memory-model/resolved-memory-model.xml").c_str());
+   const auto initial_resolved = initial_report.document_element().child("resolved");
+   CHECK(initial_resolved.attribute("transport_period_fs").as_ullong() == 1'000'000);
+   CHECK(initial_resolved.child("delay").attribute("cycles").as_uint() == 10);
+   ++checks;
    const std::string baseline_hash = initial_report.document_element().child("ramulator_model").attribute("sha256").value();
    if(baseline_hash.size() != 64) throw std::runtime_error("Missing model SHA-256");
    ++checks;
@@ -69,30 +73,35 @@ int main(int argc, char** argv) try
    ++checks;
    const auto template_before = YAML::Dump(YAML::LoadFile((library / "configs/boards/alveo-u55c.yaml").string()));
    in.clock_period_ns = 5;
-   CHECK(resolve_ramulator_config(in).cycles[0] == 1);
+   CHECK(resolve_ramulator_config(in).delay_fs[0] == 5'000'000);
    ++checks;
    in.clock_period_ns = 10;
    auto probe = write(
        "probe.xml",
        R"(<ramulator_configuration schema_version="1"><delay_ns read_forward="30" write_forward="30.000001" read_return="0" write_return="11"/></ramulator_configuration>)");
    in.imports = {probe};
-   CHECK((resolve_ramulator_config(in).cycles == std::array<unsigned, 4>{{3, 4, 0, 2}}));
+   CHECK((resolve_ramulator_config(in).delay_fs == std::array<uint64_t, 4>{{30'000'000, 30'000'001, 0, 11'000'000}}));
    ++checks;
    in.imports = {write(
        "fractional-fs.xml",
        R"(<ramulator_configuration schema_version="1"><delay_ns read_forward="30.000000000001" write_forward="0.0000001" read_return="10.1"/></ramulator_configuration>)")};
-   CHECK((resolve_ramulator_config(in).cycles == std::array<unsigned, 4>{{4, 1, 2, 1}}));
+   CHECK((resolve_ramulator_config(in).delay_fs == std::array<uint64_t, 4>{{30'000'001, 1, 10'100'000, 10'000'000}}));
+   pugi::xml_document fractional_report;
+   CHECK(fractional_report.load_file((directory / "memory-model/resolved-memory-model.xml").c_str()));
+   const auto fractional_forward = fractional_report.document_element().child("resolved").child("delay");
+   CHECK(fractional_forward.attribute("cycles").as_uint() == 31);
+   CHECK(fractional_forward.attribute("represented_fs").as_ullong() == 31'000'000);
    ++checks;
    auto discovery = write("discovery.yaml", "memory_system:\n  channel_mapper:\n    interleave_bits: 2\n");
    in.imports = {probe, discovery};
    auto both = resolve_ramulator_config(in);
-   CHECK(both.cycles[0] == 3);
+   CHECK(both.delay_fs[0] == 30'000'000);
    ++checks;
    native = YAML::LoadFile(both.configuration.string());
    CHECK(native["memory_system"]["channel_mapper"]["interleave_bits"].as<int>() == 2);
    ++checks;
    in.imports = {discovery};
-   CHECK(resolve_ramulator_config(in).cycles[0] == 1);
+   CHECK(resolve_ramulator_config(in).delay_fs[0] == 10'000'000);
    ++checks;
    CHECK(template_before == YAML::Dump(YAML::LoadFile((library / "configs/boards/alveo-u55c.yaml").string())));
    ++checks;
@@ -100,13 +109,15 @@ int main(int argc, char** argv) try
        write("partial.xml",
              R"(<ramulator_configuration schema_version="1"><delay_ns read_forward="25"/></ramulator_configuration>)");
    in.imports = {partial};
-   CHECK((resolve_ramulator_config(in).cycles == std::array<unsigned, 4>{{3, 1, 1, 1}}));
+   CHECK((resolve_ramulator_config(in).delay_fs ==
+          std::array<uint64_t, 4>{{25'000'000, 10'000'000, 10'000'000, 10'000'000}}));
    ++checks;
    auto switch_file = write(
        "switch.xml",
        R"(<ramulator_configuration schema_version="1"><hbm_switch enabled="true" read_correction_ns="20" write_correction_ns="30"/></ramulator_configuration>)");
    in.imports = {switch_file};
-   CHECK((resolve_ramulator_config(in).cycles == std::array<unsigned, 4>{{1, 1, 3, 4}}));
+   CHECK((resolve_ramulator_config(in).delay_fs ==
+          std::array<uint64_t, 4>{{10'000'000, 10'000'000, 30'000'000, 40'000'000}}));
    ++checks;
    for(const auto& xml :
        {R"(<ramulator_configuration schema_version="2"/>)",
@@ -141,7 +152,9 @@ int main(int argc, char** argv) try
    expect_error([&] { resolve_ramulator_config(in); });
    in.profile.clear();
    in.imports.clear();
-   CHECK(resolve_ramulator_config(in).configuration.empty());
+   const auto generic = resolve_ramulator_config(in);
+   CHECK(generic.configuration.empty());
+   CHECK(generic.delay_fs == first.delay_fs);
    ++checks;
    in.profile = "alveo-u55c";
    in.imports = {write(
@@ -187,7 +200,8 @@ int main(int argc, char** argv) try
    in.imports.clear();
    qualified.insert(qualified.find("<identity"), "<ramulator_model sha256=\"" + baseline_hash + "\"/>");
    in.calibration = write("qualified.xml", qualified);
-   CHECK((resolve_ramulator_config(in).cycles == std::array<unsigned, 4>{{2, 2, 3, 4}}));
+   const std::array<uint64_t, 4> qualified_delay_fs{{12'500'000, 20'000'000, 30'000'000, 40'000'000}};
+   CHECK(resolve_ramulator_config(in).delay_fs == qualified_delay_fs);
    ++checks;
    pugi::xml_document qualified_report;
    qualified_report.load_file((directory / "memory-model/resolved-memory-model.xml").c_str());
@@ -208,7 +222,7 @@ int main(int argc, char** argv) try
       std::cerr.rdbuf(previous);
       if(result.status != "not_validated" || warnings.str().find("Warning:") == std::string::npos ||
          warnings.str().find(expected_message) == std::string::npos ||
-         result.cycles != std::array<unsigned, 4>{{2, 2, 3, 4}} ||
+         result.delay_fs != qualified_delay_fs ||
          !fs::is_regular_file(result.configuration))
          throw std::runtime_error("Expected model binding warning with retained latencies: " + expected_message);
       pugi::xml_document report;
@@ -326,7 +340,7 @@ int main(int argc, char** argv) try
                        std::string(R"(read_forward="12.5")").size(), R"(read_forward="25")");
    in.imports = {write("new-axi-probe.xml", requalified)};
    const auto new_axi = resolve_ramulator_config(in);
-   if(new_axi.status != "calibrated" || new_axi.cycles[0] != 3 || axi_key() != "225000000")
+   if(new_axi.status != "calibrated" || new_axi.delay_fs[0] != 25'000'000 || axi_key() != "225000000")
       throw std::runtime_error("Complete probe for new AXI frequency was not selected");
    ++checks;
    in.calibration = write("new-axi-calibration.xml", requalified);
@@ -339,7 +353,7 @@ int main(int argc, char** argv) try
    in.imports = {write(
        "reordered.xml",
        R"(<ramulator_configuration schema_version="1"><controller_configuration><policy value="open"/><mode a="1" b="2"/></controller_configuration><delay_ns read_return="31"/></ramulator_configuration>)")};
-   CHECK(resolve_ramulator_config(in).cycles[2] == 4);
+   CHECK(resolve_ramulator_config(in).delay_fs[2] == 31'000'000);
    ++checks;
    // An overlay that changes an effective delay without qualifying it keeps
    // the value only as an estimate. Equal values keep the qualification.
@@ -351,17 +365,18 @@ int main(int argc, char** argv) try
       return std::string(report.document_element().attribute("status").value()) + "/" +
              report.document_element().child("resolved").attribute("status").value();
    };
-   const auto qualified_cycles = std::array<unsigned, 4>{{2, 2, 3, 4}};
    for(const auto& overlay :
-       {std::make_pair(R"(<delay_ns read_forward="80"/>)", std::array<unsigned, 4>{{8, 2, 3, 4}}),
-        std::make_pair(R"(<delay_ns write_return="40.000001"/>)", std::array<unsigned, 4>{{2, 2, 3, 5}}),
+       {std::make_pair(R"(<delay_ns read_forward="80"/>)",
+                       std::array<uint64_t, 4>{{80'000'000, 20'000'000, 30'000'000, 40'000'000}}),
+        std::make_pair(R"(<delay_ns write_return="40.000001"/>)",
+                       std::array<uint64_t, 4>{{12'500'000, 20'000'000, 30'000'000, 40'000'001}}),
         std::make_pair(R"(<hbm_switch enabled="true" read_correction_ns="90" write_correction_ns="0"/>)",
-                       std::array<unsigned, 4>{{2, 2, 12, 4}})})
+                       std::array<uint64_t, 4>{{12'500'000, 20'000'000, 120'000'000, 40'000'000}})})
    {
       in.imports = {write("unqualified-delay.xml", std::string(R"(<ramulator_configuration schema_version="1">)") +
                                                        overlay.first + "</ramulator_configuration>")};
       const auto estimate = resolve_ramulator_config(in);
-      if(estimate.status != "experimental" || estimate.cycles != overlay.second ||
+      if(estimate.status != "experimental" || estimate.delay_fs != overlay.second ||
          report_status() != "experimental/experimental")
          throw std::runtime_error(std::string("Unqualified delay change kept its calibration: ") + overlay.first);
       ++checks;
@@ -374,7 +389,7 @@ int main(int argc, char** argv) try
       in.imports = {write("equal-delay.xml", std::string(R"(<ramulator_configuration schema_version="1">)") +
                                                  overlay + "</ramulator_configuration>")};
       const auto equal = resolve_ramulator_config(in);
-      if(equal.status != "calibrated" || equal.cycles != qualified_cycles ||
+      if(equal.status != "calibrated" || equal.delay_fs != qualified_delay_fs ||
          report_status() != "calibrated/calibrated")
          throw std::runtime_error(std::string("Numerically equal delay lost its calibration: ") + overlay);
       ++checks;
@@ -385,7 +400,7 @@ int main(int argc, char** argv) try
                        R"(<ramulator_configuration schema_version="1" status="not_validated">)"
                        R"(<delay_ns read_forward="80"/></ramulator_configuration>)")};
    const auto not_validated_delay = resolve_ramulator_config(in);
-   if(not_validated_delay.status != "not_validated" || not_validated_delay.cycles[0] != 8 ||
+   if(not_validated_delay.status != "not_validated" || not_validated_delay.delay_fs[0] != 80'000'000 ||
       report_status() != "not_validated/not_validated")
       throw std::runtime_error("Delay overlay replaced an explicit not_validated status: " +
                                not_validated_delay.status + " " + report_status());
@@ -395,7 +410,7 @@ int main(int argc, char** argv) try
                                                   baseline_hash +
                                                   R"("/><delay_ns read_forward="80"/></ramulator_configuration>)")};
    const auto requalified_delay = resolve_ramulator_config(in);
-   if(requalified_delay.status != "calibrated" || requalified_delay.cycles[0] != 8)
+   if(requalified_delay.status != "calibrated" || requalified_delay.delay_fs[0] != 80'000'000)
       throw std::runtime_error("Explicitly calibrated delay overlay was not qualified");
    ++checks;
    in.imports = {write(
@@ -412,32 +427,32 @@ int main(int argc, char** argv) try
    in.imports = {write(
        "ddr-clock.xml",
        R"(<ramulator_configuration schema_version="1"><clocks_hz dram="1200000000"/></ramulator_configuration>)")};
-   CHECK(resolve_ramulator_config(in).cycles[0] == 1);
+   CHECK(resolve_ramulator_config(in).delay_fs[0] == 10'000'000);
    ++checks;
    in.imports.clear();
    in.clock_period_ns = 3.333333333333;
-   CHECK(resolve_ramulator_config(in).cycles[0] == 1);
+   CHECK(resolve_ramulator_config(in).delay_fs[0] == 3'333'333);
    ++checks;
    in.clock_period_ns = 10;
    in.profile.clear();
    in.calibration = write("qualified.xml", qualified);
-   CHECK(resolve_ramulator_config(in).cycles[0] == 2);
+   CHECK(resolve_ramulator_config(in).delay_fs[0] == 12'500'000);
    ++checks;
    in.calibration.clear();
    in.imports = {(library / "calibrations/examples/probe.xml").string()};
-   CHECK(resolve_ramulator_config(in).cycles[0] == 1);
+   CHECK(resolve_ramulator_config(in).delay_fs[0] == 10'000'000);
    ++checks;
    in.profile.clear();
    in.calibration.clear();
    in.imports = {write(
        "identity-only.xml",
        R"(<ramulator_configuration schema_version="1"><identity board_model="alveo-u55c"/></ramulator_configuration>)")};
-   CHECK(resolve_ramulator_config(in).cycles[0] == 1);
+   CHECK(resolve_ramulator_config(in).delay_fs[0] == 10'000'000);
    ++checks;
    in.calibration = write("qualified.xml", qualified);
    in.imports = {write("changed-discovery.yaml", "memory_system:\n  channel_mapper: {interleave_bits: 1}\n")};
    const auto changed = resolve_ramulator_config(in);
-   CHECK(changed.status == "not_validated" && changed.cycles[0] == 2);
+   CHECK(changed.status == "not_validated" && changed.delay_fs[0] == 12'500'000);
    ++checks;
    auto empty_configuration = qualified;
    const auto raw_start = empty_configuration.find("<controller_configuration>");
@@ -498,19 +513,19 @@ int main(int argc, char** argv) try
    in.imports = {write("exact-decimal.xml",
                        "<ramulator_configuration schema_version=\"1\"><delay_ns read_forward=\"10." +
                            std::string(100, '0') + "1\"/></ramulator_configuration>")};
-   CHECK(resolve_ramulator_config(in).cycles[0] == 2);
+   CHECK(resolve_ramulator_config(in).delay_fs[0] == 10'000'001);
    ++checks;
    in.imports = {write(
        "exact-switch.xml",
        R"(<ramulator_configuration schema_version="1"><hbm_switch enabled="true" read_correction_ns="1e-100" write_correction_ns="0"/></ramulator_configuration>)")};
-   CHECK(resolve_ramulator_config(in).cycles[2] == 2);
+   CHECK(resolve_ramulator_config(in).delay_fs[2] == 10'000'001);
    ++checks;
    in.imports = {write("exact-switch-sum.xml",
                        "<ramulator_configuration schema_version=\"1\"><delay_ns read_return=\"9." +
                            std::string(100, '9') +
                            "\"/><hbm_switch enabled=\"true\" read_correction_ns=\"1e-100\" "
                            "write_correction_ns=\"0\"/></ramulator_configuration>")};
-   CHECK(resolve_ramulator_config(in).cycles[2] == 1);
+   CHECK(resolve_ramulator_config(in).delay_fs[2] == 10'000'000);
    ++checks;
    std::cout << "PASS Ramulator configuration contracts: " << checks << " checks\n";
 }

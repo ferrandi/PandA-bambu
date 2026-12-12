@@ -294,7 +294,8 @@ def main():
         contract('cyclic-include', 'clock_contract', config=include_dir / 'cycle.yaml', failure=True)
     if not error and not args.contract_only:
         models = directory / 'models.sv'
-        models.write_text('typedef longint unsigned ptr_t;\n' + extract('TestbenchMEMRamulatorIntegrated') +
+        models.write_text('typedef longint unsigned ptr_t;\n' + extract('TestbenchRamulatorClock') +
+                          extract('TestbenchMEMRamulatorIntegrated') +
                           extract('TestbenchMEMAXIRamulatorIntegrated') + extract('if_utils') + extract('TestbenchMEMAXI') +
                           extract('TestbenchMEMMinimal') +
                           extract_dependencies('Arbiter_connection_interface'))
@@ -323,7 +324,8 @@ def main():
                         defines += ['-DCLASSIC_MINIMAL']
                     if model == 'memory_delays':
                         defines += ['-GFORWARD=5', '-GRETURN=7']
-                    execute([str(verilator), *defines, '--binary', '--timing', '-Wno-fatal', '--top-module', f'tb_{fixture}',
+                    execute([str(verilator), *defines, '--binary', '--timing', '--timescale', '1ns/1ps',
+                             '-Wno-fatal', '--top-module', f'tb_{fixture}',
                              f'-GDEPTH={depth}', '--Mdir', case_dir / 'obj', models,
                              HERE / 'ramulator_test_clock.sv', HERE / f'tb_{fixture}.sv', '-LDFLAGS', directory / 'mdpi.o'], case_dir)
                     case_env = env.copy()
@@ -336,20 +338,44 @@ def main():
                 print('FAIL' if error else 'PASS', name, flush=True)
                 results.append((name, time.monotonic()-start, error, case_dir))
     if not args.contract_only and (directory / 'mdpi.o').exists():
+        # Use the same native controller with two tCK values on either side of
+        # the 10 ns accelerator period. The 2.5 ns case turns 27 ns into 11 ticks.
+        transport_configs = {}
+        for period_ps in (2500, 12500):
+            change_tck = rf'\g<1>{period_ps}'
+            config_text, changes = re.subn(r'(?m)^(      - )1000(?=\n      command_cycles:)',
+                                           change_tck, wide_config.read_text())
+            if changes != 1:
+                raise ValueError('Expected one native tCK in the transport test configuration')
+            transport_configs[period_ps] = directory / f'transport-{period_ps}ps.yaml'
+            transport_configs[period_ps].write_text(config_text)
         for axi in (0, 1):
-            for delays in ((0, 0, 0, 0), (1, 1, 1, 1), (2, 4, 3, 5), (5, 2, 4, 2), (3, 3, 7, 7)):
-                name = 'transport-' + str(axi) + '-' + '-'.join(map(str, delays))
+            for delays, period_ps, stall, reset_inflight in (
+                    ((0, 0, 0, 0), 0, False, False),
+                    ((1, 1, 1, 1), 0, False, False),
+                    ((2, 4, 3, 5), 0, False, False),
+                    ((5, 2, 4, 2), 0, False, False),
+                    ((3, 3, 7, 7), 0, True, True),
+                    ((27, 27, 27, 27), 2500, False, False),
+                    ((0, 27, 0, 27), 12500, True, False)):
+                suffix = f'-{period_ps}ps' if period_ps else ''
+                name = 'transport-' + str(axi) + '-' + '-'.join(map(str, delays)) + suffix
                 case_dir = directory / name
                 case_dir.mkdir()
                 start = time.monotonic()
                 error = None
                 try:
-                    params = (['-GRESET_INFLIGHT=1'] if delays == (3, 3, 7, 7) else []) + [f'-G{k}={v}' for k, v in zip(('RF','WF','RR','WR'), delays)]
-                    execute([str(verilator), '--binary', '--timing', '-Wno-fatal', '--top-module', 'tb_transport',
+                    params = [f'-G{k}={v}' for k, v in zip(('RF', 'WF', 'RR', 'WR'), delays)]
+                    params += [f'-GEXPECT_PERIOD_PS={period_ps}', f'-GHOLD_RESPONSE={int(stall)}',
+                               f'-GRESET_INFLIGHT={int(reset_inflight)}']
+                    execute([str(verilator), '--binary', '--timing', '--timescale', '1ns/1ps', '-Wno-fatal',
+                             '--top-module', 'tb_transport',
                              f'-GAXI={axi}', *params, '--Mdir', case_dir / 'obj', directory / 'models.sv',
                              HERE / 'tb_transport.sv', '-LDFLAGS', directory / 'mdpi.o'], case_dir)
                     case_env = env.copy()
                     case_env['BAMBU_IPC_SIM_CMD'] = str(case_dir / 'obj/Vtb_transport')
+                    if period_ps:
+                        case_env['RAMULATOR2_CONFIG'] = str(transport_configs[period_ps])
                     execute([directory / 'host'], case_dir, env=case_env, timeout=60)
                 except (OSError, subprocess.SubprocessError) as exception:
                     error = str(exception)
@@ -367,7 +393,8 @@ def main():
             start = time.monotonic()
             error = None
             try:
-                execute([str(verilator), '--binary', '--timing', '-Wno-fatal', '--top-module', 'tb_transport',
+                execute([str(verilator), '--binary', '--timing', '--timescale', '1ns/1ps', '-Wno-fatal',
+                             '--top-module', 'tb_transport',
                          f'-GAXI={axi}', '-GWIDTH=512', f'-GNARROW={narrow}', '--Mdir', case_dir / 'obj', directory / 'models.sv',
                          HERE / 'tb_transport.sv', '-LDFLAGS', directory / 'mdpi.o'], case_dir)
                 case_env = env.copy()

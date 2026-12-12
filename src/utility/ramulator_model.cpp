@@ -41,13 +41,14 @@ RamulatorModel resolve_ramulator_model(const ParameterConstRef& parameters)
    {
       const auto resolved = resolve_ramulator_config(input);
       RamulatorModel result;
-      result.cycles = resolved.cycles;
+      result.delay_fs = resolved.delay_fs;
       result.configuration = resolved.configuration;
       cache.emplace(key.str(), result);
       if(!result.configuration.empty())
          std::clog << "[Ramulator] configuration=" << result.configuration
-                   << "; transport cycles (read forward, write forward, read return, write return)=" << result.cycles[0]
-                   << ',' << result.cycles[1] << ',' << result.cycles[2] << ',' << result.cycles[3]
+                   << "; transport delays in fs (read forward, write forward, read return, write return)="
+                   << result.delay_fs[0] << ',' << result.delay_fs[1] << ',' << result.delay_fs[2] << ','
+                   << result.delay_fs[3]
                    << "; status=" << resolved.status
                    << "; provenance=" << result.configuration.parent_path() / "resolved-memory-model.xml" << '\n';
       return result;
