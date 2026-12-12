@@ -325,3 +325,43 @@ define void @top(ptr %a, ptr %b) nounwind {
 }
 
 attributes #0 = { nounwind memory(argmem: readwrite) }
+
+; CASE: promote_partial_module_local
+; keep_partial_module_external.ll with worker local: in the module linked with other files afterwards, no other file
+; can call it, its only call site is in entry, and the static is carried in registers.
+; PASSES: function(staticStatePromotion),verify
+; ARGS: -panda-csroa-partial-module
+; EXPECT: %cnt.promoted = load i32, ptr @cnt
+; EXPECT: store i32 %n, ptr @cnt
+; EXPECT-NOT: %v = load
+@cnt = internal global i32 0, align 4
+@llvm.used = appending global [1 x ptr] [ptr @entry], section "llvm.metadata"
+
+declare i32 @_ZN10ac_channelIiE20_read_bambu_internalIiEEKT_v(ptr) #0
+declare void @_ZN10ac_channelIiE21_write_bambu_internalIiEEbT_(ptr, i32) #0
+
+define internal void @worker(ptr %tok_in, ptr %tok_out) nounwind {
+entry:
+  br label %loop
+
+loop:
+  %i = phi i32 [ 0, %entry ], [ %i.next, %loop ]
+  %t = call i32 @_ZN10ac_channelIiE20_read_bambu_internalIiEEKT_v(ptr %tok_in)
+  %v = load i32, ptr @cnt, align 4
+  %n = add i32 %v, 1
+  store i32 %n, ptr @cnt, align 4
+  call void @_ZN10ac_channelIiE21_write_bambu_internalIiEEbT_(ptr %tok_out, i32 %n)
+  %i.next = add i32 %i, 1
+  %d = icmp eq i32 %i.next, 4
+  br i1 %d, label %exit, label %loop
+
+exit:
+  ret void
+}
+
+define internal void @entry(ptr %a, ptr %b) nounwind {
+  call void @worker(ptr %a, ptr %b)
+  ret void
+}
+
+attributes #0 = { nounwind memory(argmem: readwrite) }

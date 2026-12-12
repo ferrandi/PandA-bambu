@@ -182,15 +182,19 @@ namespace
    }
 
    /// True when at most one invocation of F can run at a time, so that F has its statics to itself: F has no caller in
-   /// the module (the top function, which the hardware runs one invocation at a time; in a module linked with others
-   /// afterwards, only when no other file can call it), or one call site, in a function that is itself so, and its
-   /// address is never taken. Two call sites may be two processes of a dataflow region running at the same time, and a
-   /// function whose address is taken may run on another thread.
+   /// the module (the top function, which the hardware runs one invocation at a time), or one call site, in a function
+   /// that is itself so, and its address is never taken. Two call sites may be two processes of a dataflow region
+   /// running at the same time, and a function whose address is taken may run on another thread. In a module linked
+   /// with others afterwards, every function of the chain must also be local: another file may call any other.
    bool runsAsOneInstance(const Function& F, bool partial_module)
    {
       SmallPtrSet<const Function*, 8> visited;
       for(auto fn = &F; visited.insert(fn).second;)
       {
+         if(partial_module && !fn->hasLocalLinkage())
+         {
+            return false;
+         }
          const CallBase* site = nullptr;
          for(const auto& U : fn->uses())
          {
@@ -207,7 +211,7 @@ namespace
          }
          if(!site)
          {
-            return !partial_module || fn->hasLocalLinkage();
+            return true;
          }
          fn = site->getFunction();
       }
