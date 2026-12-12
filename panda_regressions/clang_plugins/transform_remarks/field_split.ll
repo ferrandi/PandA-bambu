@@ -90,6 +90,29 @@ entry:
   ret i32 %s2
 }
 
+; CASE: remark_ir_bounds_wrapping_root
+; LLVM IR input: the index of the whole global, in a GEP that is not inbounds, may wrap around the address space.
+; PASSES: staticFieldSplit,verify
+; ARGS: -panda-static-field-split-ir-bounds -panda-transform-remarks
+; EXPECT: @g = internal global [2 x %P]
+; EXPECT-NOT: @g.f
+; EXPECT-STDERR: remark: static-field-split: in function 'get': static 'g' is not split into one object per field: an index of the object, in an address computation that is not inbounds, is not known to stay in it
+target datalayout = "e-m:e-p:32:32-p270:32:32-p271:32:32-p272:64:64-i128:128-f64:32:64-f80:32-n8:16:32-S128"
+target triple = "i386-pc-linux-gnu"
+
+%P = type { i32, i32 }
+
+@g = internal global [2 x %P] [%P { i32 10, i32 11 }, %P { i32 20, i32 21 }], align 4
+
+define i32 @get(i32 %k) {
+entry:
+  %pa = getelementptr [2 x %P], ptr @g, i32 0, i32 %k, i32 0
+  %a = load i32, ptr %pa, align 4
+  %b = load i32, ptr getelementptr inbounds ([2 x %P], ptr @g, i32 0, i32 1, i32 1), align 4
+  %r = add i32 %a, %b
+  ret i32 %r
+}
+
 ; CASE: remark_back_index
 ; An index of s.b that may be negative once truncated to the index width: s.b[-1] is s.a[3].
 ; PASSES: staticFieldSplit,verify
