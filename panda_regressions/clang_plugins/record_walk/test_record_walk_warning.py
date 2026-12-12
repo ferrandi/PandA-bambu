@@ -6,7 +6,7 @@
 bambu assumes absent (the CSROA plugin may split a static record into one object per field). LLVM IR cannot tell the
 walk from an index of the first field, so the plugin warns on the source. Every line marked WARN below must get the
 warning, once, and no other line: indexing a field, walking the bytes, reading the first member, index 0, a decayed
-field array and a record with one field are well defined.
+field array, a record with one field and a cast that only changes the qualifiers of the record are well defined.
 """
 import argparse
 import os
@@ -69,6 +69,11 @@ int legit_one(unsigned i)
 {
    return ((int*)&one)[i];
 }
+struct P { int a, b; };
+int legit_qualified(struct P a[2])
+{
+   return ((const struct P*)a)[1].b + ((volatile struct P*)a)[0].a;
+}
 '''
 
 CXX_SOURCE = r'''
@@ -95,6 +100,10 @@ int use(unsigned n)
 int legit(unsigned i)
 {
    return s.b[i & 3];
+}
+int legit_const(S* a, unsigned i)
+{
+   return static_cast<const S*>(a)[i].n + const_cast<S*>(static_cast<const S*>(a))[1].n;
 }
 '''
 
