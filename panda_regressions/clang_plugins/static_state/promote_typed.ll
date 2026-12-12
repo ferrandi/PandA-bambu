@@ -1,6 +1,6 @@
 ; Author: Fabrizio Ferrandi <fabrizio.ferrandi@polimi.it>
-; StaticStatePromotionPass with typed pointers, as bambu has clang up to 16 emit them (LLVM 16 reads them as opaque
-; pointers).
+; StaticStatePromotionPass with typed pointers, as bambu has clang up to 16 emit them (run with LLVM 16 with
+; -opaque-pointers=0, as bambu runs it).
 
 ; CASE: promote_typed_pointers
 ; A bank of a partitioned array, reached through a constant GEP of its singleton wrappers, and a float static
