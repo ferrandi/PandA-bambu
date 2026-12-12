@@ -1,8 +1,8 @@
 ; Author: Fabrizio Ferrandi <fabrizio.ferrandi@polimi.it>
 ; Typed pointers (LLVM 13 and 14): a bank of a partitioned array, reached through a constant GEP of its singleton
 ; wrappers, and a float static accessed as i32 through a bitcast. Both are carried in registers across the loop,
-; whose channel read only accesses its argument (argmemonly). A static accessed both as i32 and as float stays in
-; memory. The stores of the loop go with its loads, so a store left in the output is the one on the exit.
+; whose channel read (a seam) only accesses its argument (argmemonly). A static accessed both as i32 and as float
+; stays in memory. The stores of the loop go with its loads, so a store left in the output is the one on the exit.
 ; PASSES: function(staticStatePromotion),verify
 ; EXPECT: %w.promoted = load i16,
 ; EXPECT: %f.promoted = load i32,
@@ -17,7 +17,7 @@
 @f = internal global float 0.000000e+00, align 4
 @m = internal global float 0.000000e+00, align 4
 
-declare i16 @read_channel(i16*) #0
+declare i16 @_ZN10ac_channelIsE20_read_bambu_internalIsEEKT_v(i16*) #0
 
 define void @top(i16* %in) nounwind {
 entry:
@@ -25,7 +25,7 @@ entry:
 
 loop:
   %i = phi i32 [ 0, %entry ], [ %i.next, %loop ]
-  %v = call i16 @read_channel(i16* %in)
+  %v = call i16 @_ZN10ac_channelIsE20_read_bambu_internalIsEEKT_v(i16* %in)
   %a = load i16, i16* getelementptr inbounds ([1 x %struct.fx], [1 x %struct.fx]* @w, i32 0, i32 0, i32 0), align 2
   %n = add i16 %a, %v
   store i16 %n, i16* getelementptr inbounds ([1 x %struct.fx], [1 x %struct.fx]* @w, i32 0, i32 0, i32 0), align 2
