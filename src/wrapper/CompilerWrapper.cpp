@@ -509,6 +509,9 @@ void CompilerWrapper::CompileFile(std::string& input_filename, const std::string
    std::string real_filename = input_filename;
    std::string load_prefix = "";
    std::string command;
+   // The remarks of the compiler plugins about the transformations they tried and could not apply, printed with the
+   // rest of the compiler output, which is shown from OUTPUT_LEVEL_VERBOSE on.
+   const auto transform_remarks = output_level >= OUTPUT_LEVEL_VERY_PEDANTIC;
    const auto load_and_run_plugin = [&](const std::string& plugin_name) {
       if(cm & CM_COMPILER_STD)
       {
@@ -650,6 +653,10 @@ void CompilerWrapper::CompileFile(std::string& input_filename, const std::string
       {
          command += SCRIPT_NEWLINE "-Xclang -plugin-arg-" COMPILER_ASTANALYZER_PLUGIN " -Xclang -action";
          command += SCRIPT_NEWLINE "-Xclang -plugin-arg-" COMPILER_ASTANALYZER_PLUGIN " -Xclang optimize";
+         if(transform_remarks)
+         {
+            command += SCRIPT_NEWLINE "-Xclang -plugin-arg-" COMPILER_ASTANALYZER_PLUGIN " -Xclang -transform-remarks";
+         }
       }
    }
 
@@ -717,6 +724,10 @@ void CompilerWrapper::CompileFile(std::string& input_filename, const std::string
       if((cm & CM_COMPILER_OPT) && isCurrentOrNewer(compiler_target, CompilerWrapper_CompilerTarget::CT_I386_CLANG13))
       {
          append_arg("-panda-static-field-split-ir-bounds");
+      }
+      if(transform_remarks)
+      {
+         append_arg("-panda-transform-remarks");
       }
       load_and_run_plugin(COMPILER_CUSTOMSROA_PLUGIN);
    }
