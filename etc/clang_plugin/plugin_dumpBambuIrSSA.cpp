@@ -52,6 +52,7 @@
 #include <llvm/IR/LegacyPassManager.h>
 #include <llvm/IR/Module.h>
 #include <llvm/IR/PassManager.h>
+#include <llvm/IR/ValueHandle.h>
 #include <llvm/InitializePasses.h>
 #include <llvm/Pass.h>
 #include <llvm/PassRegistry.h>
@@ -61,6 +62,7 @@
 #include <llvm/Transforms/InstCombine/InstCombine.h>
 #include <llvm/Transforms/Scalar.h>
 #include <llvm/Transforms/Scalar/GVN.h>
+#include <llvm/Transforms/Utils/Local.h>
 #include <llvm/Transforms/Utils/LoopUtils.h>
 #include <llvm/Transforms/Utils/UnifyFunctionExitNodes.h>
 
@@ -607,9 +609,19 @@ namespace llvm
                markers.push_back(II);
             }
          }
+         // With typed pointers the object of a marker is a cast of the alloca to i8*, dead once the marker is gone.
+         SmallVector<WeakTrackingVH, 32> objects;
          for(const auto I : markers)
          {
+            objects.push_back(cast<CallBase>(I)->getArgOperand(cast<CallBase>(I)->arg_size() - 1));
             I->eraseFromParent();
+         }
+         for(auto& object : objects)
+         {
+            if(const auto I = dyn_cast_or_null<Instruction>(object); I && isInstructionTriviallyDead(I))
+            {
+               RecursivelyDeleteTriviallyDeadInstructions(I);
+            }
          }
          if(markers.empty())
          {

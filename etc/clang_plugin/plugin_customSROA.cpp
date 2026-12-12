@@ -4133,7 +4133,7 @@ llvm::PassPluginLibraryInfo getCustomSROAInfo()
                  {
                     FunctionPassManager FPM_Static;
                     FPM_Static.addPass(llvm::LoopSimplifyPass());
-                    FPM_Static.addPass(llvm::StaticStatePromotionPass(partialModule_CSROA));
+                    FPM_Static.addPass(llvm::StaticStatePromotionPass(partialModule_CSROA, topFunctionName_CSROA));
                     MPM.addPass(llvm::createModuleToFunctionPassAdaptor(std::move(FPM_Static)));
                     MPM.addPass(llvm::VerifierPass());
                  }
@@ -4182,7 +4182,7 @@ llvm::PassPluginLibraryInfo getCustomSROAInfo()
                  // Alone, for the IR cases in panda_regressions/clang_plugins/static_state.
                  if(Name == "staticStatePromotion")
                  {
-                    FPM.addPass(llvm::StaticStatePromotionPass(partialModule_CSROA));
+                    FPM.addPass(llvm::StaticStatePromotionPass(partialModule_CSROA, topFunctionName_CSROA));
                     return true;
                  }
                  return false;

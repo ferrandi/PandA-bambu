@@ -29,11 +29,11 @@ file(MAKE_DIRECTORY "${WORK}")
 
 # Several cases: run this script on each one, and report the cases that fail.
 file(READ "${CASE}" _content)
-string(FIND "${_content}" "\n; CASE: " _first)
+# A newline in front, so that a case on the first line is found like the others.
+string(FIND "\n${_content}" "\n; CASE: " _first)
 if(NOT _first EQUAL -1 AND NOT IR_CASE_SECTION)
-   math(EXPR _start "${_first} + 1")
-   string(SUBSTRING "${_content}" 0 ${_start} _preamble)
-   string(SUBSTRING "${_content}" ${_start} -1 _rest)
+   string(SUBSTRING "${_content}" 0 ${_first} _preamble)
+   string(SUBSTRING "${_content}" ${_first} -1 _rest)
    set(_case_failures "")
    set(_case_count 0)
    while(NOT _rest STREQUAL "")
