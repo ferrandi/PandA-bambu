@@ -41,6 +41,7 @@
 #include "llvm/Support/Alignment.h"
 #include "llvm/Support/CommandLine.h"
 #include "llvm/Support/ErrorHandling.h"
+#include "llvm/Support/KnownBits.h"
 #include "llvm/Support/raw_ostream.h"
 
 #include <algorithm>
@@ -294,9 +295,15 @@ namespace
          return true;
       }
 
-      /// True when the index is known not to be negative.
+      /// True when the index is known not to be negative, as the GEP uses it: at the width of index_type, to which
+      /// the GEP truncates a wider index (an i64 index known not to be negative may be negative in 32 bits).
       bool nonNegative(const Value* index) const
       {
+         if(index->getType()->getScalarSizeInBits() > index_type->getBitWidth())
+         {
+            const auto known = computeKnownBits(index, DL);
+            return known.Zero[index_type->getBitWidth() - 1];
+         }
 #if LLVM_VERSION_MAJOR >= 18
          return isKnownNonNegative(index, SimplifyQuery(DL));
 #else
