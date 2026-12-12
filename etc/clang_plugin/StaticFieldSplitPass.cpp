@@ -535,6 +535,8 @@ namespace
          // An access through a union type: the object is also seen as another member, which the split ignores.
          if(containsUnion(SE))
          {
+            reason = "it is accessed through a union type, whose members overlap: the same bytes are also another "
+                     "member, which a split by field would separate";
             return false;
          }
          APInt offset(DL.getIndexTypeSizeInBits(GEP.getType()), 0);
@@ -943,11 +945,16 @@ namespace
       return name;
    }
 
-   bool candidate(const GlobalVariable& G)
+   /// The globals the pass would look at if they held no union.
+   bool candidateButUnions(const GlobalVariable& G)
    {
       return G.hasLocalLinkage() && !G.isThreadLocal() && !G.isExternallyInitialized() && !G.hasSection() &&
-             G.hasInitializer() && G.getName().substr(0, 5) != "llvm." && containsStruct(G.getValueType()) &&
-             !containsUnion(G.getValueType());
+             G.hasInitializer() && G.getName().substr(0, 5) != "llvm." && containsStruct(G.getValueType());
+   }
+
+   bool candidate(const GlobalVariable& G)
+   {
+      return candidateButUnions(G) && !containsUnion(G.getValueType());
    }
 
    void remarkNotSplit(const GlobalVariable& G, const std::string& why, const User* where)
@@ -1147,6 +1154,14 @@ PreservedAnalyses StaticFieldSplitPass::run(Module& M, ModuleAnalysisManager&)
       if(candidate(G))
       {
          globals.push_back(&G);
+      }
+      else if(transform_remarks::enabled() && !G.use_empty() && candidateButUnions(G) &&
+              containsUnion(G.getValueType()))
+      {
+         remarkNotSplit(G,
+                        "it holds a union, whose members overlap: the same bytes may be reached as another member, "
+                        "which a split by field would separate",
+                        *G.user_begin());
       }
    }
    bool changed = false;

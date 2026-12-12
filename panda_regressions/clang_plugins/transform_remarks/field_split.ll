@@ -157,3 +157,49 @@ entry:
   store i32 %v, ptr getelementptr inbounds (%struct.pair, ptr @p, i32 0, i32 1), align 4
   ret i32 %a
 }
+
+; CASE: remark_union
+; A global that holds a union is left alone: the remark says why, at its first use.
+; PASSES: staticFieldSplit,verify
+; ARGS: -panda-transform-remarks
+; EXPECT: @u = internal global %union.U
+; EXPECT-NOT: @u.f
+; EXPECT-STDERR: remark: static-field-split: in function 'f': static 'u' is not split into one object per field: it holds a union, whose members overlap
+target datalayout = "e-m:e-p:32:32-p270:32:32-p271:32:32-p272:64:64-i128:128-f64:32:64-f80:32-n8:16:32-S128"
+target triple = "i386-pc-linux-gnu"
+
+%struct.anon = type { [2 x i32], i32 }
+%union.U = type { %struct.anon }
+
+@u = internal global %union.U zeroinitializer, align 4
+
+define i32 @f(i32 %i, i32 %v) {
+entry:
+  store i32 %v, ptr getelementptr inbounds (%union.U, ptr @u, i32 0, i32 0, i32 1), align 4
+  %pw = getelementptr i32, ptr @u, i32 %i
+  %w = load i32, ptr %pw, align 4
+  ret i32 %w
+}
+
+; CASE: remark_union_access
+; A record without a union, reached through a GEP over a union type: another member may see the same bytes.
+; PASSES: staticFieldSplit,verify
+; ARGS: -panda-transform-remarks
+; EXPECT: @s = internal global %struct.pair
+; EXPECT-NOT: @s.f
+; EXPECT-STDERR: remark: static-field-split: in function 'f': static 's' is not split into one object per field: it is accessed through a union type, whose members overlap
+target datalayout = "e-m:e-p:32:32-p270:32:32-p271:32:32-p272:64:64-i128:128-f64:32:64-f80:32-n8:16:32-S128"
+target triple = "i386-pc-linux-gnu"
+
+%struct.pair = type { i32, i32 }
+%union.V = type { %struct.pair }
+
+@s = internal global %struct.pair zeroinitializer, align 4
+
+define i32 @f(i32 %v) {
+entry:
+  store i32 %v, ptr getelementptr inbounds (%struct.pair, ptr @s, i32 0, i32 1), align 4
+  %p = getelementptr inbounds %union.V, ptr @s, i32 0, i32 0, i32 1
+  %w = load i32, ptr %p, align 4
+  ret i32 %w
+}
