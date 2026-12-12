@@ -27,6 +27,7 @@ namespace
    {
       std::string bundle;
       unsigned int address_bits;
+      unsigned int backend_data_bits;
       unsigned int latency;
       unsigned int read_burst;
       unsigned int read_outstanding;
@@ -88,6 +89,7 @@ namespace
       }
       DuplexProfile profile{bundle,
                             parse_decimal(mod, "bambu_axi_address_bitsize", 32U, 64U),
+                            parse_decimal(mod, "bambu_axi_backend_data_bitsize", 32U, 1024U),
                             parse_decimal(mod, "bambu_axi_latency", 0U, UINT32_MAX),
                             parse_decimal(mod, "bambu_max_read_burst_length", panda::utility::axi_burst_length_min,
                                           panda::utility::axi_burst_length_max),
@@ -101,6 +103,10 @@ namespace
                                           panda::utility::axi_outstanding_max),
                             parse_decimal(mod, "bambu_write_fifo_depth", panda::utility::axi_fifo_depth_min,
                                           panda::utility::axi_fifo_depth_max)};
+      if(!panda::utility::is_axi_data_width_valid(profile.backend_data_bits))
+      {
+         THROW_ERROR_USAGE("Duplex AXI data width must be a power of two.");
+      }
       if(profile.address_bits != 32U && profile.address_bits != 64U)
       {
          THROW_ERROR_USAGE("Duplex m_axi address width must be 32 or 64 bits.");
@@ -186,7 +192,7 @@ void DuplexMAXIHDLGenerator::InternalExec(std::ostream& out, structural_objectRe
        {"bvalid", input, 0, port_o::port_interface::M_AXI_BVALID, false},
        {"arready", input, 0, port_o::port_interface::M_AXI_ARREADY, false},
        {"rid", input, 6, port_o::port_interface::M_AXI_RID, true},
-       {"rdata", input, 32, port_o::port_interface::M_AXI_RDATA, false},
+       {"rdata", input, profile.backend_data_bits, port_o::port_interface::M_AXI_RDATA, false},
        {"rresp", input, 2, port_o::port_interface::M_AXI_RRESP, false},
        {"rlast", input, 0, port_o::port_interface::M_AXI_RLAST, false},
        {"ruser", input, 1, port_o::port_interface::M_AXI_RUSER, true},
@@ -203,8 +209,8 @@ void DuplexMAXIHDLGenerator::InternalExec(std::ostream& out, structural_objectRe
        {"awregion", output, 4, port_o::port_interface::M_AXI_AWREGION, false},
        {"awuser", output, 1, port_o::port_interface::M_AXI_AWUSER, true},
        {"awvalid", output, 0, port_o::port_interface::M_AXI_AWVALID, false},
-       {"wdata", output, 32, port_o::port_interface::M_AXI_WDATA, false},
-       {"wstrb", output, 4, port_o::port_interface::M_AXI_WSTRB, true},
+       {"wdata", output, profile.backend_data_bits, port_o::port_interface::M_AXI_WDATA, false},
+       {"wstrb", output, profile.backend_data_bits / 8, port_o::port_interface::M_AXI_WSTRB, true},
        {"wlast", output, 0, port_o::port_interface::M_AXI_WLAST, false},
        {"wuser", output, 1, port_o::port_interface::M_AXI_WUSER, true},
        {"wvalid", output, 0, port_o::port_interface::M_AXI_WVALID, false},
@@ -247,13 +253,14 @@ void DuplexMAXIHDLGenerator::InternalExec(std::ostream& out, structural_objectRe
        << "wire [1:0] read_core_arburst;\n"
        << "wire read_core_arid, read_core_arvalid, read_core_rready;\n"
        << "wire write_core_done, write_core_fault;\n"
-       << "wire [31:0] write_core_result, write_core_wdata;\n"
+       << "wire [31:0] write_core_result;\n"
+       << "wire [" << profile.backend_data_bits - 1 << ":0] write_core_wdata;\n"
        << "wire [" << profile.address_bits - 1 << ":0] write_core_awaddr;\n"
        << "wire [7:0] write_core_awlen;\n"
        << "wire [2:0] write_core_awsize;\n"
        << "wire [1:0] write_core_awburst;\n"
        << "wire write_core_awid, write_core_awvalid, write_core_wlast, write_core_wvalid, write_core_bready;\n"
-       << "wire [3:0] write_core_wstrb;\n"
+       << "wire [" << profile.backend_data_bits / 8 - 1 << ":0] write_core_wstrb;\n"
        << "assign read_done = read_core_done;\n"
        << "assign read_result = read_core_result;\n"
        << "assign write_done = write_core_done;\n"
@@ -296,7 +303,8 @@ void DuplexMAXIHDLGenerator::InternalExec(std::ostream& out, structural_objectRe
        << "  .BITSIZE_in1(2), .BITSIZE_in2(32), .BITSIZE_in3(32), .BITSIZE_in4(" << profile.address_bits
        << "), .BITSIZE_in5(32), .BITSIZE_out1(32), .BITSIZE_m_axi_araddr(" << profile.address_bits
        << "), .BITSIZE_m_axi_arlen(8), .BITSIZE_m_axi_arsize(3), .BITSIZE_m_axi_arburst(2),\n"
-       << "  .BITSIZE_m_axi_arid(1), .BITSIZE_m_axi_rdata(32), .BITSIZE_m_axi_rresp(2), .BITSIZE_m_axi_rid(1)) "
+       << "  .BITSIZE_m_axi_arid(1), .BITSIZE_m_axi_rdata(" << profile.backend_data_bits
+       << "), .BITSIZE_m_axi_rresp(2), .BITSIZE_m_axi_rid(1)) "
           "read_engine (\n"
        << "  .clock(clock), .reset(reset_cache), .start(read_start), .peer_fault(read_peer_fault),\n"
        << "  .in1(read_opcode), .in2(read_size), .in3(read_data), .in4(read_address), .in5(read_count),\n"
@@ -315,7 +323,8 @@ void DuplexMAXIHDLGenerator::InternalExec(std::ostream& out, structural_objectRe
        << "  .BITSIZE_in1(2), .BITSIZE_in2(32), .BITSIZE_in3(32), .BITSIZE_in4(" << profile.address_bits
        << "), .BITSIZE_in5(32), .BITSIZE_out1(32), .BITSIZE_m_axi_awaddr(" << profile.address_bits
        << "), .BITSIZE_m_axi_awlen(8), .BITSIZE_m_axi_awsize(3), .BITSIZE_m_axi_awburst(2), .BITSIZE_m_axi_awid(1),\n"
-       << "  .BITSIZE_m_axi_wdata(32), .BITSIZE_m_axi_wstrb(4), .BITSIZE_m_axi_bresp(2), .BITSIZE_m_axi_bid(1)) "
+       << "  .BITSIZE_m_axi_wdata(" << profile.backend_data_bits << "), .BITSIZE_m_axi_wstrb("
+       << profile.backend_data_bits / 8 << "), .BITSIZE_m_axi_bresp(2), .BITSIZE_m_axi_bid(1)) "
           "write_engine (\n"
        << "  .clock(clock), .reset(reset_cache), .start(write_start), .peer_fault(write_peer_fault),\n"
        << "  .in1(write_opcode), .in2(write_size), .in3(write_data), .in4(write_address), .in5(write_count),\n"

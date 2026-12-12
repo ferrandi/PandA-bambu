@@ -61,13 +61,13 @@ exec "{sys.executable}" "$@"
         self.assertEqual(report.get("failures"), "0")
         self.assertEqual({case.get("name") for case in report.findall("testcase")}, {
             "fifo", "memory", "openmp", "offline-rtl", "offline-runners", "read-master", "write-master",
-            "vlog", "diagnostics", "widths", "duplex-core", "adapter-size", "memory-model"})
+            "vlog", "diagnostics", "widths", "width-conversion", "duplex-core", "adapter-size", "memory-model"})
         calls = self.calls.read_text().splitlines()
         self.assertNotIn("UNEXPECTED_BAMBU", calls)
-        self.assertEqual(len(calls), 11)
+        self.assertEqual(len(calls), 12)
         for name in ("run_read_burst_modelsim.sh", "run_write_burst_engine.sh", "run_duplex_core_tests.sh",
                      "run_adapter_size_guard.sh", "run_axi_width_contract.sh", "run_burst_fault_diagnostics.sh",
-                     "run_testbench_memaxi_model.sh", "run_vlog_portability.sh"):
+                     "run_testbench_memaxi_model.sh", "run_vlog_portability.sh", "run_burst_width_conversion.sh"):
             self.assertIn(name, calls)
         workflow = (ROOT / ".github/workflows/minimal.yml").read_text()
         job = workflow.split("  verilog-axi-burst:", 1)[1].split("  bambu-axi-burst:", 1)[0]

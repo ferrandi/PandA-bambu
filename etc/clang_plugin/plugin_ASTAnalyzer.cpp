@@ -443,7 +443,8 @@ class HLSPragmaHandler : public PragmaHandler
                const auto is_axi_profile_attr = attr_id == "num_read_outstanding" || attr_id == "num_write_outstanding" ||
                                                 attr_id == "read_fifo_depth" ||
                                                 attr_id == "write_burst_outstanding" ||
-                                                attr_id == "write_fifo_depth" || attr_id == "latency";
+                                                attr_id == "write_fifo_depth" || attr_id == "latency" ||
+                                                attr_id == "axi_data_width" || attr_id == "max_widen_bitwidth";
                const auto attr_loc = Tok.getLocation();
 
                PP.Lex(Tok);
@@ -1654,12 +1655,38 @@ class InterfaceHLSPragmaHandler : public HLSPragmaAnalyzer, public HLSPragmaPars
          }
          bundle_attrs.emplace(key_loc_t(profile_attr, attr_key.loc), normalized_value);
       };
+      const auto process_width_attr = [&](const key_loc_t& attr_key, const std::string& attr_value) {
+         const auto name = to_lower(attr_key.id);
+         const bool widening = name == "max_widen_bitwidth";
+         if(burst_mode == p.attrs.end() || burst_mode->second != "m_axi")
+         {
+            ReportError(attr_key.loc, name + " is only valid for mode=m_axi");
+            return;
+         }
+         std::uint32_t width = 0;
+         if(panda::utility::parse_axi_profile_decimal(attr_value, widening ? 0U : 8U, 1024U, width) !=
+                panda::utility::bounded_decimal_result::valid ||
+            (!(widening && width == 0) && !panda::utility::is_axi_data_width_valid(width)))
+         {
+            ReportError(attr_key.loc,
+                        name + (widening ? " must be 0 or a power of two in [8,1024] bits" :
+                                          " must be a power of two in [8,1024] bits"));
+            return;
+         }
+         const auto normalized_width = std::to_string(width);
+         const auto result = bundle_attrs.emplace(key_loc_t(name, attr_key.loc), normalized_width);
+         if(!result.second && result.first->second != normalized_width)
+         {
+            ReportError(attr_key.loc, "Conflicting " + name + " values in interface bundle '" + ifaceBundle + "'");
+         }
+      };
       for(auto& attr : p.attrs)
       {
          if(iequals(attr.first.id, "num_read_outstanding") || iequals(attr.first.id, "read_fifo_depth") ||
             iequals(attr.first.id, "num_write_outstanding") ||
             iequals(attr.first.id, "write_burst_outstanding") || iequals(attr.first.id, "write_fifo_depth") ||
-            iequals(attr.first.id, "latency"))
+            iequals(attr.first.id, "latency") || iequals(attr.first.id, "axi_data_width") ||
+            iequals(attr.first.id, "max_widen_bitwidth"))
          {
             // These attributes are validated below from the occurrence-preserving list.
          }
@@ -1720,6 +1747,10 @@ class InterfaceHLSPragmaHandler : public HLSPragmaAnalyzer, public HLSPragmaPars
          if(iequals(attr.first.id, "latency"))
          {
             process_latency_attr(attr.first, attr.second);
+         }
+         else if(iequals(attr.first.id, "axi_data_width") || iequals(attr.first.id, "max_widen_bitwidth"))
+         {
+            process_width_attr(attr.first, attr.second);
          }
          else
          {

@@ -80,7 +80,8 @@ namespace
       const auto& source_attributes = source_module->get_attribute_list();
       for(const auto& metadata_attribute :
           {"bambu_axi_burst_mode", "bambu_axi_bundle_name", "bambu_axi_duplex_role", "bambu_axi_duplex_aggregator",
-           "bambu_axi_address_bitsize", "bambu_axi_data_bitsize", "bambu_axi_latency", "bambu_max_read_burst_length",
+           "bambu_axi_address_bitsize", "bambu_axi_data_bitsize", "bambu_axi_backend_data_bitsize",
+           "bambu_axi_latency", "bambu_max_read_burst_length",
            "bambu_num_read_outstanding", "bambu_read_fifo_depth", "bambu_max_write_burst_length",
            "bambu_write_burst_outstanding", "bambu_write_fifo_depth"})
       {

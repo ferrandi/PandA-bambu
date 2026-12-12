@@ -115,10 +115,12 @@ writer_build="$TASK_OUT/build-writer"
 writer="$TASK_OUT/writer.sv"
 writer_tb="$SCRIPT_DIR/tb_writer_width_contract.sv"
 modelsim_compile "$writer_build" tb_writer_width_contract "$writer" "$writer_tb"
-compile_and_run "$writer_build" tb_writer_width_contract "$writer" "$writer_tb" 32 pass writer-32
-compile_and_run "$writer_build" tb_writer_width_contract "$writer" "$writer_tb" 8 \
-    'F1 writer supports 32-bit data beats only' writer-8
-compile_and_run "$writer_build" tb_writer_width_contract "$writer" "$writer_tb" 64 \
-    'F1 writer supports 32-bit data beats only' writer-64
+for width in 8 16 32 64 128 256 512 1024; do
+    compile_and_run "$writer_build" tb_writer_width_contract "$writer" "$writer_tb" "$width" pass "writer-$width"
+done
+for width in 24 2048; do
+    compile_and_run "$writer_build" tb_writer_width_contract "$writer" "$writer_tb" "$width" \
+        'BITSIZE_m_axi_wdata must be a power-of-two width in [8,1024]' "writer-$width"
+done
 
 echo "AXI_WIDTH_CONTRACT_PASS output=$TASK_OUT" | tee -a "$TASK_OUT/results.log"

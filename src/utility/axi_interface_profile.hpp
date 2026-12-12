@@ -27,6 +27,11 @@ namespace panda
       constexpr std::uint32_t axi_write_fifo_depth_default = 32U;
       constexpr std::uint32_t axi_latency_max = UINT32_MAX;
 
+      constexpr bool is_axi_data_width_valid(const std::uint64_t width)
+      {
+         return width >= 8U && width <= 1024U && (width & (width - 1U)) == 0;
+      }
+
       struct axi_read_profile
       {
          std::uint32_t max_burst_length = axi_burst_length_default;

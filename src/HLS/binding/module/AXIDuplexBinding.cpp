@@ -56,7 +56,8 @@ namespace AXIDuplexBinding
          }
          const std::vector<std::string> keys{
              "bambu_axi_bundle_name",        "bambu_axi_burst_mode",          "bambu_axi_duplex_aggregator",
-             "bambu_axi_address_bitsize",    "bambu_axi_data_bitsize",        "bambu_axi_latency",
+             "bambu_axi_address_bitsize",    "bambu_axi_data_bitsize",        "bambu_axi_backend_data_bitsize",
+             "bambu_axi_latency",
              "bambu_max_read_burst_length",  "bambu_num_read_outstanding",    "bambu_read_fifo_depth",
              "bambu_max_write_burst_length", "bambu_write_burst_outstanding", "bambu_write_fifo_depth"};
          std::map<std::string, std::string> result;
@@ -90,7 +91,8 @@ namespace AXIDuplexBinding
    bool metadata::operator==(const metadata& other) const
    {
       return bundle == other.bundle && aggregator == other.aggregator && address_bitsize == other.address_bitsize &&
-             data_bitsize == other.data_bitsize && latency == other.latency &&
+             data_bitsize == other.data_bitsize && backend_data_bitsize == other.backend_data_bitsize &&
+             latency == other.latency &&
              read_burst_length == other.read_burst_length && read_outstanding == other.read_outstanding &&
              read_fifo_depth == other.read_fifo_depth && write_burst_length == other.write_burst_length &&
              write_outstanding == other.write_outstanding && write_fifo_depth == other.write_fifo_depth;
@@ -102,6 +104,7 @@ namespace AXIDuplexBinding
               {"bambu_axi_duplex_aggregator", aggregator},
               {"bambu_axi_address_bitsize", STR(address_bitsize)},
               {"bambu_axi_data_bitsize", STR(data_bitsize)},
+              {"bambu_axi_backend_data_bitsize", STR(backend_data_bitsize)},
               {"bambu_axi_latency", STR(latency)},
               {"bambu_max_read_burst_length", STR(read_burst_length)},
               {"bambu_num_read_outstanding", STR(read_outstanding)},
@@ -148,6 +151,12 @@ namespace AXIDuplexBinding
          THROW_ERROR("Duplex AXI address width must be 32 or 64 bits");
       }
       result.data_bitsize = parse_decimal(get("bambu_axi_data_bitsize"), 32U, 32U, "bambu_axi_data_bitsize");
+      result.backend_data_bitsize = parse_decimal(get("bambu_axi_backend_data_bitsize"), result.data_bitsize, 1024U,
+                                                  "bambu_axi_backend_data_bitsize");
+      if(!panda::utility::is_axi_data_width_valid(result.backend_data_bitsize))
+      {
+         THROW_ERROR("Duplex AXI data width must be a power of two");
+      }
       FunctionArchitecture::iface_attrs latency_attrs;
       latency_attrs[FunctionArchitecture::iface_latency] = get("bambu_axi_latency");
       result.latency = ParseAXIInterfaceLatency(latency_attrs, result.bundle);
@@ -460,9 +469,9 @@ namespace AXIDuplexBinding
             if(tag == port_interface::M_AXI_AWADDR || tag == port_interface::M_AXI_ARADDR)
                return address_bits;
             if(tag == port_interface::M_AXI_WDATA || tag == port_interface::M_AXI_RDATA)
-               return data_bits;
+               return profile.backend_data_bitsize;
             if(tag == port_interface::M_AXI_WSTRB)
-               return data_bits / 8U;
+               return profile.backend_data_bitsize / 8U;
             if(tag == port_interface::M_AXI_AWLEN || tag == port_interface::M_AXI_ARLEN)
                return 8U;
             if(tag == port_interface::M_AXI_AWSIZE || tag == port_interface::M_AXI_ARSIZE ||

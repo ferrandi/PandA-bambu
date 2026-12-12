@@ -288,11 +288,25 @@ def check_no_engine(root: Path, kind: str, reason: str | None, direction: str,
         need("AXI burst type is FIXED" in logs, "FIXED fallback explanation is absent")
 
 
+def check_axi_width(root: Path, bundle: str, width: int, max_widen_bitwidth: int) -> None:
+    _, rtl, xml_path = artifacts(root)
+    architecture = ET.parse(xml_path).getroot()
+    bundles = [node for node in architecture.findall(".//bundle") if node.get("name") == bundle]
+    need(len(bundles) == 1, f"architecture.xml must contain exactly bundle {bundle}")
+    need(bundles[0].get("max_widen_bitwidth") == str(max_widen_bitwidth),
+         f"architecture bundle {bundle} did not retain max_widen_bitwidth={max_widen_bitwidth}")
+    for direction, signal, bits in (("input", "rdata", width), ("output", "wdata", width),
+                                    ("output", "wstrb", width // 8)):
+        name = f"m_axi_{bundle}_{signal}"
+        port = rf"^\s*{direction}\s+\[{bits - 1}:0\]\s+{re.escape(name)}\s*;"
+        need(re.search(port, rtl, re.MULTILINE) is not None, f"expected {bits}-bit RTL port {name}")
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("kind", choices=("read", "write", "duplex", "fallback", "optout",
                                           "fixed", "no-access", "rtl-fallback", "rtl-equal",
-                                          "rtl-different"))
+                                          "rtl-different", "axi-width"))
     parser.add_argument("output", type=Path)
     parser.add_argument("--compare", type=Path)
     parser.add_argument("--bundle", default="data")
@@ -306,13 +320,19 @@ def main() -> int:
     parser.add_argument("--write-fifo", type=int, default=32)
     parser.add_argument("--read-burst-origin", default="default")
     parser.add_argument("--write-burst-origin", default="default")
+    parser.add_argument("--axi-width", type=int)
+    parser.add_argument("--max-widen-bitwidth", type=int)
     args = parser.parse_args()
     try:
         if args.kind in {"rtl-equal", "rtl-different"}:
             need(args.compare is not None, f"{args.kind} requires --compare")
             compare_rtl(args.output, args.compare, args.kind == "rtl-equal")
             return 0
-        if args.kind in {"read", "write", "duplex"}:
+        if args.kind == "axi-width":
+            need(args.axi_width is not None and args.max_widen_bitwidth is not None,
+                 "axi-width requires --axi-width and --max-widen-bitwidth")
+            check_axi_width(args.output, args.bundle, args.axi_width, args.max_widen_bitwidth)
+        elif args.kind in {"read", "write", "duplex"}:
             check_profile(args.output, args.kind, args.bundle, args.read_fifo, args.write_fifo,
                           args.read_burst, args.read_outstanding, args.write_burst,
                           args.write_outstanding, args.read_burst_origin, args.write_burst_origin)
