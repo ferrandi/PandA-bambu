@@ -4158,13 +4158,13 @@ llvm::PassPluginLibraryInfo getCustomSROAInfo()
                     MPM.addPass(llvm::ScalarizeSingletonBanksPass());
                     return true;
                  }
-                 // DFConstArgPass alone, for the IR cases in etc/clang_plugin/test_DFConstArgPass.
+                 // DFConstArgPass alone, for the IR cases in panda_regressions/clang_plugins/dfconstarg.
                  if(Name == "dfConstArg")
                  {
                     MPM.addPass(llvm::DFConstArgPass(topFunctionName_CSROA, pandaTempPath, partialModule_CSROA));
                     return true;
                  }
-                 // The copy loop passes alone, for the IR cases in etc/clang_plugin/test_CopyLoopForwarding.
+                 // The copy loop passes alone, for the IR cases in panda_regressions/clang_plugins/copy_loop.
                  if(Name == "implicitCopyLoopMark")
                  {
                     MPM.addPass(llvm::ImplicitCopyLoopMarkPass(pandaTempPath));
@@ -4179,7 +4179,7 @@ llvm::PassPluginLibraryInfo getCustomSROAInfo()
                     FPM.addPass(llvm::CopyLoopForwardingPass(implicitCopyUnrollMax));
                     return true;
                  }
-                 // Alone, for the IR cases in etc/clang_plugin/test_StaticStatePromotion.
+                 // Alone, for the IR cases in panda_regressions/clang_plugins/static_state.
                  if(Name == "staticStatePromotion")
                  {
                     FPM.addPass(llvm::StaticStatePromotionPass());

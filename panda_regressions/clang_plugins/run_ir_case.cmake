@@ -1,6 +1,9 @@
-# Runs one pass of the customSROA plugin (DFConstArgPass by default) on one IR case and checks the result.
+# Runs passes of the customSROA plugin (DFConstArgPass by default) on IR cases and checks the result.
 #
-#   cmake -DOPT=<opt> -DPLUGIN=<opt_plugin_customSROA.so> -DCASE=<dir>/<name>.ll -DWORK=<dir> -P run_case.cmake
+#   cmake -DOPT=<opt> -DPLUGIN=<opt_plugin_customSROA.so> -DCASE=<dir>/<name>.ll -DWORK=<dir> -P run_ir_case.cmake
+#
+# A file may hold several cases, each a whole module that starts with a line "; CASE: <case name>": the text before
+# the first one is put in front of each case, and each case runs on its own, in WORK/<case name>.
 #
 # <name>.xml, when it exists, is copied to WORK/architecture.xml before the run. Directives, as comments in <name>.ll:
 #   ; PASSES: <opt pipeline>   default: dfConstArg,verify
@@ -23,6 +26,49 @@ get_filename_component(_dir "${CASE}" DIRECTORY)
 get_filename_component(_name "${CASE}" NAME_WE)
 file(REMOVE_RECURSE "${WORK}")
 file(MAKE_DIRECTORY "${WORK}")
+
+# Several cases: run this script on each one, and report the cases that fail.
+file(READ "${CASE}" _content)
+string(FIND "${_content}" "\n; CASE: " _first)
+if(NOT _first EQUAL -1 AND NOT IR_CASE_SECTION)
+   math(EXPR _start "${_first} + 1")
+   string(SUBSTRING "${_content}" 0 ${_start} _preamble)
+   string(SUBSTRING "${_content}" ${_start} -1 _rest)
+   set(_case_failures "")
+   set(_case_count 0)
+   while(NOT _rest STREQUAL "")
+      string(FIND "${_rest}" "\n; CASE: " _next)
+      if(_next EQUAL -1)
+         set(_section "${_rest}")
+         set(_rest "")
+      else()
+         math(EXPR _next "${_next} + 1")
+         string(SUBSTRING "${_rest}" 0 ${_next} _section)
+         string(SUBSTRING "${_rest}" ${_next} -1 _rest)
+      endif()
+      if(NOT _section MATCHES "^; CASE: ([A-Za-z0-9_]+)")
+         message(FATAL_ERROR "${CASE}: a case without a name")
+      endif()
+      set(_case "${CMAKE_MATCH_1}")
+      math(EXPR _case_count "${_case_count} + 1")
+      file(MAKE_DIRECTORY "${WORK}/${_case}")
+      file(WRITE "${WORK}/${_case}/${_case}.ll" "${_preamble}${_section}")
+      execute_process(
+         COMMAND "${CMAKE_COMMAND}" "-DOPT=${OPT}" "-DPLUGIN=${PLUGIN}" "-DCASE=${WORK}/${_case}/${_case}.ll"
+                 "-DWORK=${WORK}/${_case}/run" -DIR_CASE_SECTION=ON -P "${CMAKE_CURRENT_LIST_FILE}"
+         RESULT_VARIABLE _case_rc
+         OUTPUT_VARIABLE _case_out
+         ERROR_VARIABLE _case_err)
+      if(NOT _case_rc EQUAL 0)
+         string(APPEND _case_failures "${_case_out}${_case_err}")
+      endif()
+   endwhile()
+   if(_case_failures)
+      message(FATAL_ERROR "${_name}: failing cases\n${_case_failures}")
+   endif()
+   message(STATUS "${_name}: ${_case_count} cases passed")
+   return()
+endif()
 if(EXISTS "${_dir}/${_name}.xml")
    configure_file("${_dir}/${_name}.xml" "${WORK}/architecture.xml" COPYONLY)
 endif()
@@ -57,6 +103,8 @@ foreach(_line IN LISTS _lines)
       list(APPEND _expect_xml_not "${_value}")
    elseif(_key STREQUAL "EXPECT-ERROR")
       list(APPEND _expect_error "${_value}")
+   elseif(_key STREQUAL "CASE")
+      # The name of a case of a file with several cases.
    else()
       message(FATAL_ERROR "${CASE}: unknown directive ${_key}")
    endif()

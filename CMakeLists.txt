@@ -571,7 +571,7 @@ foreach(_ver RANGE 4 30)
 endforeach()
 
 # DFConstArgPass run alone on small IR cases, one test per case and LLVM version (the pass needs LLVM >= 13).
-file(GLOB _dfconstarg_cases CONFIGURE_DEPENDS "${CMAKE_SOURCE_DIR}/etc/clang_plugin/test_DFConstArgPass/*.ll")
+file(GLOB _dfconstarg_cases CONFIGURE_DEPENDS "${CMAKE_SOURCE_DIR}/panda_regressions/clang_plugins/dfconstarg/*.ll")
 foreach(_ver RANGE 13 30)
    if(BUILD_TESTING AND TARGET clang_plugin_${_ver}_opt_customsroa AND PANDA_CLANG${_ver}_LLVMOPT)
       foreach(_case IN LISTS _dfconstarg_cases)
@@ -580,7 +580,7 @@ foreach(_ver RANGE 13 30)
             COMMAND "${CMAKE_COMMAND}" "-DOPT=${PANDA_CLANG${_ver}_LLVMOPT}"
                     "-DPLUGIN=$<TARGET_FILE:clang_plugin_${_ver}_opt_customsroa>" "-DCASE=${_case}"
                     "-DWORK=${CMAKE_BINARY_DIR}/dfconstarg_tests/clang${_ver}/${_case_name}"
-                    -P "${CMAKE_SOURCE_DIR}/etc/clang_plugin/test_DFConstArgPass/run_case.cmake")
+                    -P "${CMAKE_SOURCE_DIR}/panda_regressions/clang_plugins/run_ir_case.cmake")
          set_tests_properties(dfconstarg_${_case_name}_clang${_ver} PROPERTIES
             LABELS "frontend;dfconstarg;clang-${_ver}" TIMEOUT 60)
       endforeach()
@@ -589,7 +589,7 @@ endforeach()
 
 # CopyLoopForwardingPass and ImplicitCopyLoopMarkPass on small IR cases, with the runner of the DFConstArgPass cases
 # (PASSES directive in each case). The cases use opaque pointers: LLVM >= 16.
-file(GLOB _copy_loop_cases CONFIGURE_DEPENDS "${CMAKE_SOURCE_DIR}/etc/clang_plugin/test_CopyLoopForwarding/*.ll")
+file(GLOB _copy_loop_cases CONFIGURE_DEPENDS "${CMAKE_SOURCE_DIR}/panda_regressions/clang_plugins/copy_loop/*.ll")
 foreach(_ver RANGE 16 30)
    if(BUILD_TESTING AND TARGET clang_plugin_${_ver}_opt_customsroa AND PANDA_CLANG${_ver}_LLVMOPT)
       foreach(_case IN LISTS _copy_loop_cases)
@@ -598,41 +598,32 @@ foreach(_ver RANGE 16 30)
             COMMAND "${CMAKE_COMMAND}" "-DOPT=${PANDA_CLANG${_ver}_LLVMOPT}"
                     "-DPLUGIN=$<TARGET_FILE:clang_plugin_${_ver}_opt_customsroa>" "-DCASE=${_case}"
                     "-DWORK=${CMAKE_BINARY_DIR}/copy_loop_tests/clang${_ver}/${_case_name}"
-                    -P "${CMAKE_SOURCE_DIR}/etc/clang_plugin/test_DFConstArgPass/run_case.cmake")
+                    -P "${CMAKE_SOURCE_DIR}/panda_regressions/clang_plugins/run_ir_case.cmake")
          set_tests_properties(copy_loop_${_case_name}_clang${_ver} PROPERTIES
             LABELS "frontend;copy_loop;clang-${_ver}" TIMEOUT 60)
       endforeach()
    endif()
 endforeach()
 
-# StaticStatePromotionPass on small IR cases, with the same runner. Opaque pointers: LLVM >= 16.
-file(GLOB _static_state_cases CONFIGURE_DEPENDS "${CMAKE_SOURCE_DIR}/etc/clang_plugin/test_StaticStatePromotion/*.ll")
-foreach(_ver RANGE 16 30)
+# StaticStatePromotionPass on small IR cases, with the same runner. The *_typed.ll cases use typed pointers, as bambu
+# asks of clang up to 16 (LLVM 13 to 16 read them); the others use opaque pointers (LLVM >= 16).
+file(GLOB _static_state_cases CONFIGURE_DEPENDS "${CMAKE_SOURCE_DIR}/panda_regressions/clang_plugins/static_state/*.ll")
+foreach(_ver RANGE 13 30)
    if(BUILD_TESTING AND TARGET clang_plugin_${_ver}_opt_customsroa AND PANDA_CLANG${_ver}_LLVMOPT)
       foreach(_case IN LISTS _static_state_cases)
          get_filename_component(_case_name "${_case}" NAME_WE)
+         if(_case_name MATCHES "_typed$")
+            if(_ver GREATER 16)
+               continue()
+            endif()
+         elseif(_ver LESS 16)
+            continue()
+         endif()
          add_test(NAME static_state_${_case_name}_clang${_ver}
             COMMAND "${CMAKE_COMMAND}" "-DOPT=${PANDA_CLANG${_ver}_LLVMOPT}"
                     "-DPLUGIN=$<TARGET_FILE:clang_plugin_${_ver}_opt_customsroa>" "-DCASE=${_case}"
                     "-DWORK=${CMAKE_BINARY_DIR}/static_state_tests/clang${_ver}/${_case_name}"
-                    -P "${CMAKE_SOURCE_DIR}/etc/clang_plugin/test_DFConstArgPass/run_case.cmake")
-         set_tests_properties(static_state_${_case_name}_clang${_ver} PROPERTIES
-            LABELS "frontend;static_state;clang-${_ver}" TIMEOUT 60)
-      endforeach()
-   endif()
-endforeach()
-# The same cases with typed pointers, for the LLVM versions that still use them (clang 13, the libbambu default).
-file(GLOB _static_state_typed_cases CONFIGURE_DEPENDS
-     "${CMAKE_SOURCE_DIR}/etc/clang_plugin/test_StaticStatePromotion/typed/*.ll")
-foreach(_ver RANGE 13 14)
-   if(BUILD_TESTING AND TARGET clang_plugin_${_ver}_opt_customsroa AND PANDA_CLANG${_ver}_LLVMOPT)
-      foreach(_case IN LISTS _static_state_typed_cases)
-         get_filename_component(_case_name "${_case}" NAME_WE)
-         add_test(NAME static_state_${_case_name}_clang${_ver}
-            COMMAND "${CMAKE_COMMAND}" "-DOPT=${PANDA_CLANG${_ver}_LLVMOPT}"
-                    "-DPLUGIN=$<TARGET_FILE:clang_plugin_${_ver}_opt_customsroa>" "-DCASE=${_case}"
-                    "-DWORK=${CMAKE_BINARY_DIR}/static_state_tests/clang${_ver}/${_case_name}"
-                    -P "${CMAKE_SOURCE_DIR}/etc/clang_plugin/test_DFConstArgPass/run_case.cmake")
+                    -P "${CMAKE_SOURCE_DIR}/panda_regressions/clang_plugins/run_ir_case.cmake")
          set_tests_properties(static_state_${_case_name}_clang${_ver} PROPERTIES
             LABELS "frontend;static_state;clang-${_ver}" TIMEOUT 60)
       endforeach()
