@@ -27,7 +27,7 @@ runs:
   using: "composite"
   steps:
     - name: Checkout repository
-      uses: actions/checkout@v5
+      uses: ./.github/actions/checkout-submodules
       with:
         submodules: ${{ inputs.submodules }}
     - name: Download PandA distribution
