@@ -94,8 +94,10 @@
 #include <llvm/Transforms/Scalar/JumpThreading.h>
 #include <llvm/Transforms/Scalar/LICM.h>
 #include <llvm/Transforms/Scalar/LoopDeletion.h>
+#if PANDA_LLVM_CLANG_MAJOR >= 16
 #include <llvm/Transforms/Scalar/LoopFlatten.h>
 #include <llvm/Transforms/Scalar/LoopFuse.h>
+#endif
 #include <llvm/Transforms/Scalar/LoopRotation.h>
 #include <llvm/Transforms/Scalar/MemCpyOptimizer.h>
 #include <llvm/Transforms/Scalar/MergedLoadStoreMotion.h>
@@ -851,7 +853,10 @@ llvm::PassPluginLibraryInfo getdumpSSAPluginInfo()
                 LPM2.addPass(llvm::LoopRotatePass());
                 FPM2.addPass(llvm::createFunctionToLoopPassAdaptor(std::move(LPM2), /*UseMemorySSA=*/false,
                                                                    /*UseBlockFrequencyInfo=*/true));
+#if PANDA_LLVM_CLANG_MAJOR >= 16
+                // Before LLVM 16, LoopFuse fuses a guarded loop with an unguarded one that follows it, and crashes.
                 FPM2.addPass(llvm::LoopFusePass());
+#endif
                 FPM2.addPass(llvm::JumpThreadingPass());
                 MPM.addPass(llvm::createModuleToFunctionPassAdaptor(std::move(FPM2)));
                 // MPM.addPass(llvm::PrintModulePass(llvm::errs()));

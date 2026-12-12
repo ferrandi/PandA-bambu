@@ -346,6 +346,7 @@ set(PANDA_UNIT_TEST_SOURCES
    "${CMAKE_CURRENT_SOURCE_DIR}/../panda_unit/algorithms/BasicBlockReachability.cpp"
    "${CMAKE_CURRENT_SOURCE_DIR}/../panda_unit/algorithms/Dominance.cpp"
    "${CMAKE_CURRENT_SOURCE_DIR}/../panda_unit/algorithms/Loops.cpp"
+   "${CMAKE_CURRENT_SOURCE_DIR}/../panda_unit/algorithms/RangeAnalysisMeet.cpp"
    "${CMAKE_CURRENT_SOURCE_DIR}/../panda_unit/algorithms/SdcSolver.cpp"
    "${CMAKE_CURRENT_SOURCE_DIR}/../panda_unit/utility/APInt.cpp"
    "${CMAKE_CURRENT_SOURCE_DIR}/../panda_unit/utility/AreaEstimation.cpp"
