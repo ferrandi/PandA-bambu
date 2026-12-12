@@ -9,5 +9,5 @@ int main()
       A[i] = (short int)i;
    }
 
-   return read(A);
+   return read_data(A);
 }
