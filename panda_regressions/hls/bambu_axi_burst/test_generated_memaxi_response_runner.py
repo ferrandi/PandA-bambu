@@ -28,7 +28,7 @@ def validate_transcript(transcript: str, raw_status: str, status: str, mode: str
     proc_warning = re.compile(
         r'^\*\* Warning: \(vsim-7\) Failed to open process file "/proc/[0-9]+/stat" in read mode\.$')
     proc_warning_detail = "Operation not permitted. (errno = EPERM)"
-    license_warning = re.compile(r"^\*\* Warning: License feature '[^']+' will expire in [0-9]+ days\.$")
+    license_warning = re.compile(r"^\*\* Warning: License feature '[^']+' will expire (?:in [0-9]+ days?|today)\.$")
     for index, line in enumerate(lines):
         if license_warning.fullmatch(line):
             continue
@@ -351,6 +351,8 @@ class GeneratedMemaxiResponseRunnerContract(unittest.TestCase):
         warning = "** Warning: License feature 'msimhdlsim' will expire in 14 days."
         self.check("read", "control", transcript + "\n" + warning)
         self.check("read", "control", transcript + "\n# " + warning)
+        for notice in ("will expire in 1 day", "will expire today"):
+            self.check("read", "control", transcript + "\n" + warning.replace("will expire in 14 days", notice))
         for invalid in ("** Warning: License checkout failed.",
                         warning.replace("will expire in 14 days", "has expired"),
                         warning + "\n** Warning: synthetic warning",
