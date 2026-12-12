@@ -4182,7 +4182,7 @@ llvm::PassPluginLibraryInfo getCustomSROAInfo()
                  // Alone, for the IR cases in panda_regressions/clang_plugins/static_state.
                  if(Name == "staticStatePromotion")
                  {
-                    FPM.addPass(llvm::StaticStatePromotionPass());
+                    FPM.addPass(llvm::StaticStatePromotionPass(partialModule_CSROA));
                     return true;
                  }
                  return false;
