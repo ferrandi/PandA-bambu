@@ -11,7 +11,7 @@
 ; EXPECT: call void @use_nocapture(ptr %tmp)
 ; EXPECT-STDERR: remark: copy-loop-forwarding: in function 'f': the copy of 8 bytes from local 'src' to local 'tmp' stays a loop with a memory on each side
 ; EXPECT-STDERR: the reads cannot use the source (the destination is used in a way that is not a read: it is passed to 'use_nocapture', which may write it or keep its address)
-; EXPECT-STDERR: the source cannot be built in place in the destination (the destination is not a local object that stays whole - it is passed to a call
+; EXPECT-STDERR: the source cannot be built in place in the destination (the destination is a local object that may not stay whole - it is passed to a call
 %struct.pack = type { [4 x i16] }
 
 declare void @use_nocapture(ptr nocapture)

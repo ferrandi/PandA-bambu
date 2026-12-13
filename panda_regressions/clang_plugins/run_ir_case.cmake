@@ -20,6 +20,9 @@
 #   ; EXPECT-ERROR: <text>    opt fails and its error output contains <text>
 #   ; EXPECT-STDERR: <text>   opt succeeds and its error output contains <text> (the remarks of -panda-transform-remarks)
 #   ; EXPECT-STDERR-NOT: <text>  opt succeeds and its error output does not contain <text>
+# When the arguments hold -panda-transform-remarks, opt runs a second time without it, in WORK/no_remarks, and both its
+# output IR (but the ModuleID and source_filename lines) and its architecture.xml must be the same: the remarks must
+# not change what the passes do.
 # Otherwise opt must succeed, and the output must also pass the verifier in a separate opt run.
 cmake_minimum_required(VERSION 3.16)
 
@@ -165,6 +168,40 @@ else()
    set(_xml "")
    if(EXISTS "${WORK}/architecture.xml")
       file(READ "${WORK}/architecture.xml" _xml)
+   endif()
+   if("-panda-transform-remarks" IN_LIST _args)
+      set(_plain_args ${_args})
+      list(REMOVE_ITEM _plain_args "-panda-transform-remarks")
+      set(_plain_work "${WORK}/no_remarks")
+      file(MAKE_DIRECTORY "${_plain_work}")
+      if(EXISTS "${_dir}/${_name}.xml")
+         configure_file("${_dir}/${_name}.xml" "${_plain_work}/architecture.xml" COPYONLY)
+      endif()
+      set(_plain_out "${_plain_work}/${_name}.out.ll")
+      execute_process(
+         COMMAND "${OPT}" "-load=${PLUGIN}" "-load-pass-plugin=${PLUGIN}" "-passes=${_passes}"
+                 "-panda-outputdir-csroa=${_plain_work}" "-panda-TFN-csroa=top" ${_plain_args} -S -o "${_plain_out}"
+                 "${CASE}"
+         RESULT_VARIABLE _plain_rc
+         ERROR_VARIABLE _plain_err)
+      if(NOT _plain_rc EQUAL 0)
+         list(APPEND _failures "opt fails without -panda-transform-remarks: ${_plain_err}")
+      else()
+         file(STRINGS "${_out}" _with_lines)
+         file(STRINGS "${_plain_out}" _plain_lines)
+         list(FILTER _with_lines EXCLUDE REGEX "ModuleID = |^source_filename = ")
+         list(FILTER _plain_lines EXCLUDE REGEX "ModuleID = |^source_filename = ")
+         if(NOT _with_lines STREQUAL _plain_lines)
+            list(APPEND _failures "the output IR differs without -panda-transform-remarks (${_plain_out})")
+         endif()
+         set(_plain_xml "")
+         if(EXISTS "${_plain_work}/architecture.xml")
+            file(READ "${_plain_work}/architecture.xml" _plain_xml)
+         endif()
+         if(NOT _xml STREQUAL _plain_xml)
+            list(APPEND _failures "architecture.xml differs without -panda-transform-remarks")
+         endif()
+      endif()
    endif()
    foreach(_text IN LISTS _expect)
       string(FIND "${_ir}" "${_text}" _pos)
