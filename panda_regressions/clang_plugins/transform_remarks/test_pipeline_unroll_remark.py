@@ -3,7 +3,8 @@
 """Check the remark of the ASTAnalyzer plugin on a loop of a pipelined function that keeps its own unroll request.
 
 '#pragma HLS pipeline' on a function asks for the full unrolling of all its loops, but a loop with its own unroll
-request (a factor, or no unrolling) keeps it, and bambu does not pipeline a function that still has a loop. With
+request (a factor, or no unrolling) keeps it, and bambu does not pipeline a function that still has a loop. A factor
+that reaches the trip count of a for loop of constant bounds unrolls it fully, and gets no remark. With
 -transform-remarks (bambu passes it at verbosity 4 or higher) the plugin says so on the lines marked REMARK, once each,
 in C and in a C++ function template instantiated twice. Without the option it prints nothing, and the IR is the same.
 """
@@ -29,6 +30,12 @@ int pipelined(const int a[8])
 #pragma HLS unroll
    for(int i = 0; i < 8; i++)
       s -= a[i];
+#pragma HLS unroll factor=8
+   for(int i = 0; i < 8; i++)
+      s += 2 * a[i];
+#pragma HLS unroll factor=4
+   for(int i = 0; i <= 3; i++)
+      s += 3 * a[i];
    for(int i = 0; i < 8; i++)
       s += i;
    return s;

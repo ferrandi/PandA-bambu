@@ -26,3 +26,29 @@ entry:
   %r = zext i8 %v to i32
   ret i32 %r
 }
+
+; CASE: remark_whole_copy_typed
+; t = s for struct { int a, b; } with typed pointers: the copy reads and writes the records through casts to i64*.
+; PASSES: staticFieldSplit,verify
+; ARGS: -panda-transform-remarks
+; EXPECT: @s = internal global %struct.pair
+; EXPECT-STDERR: static 's' is not split into one object per field: a record in it is read or written as a whole
+; EXPECT-STDERR: static 't' is not split into one object per field: a record in it is read or written as a whole
+target datalayout = "e-m:e-p:32:32-p270:32:32-p271:32:32-p272:64:64-i128:128-f64:32:64-f80:32-n8:16:32-S128"
+target triple = "i386-pc-linux-gnu"
+
+%struct.pair = type { i32, i32 }
+
+@s = internal global %struct.pair zeroinitializer, align 4
+@t = internal global %struct.pair zeroinitializer, align 4
+
+define i32 @f(i32 %x) {
+entry:
+  %a = load i32, i32* getelementptr inbounds (%struct.pair, %struct.pair* @s, i32 0, i32 0), align 4
+  %a1 = add i32 %a, %x
+  store i32 %a1, i32* getelementptr inbounds (%struct.pair, %struct.pair* @s, i32 0, i32 0), align 4
+  %w = load i64, i64* bitcast (%struct.pair* @s to i64*), align 4
+  store i64 %w, i64* bitcast (%struct.pair* @t to i64*), align 4
+  %tb = load i32, i32* getelementptr inbounds (%struct.pair, %struct.pair* @t, i32 0, i32 1), align 4
+  ret i32 %tb
+}

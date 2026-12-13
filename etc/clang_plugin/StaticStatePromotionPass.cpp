@@ -362,8 +362,10 @@ namespace
             bambu_ac_channel_primitives::Op::None)
          {
             return rejection.fail("the loop accesses a channel (" + calleeName(CB) +
-                                      "), and the function may run as more than one instance (it has several call "
-                                      "sites, or its address is taken), which may synchronize through the channel",
+                                      "), and the function may run as more than one instance, which may synchronize "
+                                      "through the channel: it or a function that calls it has several call sites, "
+                                      "has its address taken or is recursive, or, in a file compiled on its own, may "
+                                      "be called from the other files",
                                   &CB);
          }
          return rejection.fail("the loop calls " + calleeName(CB) +

@@ -187,7 +187,7 @@ entry:
 ; ARGS: -panda-transform-remarks
 ; EXPECT: @s = internal global %struct.pair
 ; EXPECT-NOT: @s.f
-; EXPECT-STDERR: remark: static-field-split: in function 'f': static 's' is not split into one object per field: it is accessed through a union type, whose members overlap
+; EXPECT-STDERR: remark: static-field-split: in function 'f': static 's' is not split into one object per field: it is accessed through a union, whose members overlap
 target datalayout = "e-m:e-p:32:32-p270:32:32-p271:32:32-p272:64:64-i128:128-f64:32:64-f80:32-n8:16:32-S128"
 target triple = "i386-pc-linux-gnu"
 
@@ -202,4 +202,100 @@ entry:
   %p = getelementptr inbounds %union.V, ptr @s, i32 0, i32 0, i32 1
   %w = load i32, ptr %p, align 4
   ret i32 %w
+}
+
+; CASE: remark_literal_array_silent
+; static const unsigned char tab[64] = {8, 7, 6, 6, 5, 5, 5, 5}: clang gives it a literal struct type, an array of
+; the given values and an array of zeros. It is left whole, as every literal struct, but it has no field to split: no
+; remark.
+; PASSES: staticFieldSplit,verify
+; ARGS: -panda-transform-remarks
+; EXPECT: @tab = internal constant <{ [8 x i8], [56 x i8] }>
+; EXPECT-STDERR-NOT: remark:
+target datalayout = "e-m:e-p:32:32-p270:32:32-p271:32:32-p272:64:64-i128:128-f64:32:64-f80:32-n8:16:32-S128"
+target triple = "i386-pc-linux-gnu"
+
+@tab = internal constant <{ [8 x i8], [56 x i8] }> <{ [8 x i8] c"\08\07\06\06\05\05\05\05", [56 x i8] zeroinitializer }>, align 1
+
+define i32 @top(i32 %i) {
+entry:
+  %m = and i32 %i, 63
+  %p = getelementptr inbounds [64 x i8], ptr @tab, i32 0, i32 %m
+  %v = load i8, ptr %p, align 1
+  %r = zext i8 %v to i32
+  ret i32 %r
+}
+
+; CASE: remark_literal_union
+; An initialized union, which clang 19 gives a literal struct type: the remark says the type does not tell the fields
+; apart, not that it holds a union.
+; PASSES: staticFieldSplit,verify
+; ARGS: -panda-transform-remarks
+; EXPECT: @u2 = internal global { { [2 x i32], i32 } }
+; EXPECT-STDERR: static 'u2' is not split into one object per field: it holds a literal struct type, as clang gives to an initialized union or to an aggregate initialized in parts
+target datalayout = "e-m:e-p:32:32-p270:32:32-p271:32:32-p272:64:64-i128:128-f64:32:64-f80:32-n8:16:32-S128"
+target triple = "i386-pc-linux-gnu"
+
+@u2 = internal global { { [2 x i32], i32 } } { { [2 x i32], i32 } { [2 x i32] [i32 1, i32 2], i32 3 } }, align 4
+
+define i32 @g(i32 %i, i32 %v) {
+entry:
+  store i32 %v, ptr getelementptr inbounds (i8, ptr @u2, i32 8), align 4
+  %pw = getelementptr i32, ptr @u2, i32 %i
+  %w = load i32, ptr %pw, align 4
+  ret i32 %w
+}
+
+; CASE: remark_whole_copy_wide
+; t = s for struct { int a, b; }, which InstCombine turns into one i64 load and one i64 store: the record is read and
+; written as a whole.
+; PASSES: staticFieldSplit,verify
+; ARGS: -panda-transform-remarks
+; EXPECT: @s = internal global %struct.pair
+; EXPECT: @t = internal global %struct.pair
+; EXPECT-STDERR: static 's' is not split into one object per field: a record in it is read or written as a whole
+; EXPECT-STDERR: static 't' is not split into one object per field: a record in it is read or written as a whole
+target datalayout = "e-m:e-p:32:32-p270:32:32-p271:32:32-p272:64:64-i128:128-f64:32:64-f80:32-n8:16:32-S128"
+target triple = "i386-pc-linux-gnu"
+
+%struct.pair = type { i32, i32 }
+
+@s = internal global %struct.pair zeroinitializer, align 4
+@t = internal global %struct.pair zeroinitializer, align 4
+
+define i32 @f(i32 %x) {
+entry:
+  %a = load i32, ptr @s, align 4
+  %a1 = add i32 %a, %x
+  store i32 %a1, ptr @s, align 4
+  %b = load i32, ptr getelementptr inbounds (%struct.pair, ptr @s, i32 0, i32 1), align 4
+  %b1 = xor i32 %b, %x
+  store i32 %b1, ptr getelementptr inbounds (%struct.pair, ptr @s, i32 0, i32 1), align 4
+  %w = load i64, ptr @s, align 4
+  store i64 %w, ptr @t, align 4
+  %ta = load i32, ptr @t, align 4
+  %tb = load i32, ptr getelementptr inbounds (%struct.pair, ptr @t, i32 0, i32 1), align 4
+  %r = add i32 %ta, %tb
+  ret i32 %r
+}
+
+; CASE: remark_beyond_object
+; Pointer arithmetic over the whole record, &s + k: it leaves the object, which has no array around it.
+; PASSES: staticFieldSplit,verify
+; ARGS: -panda-transform-remarks
+; EXPECT: @s = internal global %struct.pair
+; EXPECT-STDERR: static 's' is not split into one object per field: pointer arithmetic moves its address beyond the whole object
+target datalayout = "e-m:e-p:32:32-p270:32:32-p271:32:32-p272:64:64-i128:128-f64:32:64-f80:32-n8:16:32-S128"
+target triple = "i386-pc-linux-gnu"
+
+%struct.pair = type { i32, i32 }
+
+@s = internal global %struct.pair zeroinitializer, align 4
+
+define i32 @f(i32 %k) {
+entry:
+  store i32 1, ptr getelementptr inbounds (%struct.pair, ptr @s, i32 0, i32 1), align 4
+  %p = getelementptr %struct.pair, ptr @s, i32 %k, i32 0
+  %v = load i32, ptr %p, align 4
+  ret i32 %v
 }

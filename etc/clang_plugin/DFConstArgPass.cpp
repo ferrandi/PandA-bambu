@@ -275,10 +275,25 @@ namespace
       const auto* GV = dyn_cast<GlobalVariable>(getUnderlyingObject(C));
       if(GV && GV->getValueType()->isArrayTy() && !isEligible(C))
       {
+         // The causes in the order isEligible checks them.
+         std::string why;
+         if(!GV->hasDefinitiveInitializer())
+         {
+            why = "its contents are not known in this module (an external declaration, or an initializer that the "
+                  "link may replace)";
+         }
+         else if(!GV->hasLocalLinkage())
+         {
+            why = "it is not constant and is visible outside this module (external linkage, as with "
+                  "--expose-globals), so another file may write it; declare it const, or static, if it never changes";
+         }
+         else
+         {
+            why = "it is not constant: it is written, or its address reaches a function without a body; declare it "
+                  "const if it never changes";
+         }
          transform_remarks::emit(remarkPass, &F, nullptr,
-                                 what + ": every call passes " + transform_remarks::objectName(*GV) +
-                                     ", but it is not constant: it is written, or its address reaches a function "
-                                     "without a body; declare it const if it never changes");
+                                 what + ": every call passes " + transform_remarks::objectName(*GV) + ", but " + why);
       }
    }
 } // namespace
