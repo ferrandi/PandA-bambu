@@ -28,6 +28,9 @@
  * and ignores any GEP chained on it.
  * This pass flattens a GEP instruction into the GEP it is chained on. That root can be an instruction
  * or a constant expression: a partitioned global reaches here as `gep i32, (gep [N x i32] @g, 0, 0), %i`.
+ *
+ * It also gives back their indices to the constant GEPs that LLVM 19 folds into a byte offset from a partitioned
+ * alloca or global (`getelementptr i8, ptr %buf, i32 4` for `buf[1]`), which CSROA could not map to a bank.
  */
 #ifndef NDEBUG
 #define NDEBUG
@@ -134,6 +137,136 @@ bool processGEP(const DataLayout& DL, GetElementPtrInst* nextGep, ArrPartCtx& ar
    return true;
 }
 
+#if LLVM_VERSION_MAJOR >= 16
+// Only opaque pointers give a GEP the object itself as base whatever its source type: with typed pointers a byte GEP
+// goes through a cast of the object.
+
+/// The type of the whole partitioned object, for an alloca or a global; null for an argument, which has decayed to a
+/// pointer to its elements and whose pointer does not carry their type.
+Type* wholeObjectType(Value* base)
+{
+   if(auto* AI = dyn_cast<AllocaInst>(base))
+   {
+      return AI->getAllocatedType();
+   }
+   if(auto* GV = dyn_cast<GlobalVariable>(base))
+   {
+      return GV->getValueType();
+   }
+   return nullptr;
+}
+
+/// True when every user of ptr loads or stores through it a value as large as an element of type elemTy: the access
+/// then stays inside that element, so inside one bank.
+bool onlyElementAccesses(const DataLayout& DL, Value* ptr, Type* elemTy)
+{
+   const auto size = DL.getTypeStoreSize(elemTy);
+   for(User* U : ptr->users())
+   {
+      if(auto* L = dyn_cast<LoadInst>(U))
+      {
+         if(DL.getTypeStoreSize(L->getType()) != size)
+         {
+            return false;
+         }
+         continue;
+      }
+      auto* S = dyn_cast<StoreInst>(U);
+      if(S == nullptr || S->getPointerOperand() != ptr || DL.getTypeStoreSize(S->getValueOperand()->getType()) != size)
+      {
+         return false;
+      }
+   }
+   return true;
+}
+
+/// LLVM 19 folds a constant GEP of an object into a byte offset from it (`getelementptr i8, ptr %buf, i32 4` for
+/// buf[1]), which has no index per dimension for CSROA to select a bank. Returns the GEP of the object's own type
+/// that addresses the same element with one index per array dimension, built at B, or null when the offset does not
+/// fall on an element accessed as a whole.
+Value* typedConstantGEP(const DataLayout& DL, GEPOperator* gep, IRBuilder<>& B)
+{
+   Value* base = gep->getPointerOperand();
+   Type* objTy = wholeObjectType(base);
+   if(objTy == nullptr || gep->getSourceElementType() == objTy || !gep->hasAllConstantIndices())
+   {
+      return nullptr;
+   }
+   APInt offset(DL.getIndexTypeSizeInBits(gep->getType()), 0);
+   if(!gep->accumulateConstantOffset(DL, offset) || offset.isNegative())
+   {
+      return nullptr;
+   }
+   Type* elemTy = objTy;
+   SmallVector<APInt> apIndices = DL.getGEPIndicesForOffset(elemTy, offset);
+   if(!offset.isZero() || apIndices.empty() || !apIndices.front().isZero())
+   {
+      return nullptr;
+   }
+   // An offset at the start of a row stops at the row: the partitioning needs an index for every dimension.
+   while(auto* AT = dyn_cast<ArrayType>(elemTy))
+   {
+      apIndices.push_back(APInt(offset.getBitWidth(), 0));
+      elemTy = AT->getElementType();
+   }
+   if(elemTy->isAggregateType() || !onlyElementAccesses(DL, gep, elemTy))
+   {
+      return nullptr;
+   }
+   SmallVector<Value*, 4> indices;
+   for(const auto& idx : apIndices)
+   {
+      indices.push_back(B.getInt32(static_cast<uint32_t>(idx.getZExtValue())));
+   }
+   return gep->isInBounds() ? B.CreateInBoundsGEP(objTy, base, indices) : B.CreateGEP(objTy, base, indices);
+}
+
+/// Replace the byte offset GEPs of a partitioned object that I is or uses (typedConstantGEP).
+bool typeByteOffsetGEPs(const DataLayout& DL, Instruction& I, ArrPartCtx& arrPartCtx,
+                        SmallVector<WeakTrackingVH, 8>& possibleDeadInsts)
+{
+   bool changed = false;
+   const auto partitioned = [&](GEPOperator* gep) {
+      return isPartitionedMemory(gep->getPointerOperand(), arrPartCtx, *I.getFunction());
+   };
+   if(auto* gep = dyn_cast<GetElementPtrInst>(&I))
+   {
+      auto* op = cast<GEPOperator>(gep);
+      if(partitioned(op))
+      {
+         IRBuilder<> B(gep);
+         if(Value* typed = typedConstantGEP(DL, op, B))
+         {
+            gep->replaceAllUsesWith(typed);
+            possibleDeadInsts.push_back(gep);
+            changed = true;
+         }
+      }
+      return changed;
+   }
+   if(!isa<LoadInst>(I) && !isa<StoreInst>(I))
+   {
+      return false;
+   }
+   // A partitioned global: the GEP is a constant expression operand, replaced in this instruction only.
+   for(Use& U : I.operands())
+   {
+      auto* gep = dyn_cast<GEPOperator>(U.get());
+      if(gep == nullptr || isa<Instruction>(gep) || !partitioned(gep))
+      {
+         continue;
+      }
+      IRBuilder<> B(I.getContext());
+      if(Value* typed = typedConstantGEP(DL, gep, B))
+      {
+         U.set(typed);
+         changed = true;
+      }
+   }
+   return changed;
+}
+#endif
+
 }
 
 bool llvm::runGEPChainFold(Function& F, ArrPartCtx& arrPartCtx)
@@ -148,6 +281,9 @@ bool llvm::runGEPChainFold(Function& F, ArrPartCtx& arrPartCtx)
    {
       for (Instruction& I : *BB)
       {
+#if LLVM_VERSION_MAJOR >= 16
+         changed |= typeByteOffsetGEPs(DL, I, arrPartCtx, possibleDeadInsts);
+#endif
          auto* gep = dyn_cast<GetElementPtrInst>(&I);
          if (gep)
          {
