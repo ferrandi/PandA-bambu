@@ -36,11 +36,16 @@
 #include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/Analysis/AliasAnalysis.h"
+#include "llvm/Analysis/AssumptionCache.h"
+#include "llvm/Analysis/BasicAliasAnalysis.h"
 #include "llvm/Analysis/LoopInfo.h"
 #include "llvm/Analysis/MemoryLocation.h"
 #include "llvm/Analysis/PostDominators.h"
 #include "llvm/Analysis/ScalarEvolution.h"
 #include "llvm/Analysis/ScalarEvolutionExpressions.h"
+#include "llvm/Analysis/ScopedNoAliasAA.h"
+#include "llvm/Analysis/TargetLibraryInfo.h"
+#include "llvm/Analysis/TypeBasedAliasAnalysis.h"
 #include "llvm/IR/Dominators.h"
 #include "llvm/IR/IRBuilder.h"
 #include "llvm/IR/InstIterator.h"
@@ -1040,16 +1045,17 @@ namespace
       }
       if(mayBePartitioned(copy.srcBase))
       {
-         return reject(why, "the source is not a local object that stays whole - it is passed to a call, or the "
-                            "array partitioning may split it");
+         return reject(why, !isa<AllocaInst>(copy.srcBase) ?
+                                "the source is not a local object (a global or a parameter)" :
+                                "the source is a local object that may not stay whole - it is passed to a call, or the "
+                                "array partitioning may split it");
       }
       ObjectUses uses;
       const auto callFilter = [](CallBase& CB, unsigned argNo) {
          // The channel write of ac_channel takes its payload by value: it only reads the temporary (the channel itself
          // is the first argument).
          if((channelPrimitive(CB) == bambu_ac_channel_primitives::Op::Write && argNo != 0) ||
-            CB.isByValArgument(argNo) ||
-            (CB.onlyReadsMemory(argNo) && CB.doesNotCapture(argNo)))
+            CB.isByValArgument(argNo) || (CB.onlyReadsMemory(argNo) && CB.doesNotCapture(argNo)))
          {
             return CallAccess::read;
          }
@@ -1117,8 +1123,10 @@ namespace
       // member is unrolled instead.
       if(mayBePartitioned(copy.dstBase))
       {
-         return reject(why, "the destination is not a local object that stays whole - it is passed to a call, or "
-                            "the array partitioning may split it");
+         return reject(why, !isa<AllocaInst>(copy.dstBase) ?
+                                "the destination is not a local object (a global or a parameter)" :
+                                "the destination is a local object that may not stay whole - it is passed to a call, "
+                                "or the array partitioning may split it");
       }
       // The source becomes a part of the destination: it must lie inside it.
       const auto dstBytes = allocaBytes(cast<AllocaInst>(copy.dstBase), DL);
@@ -1213,7 +1221,45 @@ namespace
 {
    /// The remarks of a run that changes nothing: the copy loops with a local object on one side that neither the
    /// forwarding nor the stack move removes, and the copy loops of the implicit copy members that are not unrolled.
-   void remarkKeptCopies(Function& F, FunctionAnalysisManager& AM, unsigned maxImplicitCopyElements)
+   /// The analyses of the remarks, built here and dropped at the end: taken from the analysis manager they would stay
+   /// cached for the passes that follow (a scalar evolution computed for the remarks would be the one a later pass
+   /// starts from), and the remarks could change what those passes do. The declaration order is the construction
+   /// order.
+   struct RemarkAnalyses
+   {
+      DominatorTree DT;
+      PostDominatorTree PDT;
+      LoopInfo LI;
+      AssumptionCache AC;
+      TargetLibraryInfoImpl TLII;
+      TargetLibraryInfo TLI;
+      ScalarEvolution SE;
+      BasicAAResult BAA;
+      ScopedNoAliasAAResult SNAA;
+      TypeBasedAAResult TBAA;
+      AAResults AA;
+
+      explicit RemarkAnalyses(Function& F)
+          : DT(F),
+            PDT(F),
+            LI(DT),
+            AC(F),
+            TLII(),
+            TLI(TLII),
+            SE(F, TLI, AC, DT, LI),
+            BAA(F.getParent()->getDataLayout(), F, TLI, AC, &DT),
+            SNAA(),
+            TBAA(),
+            AA(TLI)
+      {
+         // The alias analyses of the default AAManager, without the module-wide GlobalsAA.
+         AA.addAAResult(BAA);
+         AA.addAAResult(SNAA);
+         AA.addAAResult(TBAA);
+      }
+   };
+
+   void remarkKeptCopies(Function& F, unsigned maxImplicitCopyElements)
    {
       // A copy or move member itself copies between its parameters: the remarks are about the places it is inlined.
       if(F.hasFnAttribute(implicitCopyFunctionAttr))
@@ -1222,11 +1268,12 @@ namespace
       }
       static const char* pass = "copy-loop-forwarding";
       const auto& DL = F.getParent()->getDataLayout();
-      auto& DT = AM.getResult<DominatorTreeAnalysis>(F);
-      auto& PDT = AM.getResult<PostDominatorTreeAnalysis>(F);
-      auto& LI = AM.getResult<LoopAnalysis>(F);
-      auto& SE = AM.getResult<ScalarEvolutionAnalysis>(F);
-      auto& AA = AM.getResult<AAManager>(F);
+      RemarkAnalyses analyses(F);
+      auto& DT = analyses.DT;
+      auto& PDT = analyses.PDT;
+      auto& LI = analyses.LI;
+      auto& SE = analyses.SE;
+      auto& AA = analyses.AA;
       for(auto* L : LI.getLoopsInPreorder())
       {
          const auto implicit = hasLoopMetadata(L, implicitCopyLoopMD) && !hasLoopMetadata(L, "llvm.loop.unroll.full");
@@ -1283,7 +1330,8 @@ PreservedAnalyses CopyLoopForwardingPass::run(Function& F, FunctionAnalysisManag
    {
       if(transform_remarks::enabled())
       {
-         remarkKeptCopies(F, AM, maxImplicitCopyElements);
+         // Its own analyses: nothing is cached in AM, so the passes that follow see what they would without remarks.
+         remarkKeptCopies(F, maxImplicitCopyElements);
       }
       return PreservedAnalyses::all();
    }

@@ -70,7 +70,8 @@ namespace llvm
    ///
    /// With remarksOnly the pass changes nothing: with -panda-transform-remarks it explains why the copy loops with a
    /// local object on one side are still there, and why the copy loops of the implicit members are not unrolled.
-   /// bambu runs it once the inliner is done, when no later forwarding can remove them.
+   /// bambu runs it once the inliner is done, when no later forwarding can remove them. It builds its own analyses and
+   /// leaves the analysis manager as it was.
    struct CopyLoopForwardingPass : public PassInfoMixin<CopyLoopForwardingPass>
    {
       explicit CopyLoopForwardingPass(unsigned maxImplicitCopyElements, bool remarksOnly = false)
