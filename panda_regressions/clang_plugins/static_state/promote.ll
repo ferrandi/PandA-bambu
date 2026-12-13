@@ -653,3 +653,65 @@ done:
 }
 
 attributes #0 = { nounwind memory(argmem: readwrite) }
+
+; CASE: promote_nest_inside_outer_call
+; A nest of three loops whose outer loop calls an unknown function between its iterations: the middle loop is the
+; largest that qualifies, so the counter, stored only on some iterations of the inner loop, is loaded before the
+; middle loop and stored back after it, when it was written, in a block split from the start of the exit, which is
+; still in the outer loop (LoopInfo must keep the new blocks there).
+; PASSES: function(staticStatePromotion,verify<loops>),verify
+; EXPECT-BLOCK: l1 %cnt.promoted = load i32, ptr @cnt
+; EXPECT-BLOCK: l1.latch br i1 %cnt.dirty
+; EXPECT-BLOCK: l1.latch.writeback store i32 %cnt2, ptr @cnt
+; EXPECT-NOT-BLOCK: bump store
+; EXPECT-BLOCK: l1.latch.rest call void @unknown()
+target datalayout = "e-m:e-p:32:32-p270:32:32-p271:32:32-p272:64:64-i128:128-f64:32:64-f80:32-n8:16:32-S128"
+target triple = "i386-pc-linux-gnu"
+
+@cnt = internal global i32 0, align 4
+
+declare void @unknown()
+
+define void @f(i32 %m) {
+entry:
+  br label %l1
+
+l1:
+  %i = phi i32 [ 0, %entry ], [ %i.next, %l1.latch ]
+  br label %l2
+
+l2:
+  %j = phi i32 [ 0, %l1 ], [ %j.next, %l2.latch ]
+  br label %l3
+
+l3:
+  %k = phi i32 [ 0, %l2 ], [ %k.next, %l3.latch ]
+  %km = and i32 %k, %m
+  %hit = icmp eq i32 %km, 0
+  br i1 %hit, label %bump, label %l3.latch
+
+bump:
+  %c = load i32, ptr @cnt, align 4
+  %c1 = add i32 %c, 1
+  store i32 %c1, ptr @cnt, align 4
+  br label %l3.latch
+
+l3.latch:
+  %k.next = add nuw nsw i32 %k, 1
+  %kd = icmp eq i32 %k.next, 4
+  br i1 %kd, label %l2.latch, label %l3
+
+l2.latch:
+  %j.next = add nuw nsw i32 %j, 1
+  %jd = icmp eq i32 %j.next, 4
+  br i1 %jd, label %l1.latch, label %l2
+
+l1.latch:
+  call void @unknown()
+  %i.next = add nuw nsw i32 %i, 1
+  %id = icmp eq i32 %i.next, 4
+  br i1 %id, label %exit, label %l1
+
+exit:
+  ret void
+}

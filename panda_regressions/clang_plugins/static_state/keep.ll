@@ -523,3 +523,78 @@ define internal void @entry(ptr %a, ptr %b) nounwind {
 }
 
 attributes #0 = { nounwind memory(argmem: readwrite) }
+
+; CASE: keep_nest_inner_atomic
+; A static updated in the body of the outer loop of a nest whose inner loop takes part in a protocol with atomics:
+; the nest is the region of the promotion, so what its inner loops do counts, and the static stays in memory.
+; PASSES: function(staticStatePromotion),verify
+; EXPECT: store i32 %b, ptr @s
+; EXPECT-NOT: s.promoted
+@s = internal global i32 0, align 4
+@lock = global i32 0, align 4
+
+define void @f(ptr %p, i32 %n) {
+entry:
+  br label %outer
+
+outer:
+  %i = phi i32 [ 0, %entry ], [ %i.next, %latch ]
+  %a = load i32, ptr @s, align 4
+  %b = add i32 %a, 1
+  store i32 %b, ptr @s, align 4
+  br label %inner
+
+inner:
+  %j = phi i32 [ 0, %outer ], [ %j.next, %inner ]
+  %r = atomicrmw add ptr @lock, i32 1 seq_cst
+  %j.next = add i32 %j, 1
+  %jd = icmp eq i32 %j.next, 4
+  br i1 %jd, label %latch, label %inner
+
+latch:
+  %i.next = add i32 %i, 1
+  %id = icmp eq i32 %i.next, %n
+  br i1 %id, label %exit, label %outer
+
+exit:
+  ret void
+}
+
+; CASE: keep_nest_inner_sync_call
+; keep_nest_inner_atomic with a call in the inner loop that only accesses its argument but may synchronize with
+; another thread (no nosync): the static stays in memory.
+; PASSES: function(staticStatePromotion),verify
+; EXPECT: store i32 %b, ptr @s2
+; EXPECT-NOT: s2.promoted
+@s2 = internal global i32 0, align 4
+@lock = global i32 0, align 4
+declare void @argsync(ptr) #0
+
+define void @f(ptr %p, i32 %n) {
+entry:
+  br label %outer
+
+outer:
+  %i = phi i32 [ 0, %entry ], [ %i.next, %latch ]
+  %a = load i32, ptr @s2, align 4
+  %b = add i32 %a, 1
+  store i32 %b, ptr @s2, align 4
+  br label %inner
+
+inner:
+  %j = phi i32 [ 0, %outer ], [ %j.next, %inner ]
+  call void @argsync(ptr %p)
+  %j.next = add i32 %j, 1
+  %jd = icmp eq i32 %j.next, 4
+  br i1 %jd, label %latch, label %inner
+
+latch:
+  %i.next = add i32 %i, 1
+  %id = icmp eq i32 %i.next, %n
+  br i1 %id, label %exit, label %outer
+
+exit:
+  ret void
+}
+
+attributes #0 = { nounwind memory(argmem: readwrite) }
