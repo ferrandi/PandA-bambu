@@ -755,4 +755,13 @@ if(BUILD_TESTING AND TARGET bambu)
               --bambu "${CMAKE_INSTALL_PREFIX}/${CMAKE_INSTALL_BINDIR}/bambu")
    set_tests_properties(frontend_std PROPERTIES LABELS "frontend" TIMEOUT 1800
       SKIP_RETURN_CODE 77)
+
+   # What bambu prints by verbosity about the transformations it could not apply: the remarks of the compiler plugins
+   # and of the scheduler at -v4, each once; the compiler output once at -v3, without remarks; nothing at the default.
+   # It runs the installed bambu too, and skips without it.
+   add_test(NAME transform_remarks_bambu
+      COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/panda_regressions/hls/transform_remarks/test_bambu_remarks.py"
+              --bambu "${CMAKE_INSTALL_PREFIX}/${CMAKE_INSTALL_BINDIR}/bambu")
+   set_tests_properties(transform_remarks_bambu PROPERTIES LABELS "frontend;transform_remarks" TIMEOUT 1800
+      SKIP_RETURN_CODE 77)
 endif()
