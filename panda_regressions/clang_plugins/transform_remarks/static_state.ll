@@ -267,7 +267,7 @@ exit:
 ; EXPECT: store i32 %n, ptr @cnt
 ; EXPECT-NOT: cnt.promoted
 ; EXPECT-STDERR: remark: static-state-promotion: in function 'worker': static 'cnt' stays in memory across the loop that writes it, at depth 1: the loop accesses a channel ('
-; EXPECT-STDERR: and the function may run as more than one instance (it has several call sites, or its address is taken)
+; EXPECT-STDERR: and the function may run as more than one instance, which may synchronize through the channel: it or a function that calls it has several call sites
 @cnt = internal global i32 0, align 4
 
 declare i32 @_ZN10ac_channelIiE20_read_bambu_internalIiEEKT_v(ptr) #0

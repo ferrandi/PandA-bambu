@@ -173,6 +173,43 @@ namespace
       return false;
    }
 
+   /// True when T holds a type clang names union.*, for the remarks.
+   bool containsNamedUnion(Type* T)
+   {
+      if(const auto ST = dyn_cast<StructType>(T))
+      {
+         return (ST->hasName() && ST->getName().substr(0, 6) == "union.") ||
+                std::any_of(ST->element_begin(), ST->element_end(), [](Type* E) { return containsNamedUnion(E); });
+      }
+      if(const auto AT = dyn_cast<ArrayType>(T))
+      {
+         return containsNamedUnion(AT->getElementType());
+      }
+      return false;
+   }
+
+   bool containsStruct(Type* T);
+
+   /// Why containsUnion holds for T, for the remarks: a union, or a literal struct type, which clang gives to an
+   /// initialized union and to an aggregate initialized in parts; empty for a literal struct of arrays and scalars
+   /// only, an array whose initializer ends in zeros (static const char t[64] = {8, 7}), which has no field to split.
+   std::string unionReason(Type* T, const char* what)
+   {
+      if(containsNamedUnion(T))
+      {
+         return std::string(what) + " a union, whose members overlap: the same bytes may be reached as another member, "
+                                    "which a split by field would separate";
+      }
+      const auto ST = dyn_cast<StructType>(T);
+      if(ST && ST->isLiteral() &&
+         std::none_of(ST->element_begin(), ST->element_end(), [](Type* E) { return containsStruct(E); }))
+      {
+         return "";
+      }
+      return std::string(what) + " a literal struct type, as clang gives to an initialized union or to an aggregate "
+                                 "initialized in parts: the type does not tell the fields of the source apart";
+   }
+
    bool containsStruct(Type* T)
    {
       if(T->isStructTy())
@@ -535,8 +572,11 @@ namespace
          // An access through a union type: the object is also seen as another member, which the split ignores.
          if(containsUnion(SE))
          {
-            reason = "it is accessed through a union type, whose members overlap: the same bytes are also another "
-                     "member, which a split by field would separate";
+            reason = unionReason(SE, "it is accessed through");
+            if(reason.empty())
+            {
+               reason = "it is accessed through a literal struct type, which does not tell its fields apart";
+            }
             return false;
          }
          APInt offset(DL.getIndexTypeSizeInBits(GEP.getType()), 0);
@@ -565,7 +605,8 @@ namespace
             // of s.b): only an index known not to be negative is unambiguous there.
             if(Q.empty() || Q.back().isStruct() || Q.back().element() != SE)
             {
-               reason = "pointer arithmetic moves a pointer to a field beyond that field";
+               reason = Q.empty() ? "pointer arithmetic moves its address beyond the whole object" :
+                                    "pointer arithmetic moves a pointer to a field beyond that field";
                return false;
             }
             if(!first && SE->isIntegerTy(8))
@@ -677,7 +718,7 @@ namespace
                }
                if(!addAccess(*LI, LI->getType(), P, inbounds))
                {
-                  return fail(mismatch(LI->getType()), LI);
+                  return fail(mismatch(P, LI->getType()), LI);
                }
             }
             else if(const auto SI = dyn_cast<StoreInst>(user))
@@ -692,7 +733,7 @@ namespace
                }
                if(!addAccess(*SI, SI->getValueOperand()->getType(), P, inbounds))
                {
-                  return fail(mismatch(SI->getValueOperand()->getType()), SI);
+                  return fail(mismatch(P, SI->getValueOperand()->getType()), SI);
                }
             }
             else if(const auto GEP = dyn_cast<GEPOperator>(user))
@@ -733,6 +774,11 @@ namespace
                         return fail(transform_remarks::describeEscape(*cast_user, user), user);
                      }
                   }
+                  // A cast to an integer as wide as the record at that position: a copy of the whole record.
+                  if(pointee && coversWholeRecord(P, pointee))
+                  {
+                     return fail(whole_record, user);
+                  }
                   return fail("its address is converted to a pointer to an object of another type", user);
                }
                if(const auto I = dyn_cast<Instruction>(user))
@@ -752,8 +798,45 @@ namespace
          return true;
       }
 
-      static std::string mismatch(Type* T)
+      static constexpr const char* whole_record =
+          "a record in it is read or written as a whole (an assignment of the whole struct, which LLVM turns into "
+          "one access as wide as the record), so its fields cannot be separated";
+
+      /// True when an access of type T at P covers exactly a record there, or one of the records that start there.
+      bool coversWholeRecord(const Position& P, Type* T) const
       {
+         if(!T->isSized())
+         {
+            return false;
+         }
+         const auto bytes = static_cast<uint64_t>(DL.getTypeStoreSize(T));
+         for(auto cur = typeAt(root, P, P.size());;)
+         {
+            if(const auto ST = dyn_cast<StructType>(cur); ST && !ST->isOpaque() && ST->getNumElements() != 0)
+            {
+               if(static_cast<uint64_t>(DL.getTypeStoreSize(ST)) == bytes)
+               {
+                  return true;
+               }
+               cur = ST->getElementType(0);
+            }
+            else if(const auto AT = dyn_cast<ArrayType>(cur); AT && AT->getNumElements() != 0)
+            {
+               cur = AT->getElementType();
+            }
+            else
+            {
+               return false;
+            }
+         }
+      }
+
+      std::string mismatch(const Position& P, Type* T) const
+      {
+         if(coversWholeRecord(P, T))
+         {
+            return whole_record;
+         }
          std::string type;
          raw_string_ostream os(type);
          T->print(os);
@@ -1158,10 +1241,8 @@ PreservedAnalyses StaticFieldSplitPass::run(Module& M, ModuleAnalysisManager&)
       else if(transform_remarks::enabled() && !G.use_empty() && candidateButUnions(G) &&
               containsUnion(G.getValueType()))
       {
-         remarkNotSplit(G,
-                        "it holds a union, whose members overlap: the same bytes may be reached as another member, "
-                        "which a split by field would separate",
-                        *G.user_begin());
+         // Nothing for an array with a literal type: it has no field to split.
+         remarkNotSplit(G, unionReason(G.getValueType(), "it holds"), *G.user_begin());
       }
    }
    bool changed = false;
