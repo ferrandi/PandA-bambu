@@ -159,7 +159,10 @@ else()
       message(FATAL_ERROR "${_name}: opt failed (${_rc})\n${_stdout}\n${_stderr}")
    endif()
    # A second, plugin-free run of the verifier on the printed module.
-   execute_process(COMMAND "${OPT}" ${OPT_ARGS} -passes=verify -disable-output "${_out}"
+   # Without the plugin: the options of the plugin are left out.
+   set(_verify_args ${OPT_ARGS})
+   list(FILTER _verify_args EXCLUDE REGEX "^-panda-")
+   execute_process(COMMAND "${OPT}" ${_verify_args} -passes=verify -disable-output "${_out}"
                    RESULT_VARIABLE _vrc ERROR_VARIABLE _verr)
    if(NOT _vrc EQUAL 0)
       list(APPEND _failures "the verifier rejects the output: ${_verr}")
