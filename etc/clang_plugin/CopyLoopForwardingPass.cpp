@@ -978,6 +978,8 @@ namespace
       {
          return false;
       }
+      // Built before anything is erased: point may be one of the lifetime markers or copy accesses erased below.
+      auto* replacement = createOffsetPointer(base, offset, object->getType(), point);
       for(auto& element : copy.elements)
       {
          element.store->eraseFromParent();
@@ -992,7 +994,7 @@ namespace
       }
       // Before the replacement: base may itself be the new pointer, and its own accesses keep their alignment.
       capAlignment(object, cap);
-      object->replaceAllUsesWith(createOffsetPointer(base, offset, object->getType(), point));
+      object->replaceAllUsesWith(replacement);
       object->eraseFromParent();
       // The accesses of both objects, now all through base.
       dropAliasMetadata(base);
