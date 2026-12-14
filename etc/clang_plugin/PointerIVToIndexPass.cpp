@@ -29,6 +29,9 @@
  * a partitioned memory.
  * This pass replaces `p` with `gep T, start, idx`, where `idx = phi [0, preheader], [idx + C, latch]`
  * has the DataLayout index type. GEPs left chained on it are flattened by GEPChainFoldPass.
+ * A comparison of `p` with another pointer into the same object, as the exit test of
+ * `for(p = buf; p != buf + N; p++)`, becomes a comparison of their offsets: the end pointer is past the last
+ * element, so no bank holds it.
  */
 #ifndef NDEBUG
 #define NDEBUG
@@ -43,11 +46,58 @@
 #include "llvm/IR/Constants.h"
 #include "llvm/IR/IRBuilder.h"
 #include "llvm/IR/Instructions.h"
+#include "llvm/Transforms/Utils/Local.h"
 
 using namespace llvm;
 
 namespace
 {
+/// Replaces each equality or unsigned comparison of ptr == gep T, start, idx with another pointer to the object of
+/// start at a constant offset by the same comparison of their byte offsets from the object. The code processed is
+/// assumed free of undefined behavior, so both pointers stay inside the object or one past its end, where these
+/// offsets are not negative and order the pointers as their addresses do.
+void rewriteCompares(Value* ptr, Value* start, Value* idx, uint64_t elemSize)
+{
+#if LLVM_VERSION_MAJOR >= 10
+   const DataLayout& DL = cast<Instruction>(idx)->getModule()->getDataLayout();
+   const unsigned width = DL.getIndexTypeSizeInBits(start->getType());
+   APInt startOffset(width, 0);
+   Value* object = start->stripAndAccumulateConstantOffsets(DL, startOffset, /*AllowNonInbounds=*/true);
+   SmallVector<ICmpInst*, 4> compares;
+   for(User* user : ptr->users())
+   {
+      auto* cmp = dyn_cast<ICmpInst>(user);
+      if(cmp != nullptr && (cmp->isEquality() || cmp->isUnsigned()))
+      {
+         compares.push_back(cmp);
+      }
+   }
+   for(ICmpInst* cmp : compares)
+   {
+      const bool ptrOnLeft = cmp->getOperand(0) == ptr;
+      Value* other = cmp->getOperand(ptrOnLeft ? 1 : 0);
+      APInt otherOffset(width, 0);
+      if(other == ptr ||
+         other->stripAndAccumulateConstantOffsets(DL, otherOffset, /*AllowNonInbounds=*/true) != object)
+      {
+         continue;
+      }
+      IRBuilder<> B(cmp);
+      Value* offset = elemSize == 1 ? idx : B.CreateMul(idx, ConstantInt::get(idx->getType(), elemSize));
+      if(startOffset != 0)
+      {
+         offset = B.CreateAdd(offset, ConstantInt::get(idx->getType(), startOffset));
+      }
+      Value* bound = ConstantInt::get(idx->getType(), otherOffset);
+      const auto pred = ptrOnLeft ? cmp->getPredicate() : cmp->getSwappedPredicate();
+      Value* replacement = B.CreateICmp(pred, offset, bound, cmp->getName());
+      cmp->replaceAllUsesWith(replacement);
+      cmp->eraseFromParent();
+      RecursivelyDeleteTriviallyDeadInstructions(other);
+   }
+#endif
+}
+
 void processPhi(Loop* L, BasicBlock* pre, BasicBlock* latch, PHINode* phi, GetElementPtrInst* next)
 {
    const DataLayout& DL = pre->getModule()->getDataLayout();
@@ -67,8 +117,18 @@ void processPhi(Loop* L, BasicBlock* pre, BasicBlock* latch, PHINode* phi, GetEl
    idx->addIncoming(ConstantInt::get(idxGepTy, 0), pre);
    idx->addIncoming(idxNext, latch);
 
-   // If start is itself a GEP, the new GEP is chained on it, as are the GEPs using it:
+   const uint64_t elemSize = DL.getTypeAllocSize(T);
+   rewriteCompares(phi, start, idx, elemSize);
+   rewriteCompares(next, start, idxNext, elemSize);
+
+   // If start is itself a GEP, the new GEPs are chained on it, as are the GEPs using them:
    // GEPChainFold, which CSROA runs right after this pass, flattens them onto the object.
+   // next is used in the loop as well when the loop was rotated (p = phi [start, pre], [p + C, latch] with the
+   // accesses through p + C): it becomes gep T, start, idx + C, so that it is not left chained on the new GEP.
+   if(!next->hasOneUse())
+   {
+      next->replaceAllUsesWith(bn.CreateGEP(T, start, idxNext, next->getName()));
+   }
    IRBuilder<> bh(&*L->getHeader()->getFirstInsertionPt());
    phi->replaceAllUsesWith(bh.CreateGEP(T, start, idx, phi->getName()));
    phi->eraseFromParent();

@@ -2,7 +2,8 @@
 ; CSROA array partitioning on the GEPs of a partitioned object that LLVM leaves without one index per dimension: the
 ; byte offsets LLVM 19 folds constant GEPs into (getelementptr i8, ptr %buf, i32 4 for buf[1]), a GEP without its
 ; trailing zeros or from a row, on an alloca, a global or an argument. GEPChainFold gives them back their indices, so
-; that each selects its bank. An offset that does not fall on an element accessed as a whole is still rejected.
+; that each selects its bank; on a global, also where a select or a phi uses them. An offset that does not fall on an
+; element accessed as a whole is still rejected.
 ; customSROA runs InstCombine first: a constant GEP chained on a byte offset is folded into it before GEPChainFold.
 
 ; CASE: byte_offset_alloca
@@ -57,6 +58,63 @@ entry:
   %m = and i32 %k, 7
   %p = getelementptr [8 x i32], ptr @g, i32 0, i32 %m
   %r = load i32, ptr %p, align 4
+  ret i32 %r
+}
+
+; CASE: byte_offset_global_select
+; p = c ? &g[1] : &g[2]; *p = y; the select of two constant byte offsets becomes a select of two elements, which
+; CSROA turns into one store to each bank.
+; PASSES: customSROA
+; EXPECT: store i32 %y, ptr @g_1
+; EXPECT: store i32 %y, ptr @g_2
+target datalayout = "e-m:e-p:32:32-p270:32:32-p271:32:32-p272:64:64-i128:128-f64:32:64-f80:32-n8:16:32-S128"
+target triple = "i386-pc-linux-gnu"
+
+@g = internal global [8 x i32] zeroinitializer, align 4
+
+declare void @__bambu_csroa_partition__(ptr, i32, i32, i32)
+
+define i32 @top(i32 %y, i32 %c, i32 %k) {
+entry:
+  call void @__bambu_csroa_partition__(ptr @g, i32 0, i32 0, i32 1)
+  store i32 %c, ptr getelementptr inbounds (i8, ptr @g, i32 8), align 4
+  %b = trunc i32 %c to i1
+  %p = select i1 %b, ptr getelementptr inbounds (i8, ptr @g, i32 4), ptr getelementptr inbounds (i8, ptr @g, i32 8)
+  store i32 %y, ptr %p, align 4
+  %m = and i32 %k, 7
+  %q = getelementptr [8 x i32], ptr @g, i32 0, i32 %m
+  %r = load i32, ptr %q, align 4
+  ret i32 %r
+}
+
+; CASE: byte_offset_global_phi
+; The same with a phi of the two constant byte offsets.
+; PASSES: customSROA
+; EXPECT: store i32 %y, ptr @g_1
+; EXPECT: store i32 %y, ptr @g_2
+target datalayout = "e-m:e-p:32:32-p270:32:32-p271:32:32-p272:64:64-i128:128-f64:32:64-f80:32-n8:16:32-S128"
+target triple = "i386-pc-linux-gnu"
+
+@g = internal global [8 x i32] zeroinitializer, align 4
+
+declare void @__bambu_csroa_partition__(ptr, i32, i32, i32)
+
+define i32 @top(i32 %y, i32 %c, i32 %k) {
+entry:
+  call void @__bambu_csroa_partition__(ptr @g, i32 0, i32 0, i32 1)
+  store i32 %c, ptr getelementptr inbounds (i8, ptr @g, i32 8), align 4
+  %b = trunc i32 %c to i1
+  br i1 %b, label %one, label %join
+
+one:
+  br label %join
+
+join:
+  %p = phi ptr [ getelementptr inbounds (i8, ptr @g, i32 4), %one ], [ getelementptr inbounds (i8, ptr @g, i32 8), %entry ]
+  store i32 %y, ptr %p, align 4
+  %m = and i32 %k, 7
+  %q = getelementptr [8 x i32], ptr @g, i32 0, i32 %m
+  %r = load i32, ptr %q, align 4
   ret i32 %r
 }
 

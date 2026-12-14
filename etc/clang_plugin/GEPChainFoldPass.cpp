@@ -63,7 +63,7 @@ using namespace llvm;
 namespace
 {
 
-void createConcatenateGEPs(const DataLayout& DL, GEPOperator* rootGep, GetElementPtrInst* nextGep)
+Value* createConcatenateGEPs(const DataLayout& DL, GEPOperator* rootGep, GetElementPtrInst* nextGep)
 {
    IRBuilder<> B(nextGep);
    Value* firstIdx = nextGep->indices().begin()->get();
@@ -99,6 +99,7 @@ void createConcatenateGEPs(const DataLayout& DL, GEPOperator* rootGep, GetElemen
 
    nextGep->replaceAllUsesWith(newGep);
    LLVM_DEBUG(nextGep->print(dbgs()));
+   return newGep;
 }
 
 bool lastIndexCountsElements(GEPOperator* gep)
@@ -121,16 +122,16 @@ Type* resultElementType(GEPOperator* gep)
 
 /// Fold nextGep into the GEP it is chained on, when that GEP addresses a partitioned memory. Driven by the
 /// chained GEP, which is always an instruction of F, rather than by the root, whose users can span the module
-/// when it is a constant expression.
-bool processGEP(const DataLayout& DL, GetElementPtrInst* nextGep, ArrPartCtx& arrPartCtx,
-                SmallVector<WeakTrackingVH, 8>& possibleDeadInsts)
+/// when it is a constant expression. Returns the GEP that replaces nextGep, or null.
+Value* processGEP(const DataLayout& DL, GetElementPtrInst* nextGep, ArrPartCtx& arrPartCtx,
+                  SmallVector<WeakTrackingVH, 8>& possibleDeadInsts)
 {
    auto* rootGep = dyn_cast<GEPOperator>(nextGep->getPointerOperand());
    if (!rootGep || !lastIndexCountsElements(rootGep) || resultElementType(rootGep) != nextGep->getSourceElementType())
-      return false;
+      return nullptr;
    if (!isPartitionedMemory(getUnderlyingObjectCompat(rootGep->getPointerOperand(), DL), arrPartCtx,
                             *nextGep->getFunction()))
-      return false;
+      return nullptr;
 
    LLVM_DEBUG({
       dbgs() << " The following GEP can be concatenated\n";
@@ -140,10 +141,10 @@ bool processGEP(const DataLayout& DL, GetElementPtrInst* nextGep, ArrPartCtx& ar
       nextGep->print(dbgs());
       dbgs() << "  =>  ";
    });
-   createConcatenateGEPs(DL, rootGep, nextGep);
+   Value* newGep = createConcatenateGEPs(DL, rootGep, nextGep);
    LLVM_DEBUG(dbgs() << "\n");
    possibleDeadInsts.push_back(nextGep);
-   return true;
+   return newGep;
 }
 
 #if LLVM_VERSION_MAJOR >= 16
@@ -276,13 +277,13 @@ std::optional<TypedPath> typedPathOf(const DataLayout& DL, GEPOperator* gep, con
    {
       // An offset known at run time, as p = c ? &buf[1] : &buf[2] or a pointer loop over the array leave it: in
       // bounds of the object, so not negative, and split by the size of each dimension. In bounds because the GEP
-      // says so, or because it is only loaded and stored through, which the code processed is assumed to do inside
-      // the object. Only through arrays, down to elements the offset is a multiple of.
+      // says so, or because it is loaded or stored through, which the code processed is assumed to do inside the
+      // object. Only through arrays, down to elements the offset is a multiple of.
       Type* leaf = getArrayBaseType(objTy);
       const uint64_t srcSize = DL.getTypeAllocSize(src);
       const uint64_t leafSize = DL.getTypeAllocSize(leaf);
       Value* index = *gep->idx_begin();
-      const bool inBounds = gep->isInBounds() || llvm::all_of(gep->uses(), [](const Use& U) {
+      const bool inBounds = gep->isInBounds() || llvm::any_of(gep->uses(), [](const Use& U) {
                                return isa<LoadInst>(U.getUser()) ||
                                       (isa<StoreInst>(U.getUser()) &&
                                        U.getOperandNo() == StoreInst::getPointerOperandIndex());
@@ -551,10 +552,18 @@ std::optional<ObjectShape> objectShape(Value* base, Function& F, ArrPartCtx& arr
 }
 
 /// CSROA reads the indices of a GEP on a partitioned argument as elements of the GEP's own type, so a GEP left on one
-/// with another type than the argument's elements would silently select the wrong bank: report it instead.
+/// with another type than the argument's elements would silently select the wrong bank: report it instead. A GEP
+/// chained on it that processGEP folds, as the stores through p + 4 after *(res++) = ... unrolled, is checked once
+/// folded.
 void checkArgumentGEP(GetElementPtrInst* gep, const std::optional<ObjectShape>& shape)
 {
-   if(gep->use_empty())
+   const bool folded = lastIndexCountsElements(cast<GEPOperator>(gep));
+   Type* reached = resultElementType(cast<GEPOperator>(gep));
+   if(llvm::all_of(gep->uses(), [&](const Use& U) {
+         auto* G = dyn_cast<GetElementPtrInst>(U.getUser());
+         return folded && G != nullptr && U.getOperandNo() == GetElementPtrInst::getPointerOperandIndex() &&
+                G->getSourceElementType() == reached;
+      }))
    {
       return;
    }
@@ -630,11 +639,9 @@ bool retypeObjectGEPs(const DataLayout& DL, Instruction& I, ArrPartCtx& arrPartC
          return changed;
       }
    }
-   else if(!isa<LoadInst>(I) && !isa<StoreInst>(I))
-   {
-      return false;
-   }
-   // A partitioned global: its GEP is a constant expression, retyped for this instruction only.
+   // A partitioned global: its GEP is a constant expression, retyped for this instruction only, whatever it does with
+   // it (a select or a phi of &g[1] and &g[2] as well as a load), as the GEP of the global's type it is with typed
+   // pointers.
    bool changed = false;
    for(Use& U : I.operands())
    {
@@ -645,7 +652,10 @@ bool retypeObjectGEPs(const DataLayout& DL, Instruction& I, ArrPartCtx& arrPartC
       }
       if(auto shape = objectShape(gep->getPointerOperand(), F, arrPartCtx, argShapes))
       {
-         IRBuilder<> B(&I);
+         // Nothing can be inserted before a phi: what its incoming value needs goes at the end of the block it comes
+         // from.
+         auto* phi = dyn_cast<PHINode>(&I);
+         IRBuilder<> B(phi != nullptr ? phi->getIncomingBlock(U)->getTerminator() : &I);
          Use* use = &U;
          changed |= retypeUses(DL, gep, *shape, ArrayRef<Use*>(use), B, possibleDeadInsts) != 0;
       }
@@ -677,7 +687,16 @@ bool llvm::runGEPChainFold(Function& F, ArrPartCtx& arrPartCtx)
          auto* gep = dyn_cast<GetElementPtrInst>(&I);
          if (gep)
          {
-            changed |= processGEP(DL, gep, arrPartCtx, possibleDeadInsts);
+            Value* folded = processGEP(DL, gep, arrPartCtx, possibleDeadInsts);
+            changed |= folded != nullptr;
+#if LLVM_VERSION_MAJOR >= 16
+            // The folded GEP is built before I, so the walk has passed it: a byte offset chained on a byte offset,
+            // as `int* p = buf + 1` walked by a pointer loop, gets its indices here.
+            if(auto* foldedGep = dyn_cast_or_null<GetElementPtrInst>(folded))
+            {
+               changed |= retypeObjectGEPs(DL, *foldedGep, arrPartCtx, argShapes, possibleDeadInsts);
+            }
+#endif
          }
       }
    }

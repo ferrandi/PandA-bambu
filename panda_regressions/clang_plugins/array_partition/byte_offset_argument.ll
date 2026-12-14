@@ -88,3 +88,42 @@ entry:
   store i32 %x, ptr %b8, align 4
   ret void
 }
+
+; CASE: byte_offset_argument_pointer_loop
+; for(o = 0; o < 2; o++) { *(a++) = x; *(a++) = y; *(a++) = x; *(a++) = y; } with the inner loop unrolled: the pointer
+; becomes a + idx bytes, stepping by 16, and the stores go through a + idx + 4, + 8 and + 12, chained on it. Each
+; store selects its bank from its own offset: a_0 or a_4 for the first, ..., a_3 or a_7 for the last.
+; PASSES: customSROA
+; EXPECT: i32 4, label
+; EXPECT: i32 5, label
+; EXPECT: i32 6, label
+; EXPECT: i32 7, label
+; EXPECT-NOT: getelementptr i8
+target datalayout = "e-m:e-p:32:32-p270:32:32-p271:32:32-p272:64:64-i128:128-f64:32:64-f80:32-n8:16:32-S128"
+target triple = "i386-pc-linux-gnu"
+
+declare void @__bambu_csroa_partition__(ptr, i32, i32, i32)
+
+define void @top(ptr %a, i32 %x, i32 %y, i32 %k) {
+entry:
+  call void @__bambu_csroa_partition__(ptr %a, i32 0, i32 0, i32 1)
+  br label %body
+
+body:
+  %o = phi i32 [ 0, %entry ], [ %o.next, %body ]
+  %p = phi ptr [ %a, %entry ], [ %p.next, %body ]
+  %p4 = getelementptr i8, ptr %p, i32 4
+  store i32 %x, ptr %p, align 4
+  %p8 = getelementptr i8, ptr %p, i32 8
+  store i32 %y, ptr %p4, align 4
+  %p12 = getelementptr i8, ptr %p, i32 12
+  store i32 %x, ptr %p8, align 4
+  %p.next = getelementptr i8, ptr %p, i32 16
+  store i32 %y, ptr %p12, align 4
+  %o.next = add i32 %o, 1
+  %done = icmp eq i32 %o.next, 2
+  br i1 %done, label %exit, label %body
+
+exit:
+  ret void
+}
