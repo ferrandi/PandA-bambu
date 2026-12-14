@@ -1,10 +1,10 @@
 ; Author: Fabrizio Ferrandi <fabrizio.ferrandi@polimi.it>
 ; Remarks of the CSROA array partitioning (-panda-transform-remarks) on a completely partitioned array indexed at run
-; time: the store of the loop, indexed by the loop counter, gets the advice to unroll the loop; the load after it,
+; time: the store of the loop, indexed only by the loop counter, gets the advice to unroll the loop; the load after it,
 ; indexed from a parameter, can only be told that it may select any bank. Neither reads every bank for a store.
 ; PASSES: customSROA
 ; ARGS: -panda-transform-remarks
-; EXPECT-STDERR: remark: array-partition: in function 'top': the index of an access to local 'buf' can select any of its 8 banks at run time, so the access is built for all of them; the index follows a value carried around a loop: unrolling that loop fully would make it a constant
+; EXPECT-STDERR: remark: array-partition: in function 'top': the index of an access to local 'buf' can select any of its 8 banks at run time, so the access is built for all of them; the index depends only on loop counters and constants: unrolling those loops fully may make it a constant
 ; EXPECT-STDERR-NOT: every bank is read
 
 target datalayout = "e-m:e-p:32:32-p270:32:32-p271:32:32-p272:64:64-i128:128-f64:32:64-f80:32-n8:16:32-S128"

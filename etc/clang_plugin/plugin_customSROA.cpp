@@ -1232,10 +1232,11 @@ namespace
          return info.var;
       }
 
-      /// True when V is computed from a value carried around a loop (a phi that its own incoming values depend on),
-      /// as a loop counter is. Only the use-def chains are walked, so the analyses are left as they are; loads and
-      /// calls end the walk.
-      static bool dependsOnLoopCarriedValue(Value* V)
+      /// True when V is computed only from constants and from values carried around a loop (a phi that its own
+      /// incoming values depend on), as a loop counter is, and from at least one of them: unrolling the loops fully
+      /// may then make V a constant. A parameter, a load, a call or any other operation ends the answer with false,
+      /// as does a chain too long to walk. Only the use-def chains are walked, so the analyses are left as they are.
+      static bool computedOnlyFromLoopCounters(Value* V)
       {
          const auto computedFrom = [](Value* from, const Value* target) {
             SmallVector<Value*, 16> worklist{from};
@@ -1258,26 +1259,37 @@ namespace
          };
          SmallVector<Value*, 16> worklist{V};
          SmallPtrSet<Value*, 32> visited;
-         while(!worklist.empty() && visited.size() < 64)
+         auto loop_carried = false;
+         while(!worklist.empty())
          {
-            auto* I = dyn_cast<Instruction>(worklist.pop_back_val());
-            if(!I || isa<LoadInst>(I) || isa<CallInst>(I) || isa<InvokeInst>(I) || !visited.insert(I).second)
+            auto* cur = worklist.pop_back_val();
+            if(isa<Constant>(cur) && !isa<GlobalValue>(cur))
             {
                continue;
             }
+            auto* I = dyn_cast<Instruction>(cur);
+            if(!I || !(isa<BinaryOperator>(I) || isa<CastInst>(I) || isa<CmpInst>(I) || isa<SelectInst>(I) ||
+                       isa<PHINode>(I)))
+            {
+               return false;
+            }
+            if(!visited.insert(I).second)
+            {
+               continue;
+            }
+            if(visited.size() > 64)
+            {
+               return false;
+            }
             if(auto* phi = dyn_cast<PHINode>(I))
             {
-               for(auto& incoming : phi->incoming_values())
-               {
-                  if(computedFrom(incoming, phi))
-                  {
-                     return true;
-                  }
-               }
+               loop_carried = loop_carried || llvm::any_of(phi->incoming_values(), [&](Value* incoming) {
+                                 return computedFrom(incoming, phi);
+                              });
             }
             worklist.append(I->op_begin(), I->op_end());
          }
-         return false;
+         return loop_carried;
       }
 
       /// The bank analysis only tells that the index may select any bank: the access may be a read or a write.
@@ -1286,14 +1298,20 @@ namespace
                                    const std::vector<Value*>& indices)
       {
          const auto I = dyn_cast<GetElementPtrInst>(rootGep);
-         const auto loop_index = llvm::any_of(indices, [](Value* index) { return dependsOnLoopCarriedValue(index); });
+         // Every index that is not a constant must depend only on loop counters: one that also depends on a parameter or
+         // on a load keeps it after the loops are unrolled.
+         const auto loop_index =
+             llvm::any_of(indices, [](Value* index) { return !isa<Constant>(index); }) &&
+             llvm::all_of(indices, [](Value* index) {
+                return isa<Constant>(index) || computedOnlyFromLoopCounters(index);
+             });
          transform_remarks::emit(
              "array-partition", I ? I->getFunction() : nullptr, I,
              "the index of an access to " + transform_remarks::objectName(*partitionedMemory(partInfo)) +
                  " can select any of its " + std::to_string(partInfo.getNumPartitions()) +
                  " banks at run time, so the access is built for all of them" + (why.empty() ? "" : ": " + why) +
-                 (loop_index ? "; the index follows a value carried around a loop: unrolling that loop fully would "
-                               "make it a constant" :
+                 (loop_index ? "; the index depends only on loop counters and constants: unrolling those loops "
+                               "fully may make it a constant" :
                                ""));
       }
    };
