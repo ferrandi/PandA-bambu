@@ -44,10 +44,11 @@ exit:
 }
 
 ; CASE: pointer_loop_less
-; for(p = buf; p < buf + 8; p++) *p = v++; an unsigned comparison of the pointers, kept on their offsets.
+; for(p = buf; p < buf + 8; p++) *p = v++; an unsigned comparison of the pointers, a signed one of
+; their offsets.
 ; PASSES: customSROA
 ; EXPECT: lshr i32 %p2.idx, 2
-; EXPECT: icmp ult i32 %idx.next, 32
+; EXPECT: icmp slt i32 %idx.next, 32
 ; EXPECT-NOT: icmp ult ptr
 target datalayout = "e-m:e-p:32:32-p270:32:32-p271:32:32-p272:64:64-i128:128-f64:32:64-f80:32-n8:16:32-S128"
 target triple = "i386-pc-linux-gnu"
@@ -135,7 +136,7 @@ exit:
 ; when 4 + idx reaches 28.
 ; PASSES: customSROA
 ; EXPECT: add i32 4, %p.idx
-; EXPECT: add i32 %idx.next, 4
+; EXPECT: add nsw i32 %idx.next, 4
 ; EXPECT-NOT: icmp eq ptr
 target datalayout = "e-m:e-p:32:32-p270:32:32-p271:32:32-p272:64:64-i128:128-f64:32:64-f80:32-n8:16:32-S128"
 target triple = "i386-pc-linux-gnu"
@@ -202,5 +203,138 @@ exit:
   %m = and i32 %k, 7
   %q = getelementptr [8 x i32], ptr @g, i32 0, i32 %m
   %r = load i32, ptr %q, align 4
+  ret i32 %r
+}
+
+; CASE: pointer_loop_descending
+; for(p = buf + 7; p >= buf; p--) *p = v++; the loop ends on buf - 1, whose offset -4 the signed comparison orders
+; before buf: an unsigned one would never end the loop (LLVM turns the sge into the slt of the exit).
+; PASSES: customSROA
+; EXPECT: add nsw i32 %idx.next, 28
+; EXPECT: icmp slt i32
+; EXPECT-NOT: icmp uge
+target datalayout = "e-m:e-p:32:32-p270:32:32-p271:32:32-p272:64:64-i128:128-f64:32:64-f80:32-n8:16:32-S128"
+target triple = "i386-pc-linux-gnu"
+
+declare void @__bambu_csroa_partition__(ptr, i32, i32, i32)
+
+define i32 @top(i32 %x, i32 %y, i32 %k) {
+entry:
+  %buf = alloca [8 x i32], align 4
+  call void @__bambu_csroa_partition__(ptr %buf, i32 0, i32 0, i32 1)
+  %last = getelementptr inbounds i8, ptr %buf, i32 28
+  br label %header
+
+header:
+  %v = phi i32 [ %x, %entry ], [ %v.next, %body ]
+  %p = phi ptr [ %last, %entry ], [ %p.next, %body ]
+  %more = icmp uge ptr %p, %buf
+  br i1 %more, label %body, label %exit
+
+body:
+  %v.next = add i32 %v, 1
+  store i32 %v, ptr %p, align 4
+  %p.next = getelementptr i8, ptr %p, i32 -4
+  br label %header
+
+exit:
+  %m = and i32 %k, 7
+  %q = getelementptr [8 x i32], ptr %buf, i32 0, i32 %m
+  %r = load i32, ptr %q, align 4
+  ret i32 %r
+}
+
+; CASE: pointer_loop_run_time_end
+; for(p = buf; p != buf + n; p++) *p = v++; the end is known only at run time, and the test that skips the loop
+; (buf + n == buf), outside it, compares the end with the object as LLVM 16 leaves it.
+; PASSES: customSROA
+; EXPECT: mul nsw i32 %n, 4
+; EXPECT-NOT: icmp eq ptr
+target datalayout = "e-m:e-p:32:32-p270:32:32-p271:32:32-p272:64:64-i128:128-f64:32:64-f80:32-n8:16:32-S128"
+target triple = "i386-pc-linux-gnu"
+
+declare void @__bambu_csroa_partition__(ptr, i32, i32, i32)
+
+define i32 @top(i32 %x, i32 %k, i32 %c) {
+entry:
+  %buf = alloca [8 x i32], align 4
+  call void @__bambu_csroa_partition__(ptr %buf, i32 0, i32 0, i32 1)
+  %n = and i32 %c, 7
+  %end = getelementptr i32, ptr %buf, i32 %n
+  %empty = icmp eq ptr %buf, %end
+  br i1 %empty, label %exit, label %pre
+
+pre:
+  br label %header
+
+header:
+  %v = phi i32 [ %x, %pre ], [ %v.next, %body ]
+  %p = phi ptr [ %buf, %pre ], [ %p.next, %body ]
+  %done = icmp eq ptr %p, %end
+  br i1 %done, label %exit, label %body
+
+body:
+  %v.next = add i32 %v, 1
+  store i32 %v, ptr %p, align 4
+  %p.next = getelementptr i8, ptr %p, i32 4
+  br label %header
+
+exit:
+  %m = and i32 %k, 7
+  %q = getelementptr [8 x i32], ptr %buf, i32 0, i32 %m
+  %r = load i32, ptr %q, align 4
+  ret i32 %r
+}
+
+; CASE: pointer_loop_two_pointers
+; for(p = buf, q = buf + 7; p < q; p++, q--) swap(*p, *q); the two pointers walk the array from its two ends, and
+; their comparison becomes one of their two offsets.
+; PASSES: customSROA
+; EXPECT: add nsw i32 %idx.next, 28
+; EXPECT: icmp slt i32 %idx.next5, %
+; EXPECT-NOT: icmp ult ptr
+target datalayout = "e-m:e-p:32:32-p270:32:32-p271:32:32-p272:64:64-i128:128-f64:32:64-f80:32-n8:16:32-S128"
+target triple = "i386-pc-linux-gnu"
+
+declare void @__bambu_csroa_partition__(ptr, i32, i32, i32)
+
+define i32 @top(i32 %x, i32 %k) {
+entry:
+  %buf = alloca [8 x i32], align 4
+  call void @__bambu_csroa_partition__(ptr %buf, i32 0, i32 0, i32 1)
+  br label %fill
+
+fill:
+  %a = phi i32 [ 0, %entry ], [ %a.next, %fill ]
+  %f = getelementptr [8 x i32], ptr %buf, i32 0, i32 %a
+  %av = add i32 %a, %x
+  store i32 %av, ptr %f, align 4
+  %a.next = add i32 %a, 1
+  %filled = icmp eq i32 %a.next, 8
+  br i1 %filled, label %pre, label %fill
+
+pre:
+  %last = getelementptr inbounds i8, ptr %buf, i32 28
+  br label %header
+
+header:
+  %p = phi ptr [ %buf, %pre ], [ %p.next, %body ]
+  %q = phi ptr [ %last, %pre ], [ %q.next, %body ]
+  %more = icmp ult ptr %p, %q
+  br i1 %more, label %body, label %exit
+
+body:
+  %vp = load i32, ptr %p, align 4
+  %vq = load i32, ptr %q, align 4
+  store i32 %vq, ptr %p, align 4
+  store i32 %vp, ptr %q, align 4
+  %p.next = getelementptr i8, ptr %p, i32 4
+  %q.next = getelementptr i8, ptr %q, i32 -4
+  br label %header
+
+exit:
+  %m = and i32 %k, 7
+  %r0 = getelementptr [8 x i32], ptr %buf, i32 0, i32 %m
+  %r = load i32, ptr %r0, align 4
   ret i32 %r
 }

@@ -19,19 +19,24 @@ fi
 
 # CSROA has to refuse these: bambu must stop with its diagnostic instead of producing a design.
 # TMPDIR keeps the reproducer clang writes on a fatal error inside the output directory.
+# Clang 16 with typed and with opaque pointers, and clang 19, whose pointers are opaque.
 for src in "$script_dir"/bambu_specific_test7/reject/*.cpp; do
    name="$(basename "$src" .cpp)"
-   for opaque in 0 1; do
-      dir="out_${OUT_SUFFIX}/reject/${name}_opaque${opaque}"
+   for conf in clang16_opaque0 clang16_opaque1 clang19; do
+      case "$conf" in
+         clang16_opaque*) conf_args=(--compiler=I386_CLANG16 --bambu-parameter=opaque-pointers=${conf#clang16_opaque}) ;;
+         clang19) conf_args=(--compiler=I386_CLANG19) ;;
+      esac
+      dir="out_${OUT_SUFFIX}/reject/${name}_${conf}"
       rm -rf "$dir"
       mkdir -p "$dir"
-      if (cd "$dir" && TMPDIR="$PWD" bambu "$src" --top-fname=top --compiler=I386_CLANG16 \
-         --generate-interface=INFER --bambu-parameter=opaque-pointers=${opaque} > bambu.log 2>&1); then
-         echo "CSROA accepted ${name} (opaque-pointers=${opaque}), see ${dir}/bambu.log" >&2
+      if (cd "$dir" && TMPDIR="$PWD" bambu "$src" --top-fname=top "${conf_args[@]}" \
+         --generate-interface=INFER > bambu.log 2>&1); then
+         echo "CSROA accepted ${name} (${conf}), see ${dir}/bambu.log" >&2
          exit 1
       fi
       if ! grep -Fq "Unsupported use of an array-partitioned object" "${dir}/bambu.log"; then
-         echo "${name} (opaque-pointers=${opaque}) failed without the CSROA diagnostic, see ${dir}/bambu.log" >&2
+         echo "${name} (${conf}) failed without the CSROA diagnostic, see ${dir}/bambu.log" >&2
          exit 1
       fi
    done

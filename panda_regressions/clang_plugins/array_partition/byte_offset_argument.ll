@@ -127,3 +127,41 @@ body:
 exit:
   ret void
 }
+
+; CASE: byte_offset_argument_by_reference
+; int (&a)[8]: the GEP on the argument has the type of the whole array, and its leading zero is dropped.
+; PASSES: customSROA
+; EXPECT: i32 7, label
+; EXPECT-NOT: getelementptr inbounds [8 x i32]
+target datalayout = "e-m:e-p:32:32-p270:32:32-p271:32:32-p272:64:64-i128:128-f64:32:64-f80:32-n8:16:32-S128"
+target triple = "i386-pc-linux-gnu"
+
+declare void @__bambu_csroa_partition__(ptr, i32, i32, i32)
+
+define void @top(ptr %a, i32 %x, i32 %y, i32 %k) {
+entry:
+  call void @__bambu_csroa_partition__(ptr %a, i32 0, i32 0, i32 1)
+  %m = and i32 %k, 7
+  %q = getelementptr inbounds [8 x i32], ptr %a, i32 0, i32 %m
+  store i32 %x, ptr %q, align 4
+  ret void
+}
+
+; CASE: byte_offset_argument_wide_store
+; The only access is an 8-byte store at byte offset 8, which covers a[2] and a[3]. Its type, i64, is not an element:
+; the parameter has 32 bytes for 8 elements. Taking it for one would write both words into a_1: the GEP is reported.
+; byte_offset_argument checks that a[2] alone selects a_2.
+; PASSES: customSROA
+; EXPECT-ERROR: GEP does not address an element of a partitioned argument
+target datalayout = "e-m:e-p:32:32-p270:32:32-p271:32:32-p272:64:64-i128:128-f64:32:64-f80:32-n8:16:32-S128"
+target triple = "i386-pc-linux-gnu"
+
+declare void @__bambu_csroa_partition__(ptr, i32, i32, i32)
+
+define void @top(ptr %a, i32 %x, i32 %y, i32 %k) {
+entry:
+  call void @__bambu_csroa_partition__(ptr %a, i32 0, i32 0, i32 1)
+  %b8 = getelementptr inbounds i8, ptr %a, i32 8
+  store i64 123456789012, ptr %b8, align 4
+  ret void
+}

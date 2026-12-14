@@ -5,7 +5,7 @@
 ; CASE: pointer_loop_end_typed
 ; idx counts elements here: the offset is idx * 4.
 ; PASSES: customSROA
-; EXPECT: mul i32 %idx.next, 4
+; EXPECT: mul nsw i32 %idx.next, 4
 ; EXPECT-NOT: icmp eq i32*
 target datalayout = "e-m:e-p:32:32-p270:32:32-p271:32:32-p272:64:64-i128:128-f64:32:64-f80:32-n8:16:32-S128"
 target triple = "i386-pc-linux-gnu"

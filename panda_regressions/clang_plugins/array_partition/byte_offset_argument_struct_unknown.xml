@@ -1,0 +1,13 @@
+<?xml version="1.0"?>
+<module>
+  <function name="top" symbol="top">
+    <bundles>
+      <bundle mode="array" name="a"></bundle>
+      <bundle mode="default" name="k"></bundle>
+    </bundles>
+    <parameters>
+      <parameter array_dims="8" bundle="a" elem_count="8" extent_known="1" includes="" index="0" original_typename="struct S*" port="a" size_in_bytes="64" source_restrict="0" typename="struct S*"></parameter>
+      <parameter bundle="k" extent_known="0" includes="" index="1" original_typename="int" port="k" size_in_bytes="4" source_restrict="0" typename="int"></parameter>
+    </parameters>
+  </function>
+</module>

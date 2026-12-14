@@ -118,6 +118,104 @@ join:
   ret i32 %r
 }
 
+; CASE: byte_offset_chain_on_element
+; buf[m + 4] as LLVM 19 leaves it: a constant byte offset chained on the GEP of buf[m], folded into its index.
+; PASSES: customSROA
+; EXPECT: add i32 %m, 4
+; EXPECT-NOT: getelementptr inbounds i8
+target datalayout = "e-m:e-p:32:32-p270:32:32-p271:32:32-p272:64:64-i128:128-f64:32:64-f80:32-n8:16:32-S128"
+target triple = "i386-pc-linux-gnu"
+
+declare void @__bambu_csroa_partition__(ptr, i32, i32, i32)
+
+define i32 @top(i32 %k, i32 %x) {
+entry:
+  %buf = alloca [8 x i32], align 4
+  call void @__bambu_csroa_partition__(ptr %buf, i32 0, i32 0, i32 1)
+  %m = and i32 %k, 3
+  %r0 = getelementptr inbounds [8 x i32], ptr %buf, i32 0, i32 %m
+  %p = getelementptr inbounds i8, ptr %r0, i32 16
+  store i32 %x, ptr %p, align 4
+  %v = load i32, ptr %p, align 4
+  ret i32 %v
+}
+
+; CASE: byte_offset_chain_on_struct
+; s[m].im of an array of structs: the byte offset of the field chained on the GEP of s[m] becomes its field index.
+; PASSES: customSROA
+; EXPECT: getelementptr [1 x %struct.C], ptr %0, i32 0, i32 0, i32 1
+; EXPECT-NOT: getelementptr inbounds i8
+target datalayout = "e-m:e-p:32:32-p270:32:32-p271:32:32-p272:64:64-i128:128-f64:32:64-f80:32-n8:16:32-S128"
+target triple = "i386-pc-linux-gnu"
+
+%struct.C = type { i32, i32 }
+
+declare void @__bambu_csroa_partition__(ptr, i32, i32, i32)
+
+define i32 @top(i32 %k, i32 %x) {
+entry:
+  %s = alloca [8 x %struct.C], align 4
+  call void @__bambu_csroa_partition__(ptr %s, i32 0, i32 0, i32 1)
+  %m = and i32 %k, 7
+  %e = getelementptr inbounds [8 x %struct.C], ptr %s, i32 0, i32 %m
+  store i32 %x, ptr %e, align 4
+  %im = getelementptr inbounds i8, ptr %e, i32 4
+  store i32 %k, ptr %im, align 4
+  %v = load i32, ptr %im, align 4
+  ret i32 %v
+}
+
+; CASE: byte_offset_select_first
+; p = c ? &buf[0] : &buf[2]: buf[0] is the alloca itself, which becomes the GEP of its element 0. The store goes
+; to bank 0 when c holds, else to bank 2, promoted to a register.
+; PASSES: customSROA
+; EXPECT: store i32 %x, ptr %1
+; EXPECT: phi i32 [ %x, %2 ], [ 22, %3 ]
+target datalayout = "e-m:e-p:32:32-p270:32:32-p271:32:32-p272:64:64-i128:128-f64:32:64-f80:32-n8:16:32-S128"
+target triple = "i386-pc-linux-gnu"
+
+declare void @__bambu_csroa_partition__(ptr, i32, i32, i32)
+
+define i32 @top(i32 %c, i32 %x) {
+entry:
+  %buf = alloca [8 x i32], align 4
+  call void @__bambu_csroa_partition__(ptr %buf, i32 0, i32 0, i32 1)
+  store i32 11, ptr %buf, align 4
+  %b8 = getelementptr inbounds i8, ptr %buf, i32 8
+  store i32 22, ptr %b8, align 4
+  %t = icmp ne i32 %c, 0
+  %p = select i1 %t, ptr %buf, ptr %b8
+  store i32 %x, ptr %p, align 4
+  %v0 = load i32, ptr %buf, align 4
+  %v2 = load i32, ptr %b8, align 4
+  %r = add i32 %v0, %v2
+  ret i32 %r
+}
+
+; CASE: byte_offset_global_select_first
+; The same on a global.
+; PASSES: customSROA
+; EXPECT: store i32 %x, ptr @g_0
+; EXPECT: store i32 %x, ptr @g_2
+target datalayout = "e-m:e-p:32:32-p270:32:32-p271:32:32-p272:64:64-i128:128-f64:32:64-f80:32-n8:16:32-S128"
+target triple = "i386-pc-linux-gnu"
+
+@g = internal global [8 x i32] zeroinitializer, align 4
+
+declare void @__bambu_csroa_partition__(ptr, i32, i32, i32)
+
+define i32 @top(i32 %c, i32 %x) {
+entry:
+  call void @__bambu_csroa_partition__(ptr @g, i32 0, i32 0, i32 1)
+  %t = icmp ne i32 %c, 0
+  %p = select i1 %t, ptr @g, ptr getelementptr inbounds (i8, ptr @g, i32 8)
+  store i32 %x, ptr %p, align 4
+  %v0 = load i32, ptr @g, align 4
+  %v2 = load i32, ptr getelementptr inbounds (i8, ptr @g, i32 8), align 4
+  %r = add i32 %v0, %v2
+  ret i32 %r
+}
+
 ; CASE: byte_offset_two_dimensions
 ; int m[4][4] partitioned in both dimensions: the byte offset 16 starts row 1, and still has to select one element.
 ; The banks end up in registers, and the read at a run-time index selects one of the 16.
