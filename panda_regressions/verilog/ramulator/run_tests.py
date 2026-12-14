@@ -296,7 +296,7 @@ def main():
         models = directory / 'models.sv'
         models.write_text('typedef longint unsigned ptr_t;\n' + extract('TestbenchMEMRamulatorIntegrated') +
                           extract('TestbenchMEMAXIRamulatorIntegrated') + extract('if_utils') + extract('TestbenchMEMAXI') +
-                          extract('TestbenchMEMMinimal') +
+                          extract('TestbenchMEMMinimal') + extract_dependencies('memory_bus_tag_adapter') +
                           extract_dependencies('Arbiter_connection_interface'))
         execute(['gcc', '-c', '-std=c11', '-D_GNU_SOURCE', *common, ROOT / 'etc/libmdpi/mdpi.c',
                  '-o', directory / 'mdpi.o'], directory)

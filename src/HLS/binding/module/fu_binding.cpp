@@ -2626,6 +2626,102 @@ bool jms_sorter::operator()(const structural_objectRef& a, const structural_obje
    return a->get_path() < b->get_path();
 }
 
+namespace
+{
+   // A parallel memory bus ORs the requests of its masters and broadcasts responses.
+   // Prefix the tag at this boundary, where all sibling masters and their widths are known.
+   void add_memory_bus_tag_adapters(const structural_managerRef& SM, const hlsRef& HLS,
+                                    const structural_objectRef& circuit, std::list<structural_objectRef>& modules,
+                                    unsigned int& unique_id)
+   {
+      std::vector<structural_objectRef> masters;
+      unsigned long long payload_bits = 0;
+      bool shared_arbiter = false;
+      for(const auto& mod : modules)
+      {
+         const auto oe = mod->find_member(MOUT_OE_PORT_NAME, port_vector_o_K, mod);
+         if(!oe || oe->get_kind() != port_vector_o_K || !GetPointerS<port_o>(oe)->get_is_memory() ||
+            GetPointerS<port_o>(oe)->get_ports_size() < 2U)
+         {
+            continue;
+         }
+         masters.push_back(mod);
+         if(const auto tag = mod->find_member(MOUT_TAG_PORT_NAME, port_vector_o_K, mod))
+         {
+            payload_bits = std::max(payload_bits, STD_GET_SIZE(tag->get_typeRef()));
+            shared_arbiter |= mod->find_member(M_BACK_PRESSURE_PORT_NAME, port_vector_o_K, mod) != nullptr;
+         }
+      }
+      if(!shared_arbiter || masters.size() < 2)
+      {
+         return;
+      }
+
+      // Reserve zero for the untagged controller and keep sibling IDs independent of allocation order.
+      std::sort(masters.begin(), masters.end(), [](const auto& a, const auto& b) {
+         const bool a_tagged = GetPointerS<module_o>(a)->has_port(MOUT_TAG_PORT_NAME);
+         const bool b_tagged = GetPointerS<module_o>(b)->has_port(MOUT_TAG_PORT_NAME);
+         return a_tagged == b_tagged ? a->get_id() < b->get_id() : !a_tagged;
+      });
+      const auto owner_bits = ceil_log2(static_cast<unsigned int>(masters.size()));
+      const auto bus_bits = owner_bits + payload_bits;
+      const auto tech = HLS->HLS_D->get_technology_manager();
+      const std::string cell = "memory_bus_tag_adapter";
+      const auto library = tech->get_library(cell);
+      for(unsigned int id = 0; id < masters.size(); ++id)
+      {
+         const auto& master = masters[id];
+         const auto instance = cell + "_" + STR(id);
+         const auto adapter = SM->add_module_from_technology_library(instance, cell, library, circuit, tech);
+         adapter->SetParameter("OWNER_ID", STR(id));
+         adapter->SetParameter("OWNER_BITS", STR(owner_bits));
+         const auto oe = master->find_member(MOUT_OE_PORT_NAME, port_vector_o_K, master);
+         const auto channels = GetPointerS<port_o>(oe)->get_ports_size();
+         for(const std::string name : {MOUT_OE_PORT_NAME, "Mout_we_ram", MOUT_TAG_PORT_NAME, M_TAG_PORT_NAME,
+                                       "M_DataRdy", M_BACK_PRESSURE_PORT_NAME})
+         {
+            const auto port = master->find_member(name, port_vector_o_K, master);
+            const auto local = adapter->find_member("local_" + name, port_vector_o_K, adapter);
+            const auto bus = adapter->find_member(name, port_vector_o_K, adapter);
+            GetPointerS<port_o>(local)->add_n_ports(channels, local);
+            GetPointerS<port_o>(bus)->add_n_ports(channels, bus);
+            if(name == MOUT_TAG_PORT_NAME || name == M_TAG_PORT_NAME)
+            {
+               port_o::resize_std_port(bus_bits, 0U, DEBUG_LEVEL_NONE, bus);
+               port_o::resize_std_port(port ? STD_GET_SIZE(port->get_typeRef()) : 1U, 0U, DEBUG_LEVEL_NONE, local);
+            }
+            if(!port)
+            {
+               // Ordinary memory controllers have neither a local tag nor response backpressure.
+               THROW_ASSERT(name == MOUT_TAG_PORT_NAME || name == M_TAG_PORT_NAME || name == M_BACK_PRESSURE_PORT_NAME,
+                            "Missing memory port " + name + " on " + master->get_path());
+               if(GetPointerS<port_o>(local)->get_port_direction() == port_o::IN)
+               {
+                  const auto zero = SM->add_constant(instance + "_zero_" + name, circuit, local->get_typeRef(), "0");
+                  for(unsigned int c = 0; c < channels; ++c)
+                  {
+                     SM->add_connection(zero, GetPointerS<port_o>(local)->get_port(c));
+                  }
+               }
+               continue;
+            }
+
+            // Global response inputs (notably MEMORY_CTRLN.M_DataRdy) were wired before bus merging.
+            const auto external = circuit->find_member(name, port_vector_o_K, circuit);
+            if(external && GetPointerS<port_o>(port)->is_connected(external))
+            {
+               GetPointerS<port_o>(port)->remove_connection(external);
+               GetPointerS<port_o>(external)->remove_connection(port);
+            }
+            GetPointerS<port_o>(bus)->set_is_master(GetPointerS<port_o>(port)->get_is_master());
+            GetPointerS<port_o>(port)->set_is_memory(false);
+            fu_binding::add_smart_connection(port, local, unique_id++, circuit, SM);
+         }
+         modules.push_back(adapter);
+      }
+   }
+}
+
 void fu_binding::manage_memory_ports_parallel_chained(const HLS_managerRef, const structural_managerRef SM,
                                                       const std::list<structural_objectRef>& memory_modules,
                                                       const structural_objectRef circuit, const hlsRef HLS,
@@ -2654,7 +2750,13 @@ void fu_binding::manage_memory_ports_parallel_chained(const HLS_managerRef, cons
          }
       }
    };
-   for(const auto& memory_module : memory_modules)
+   auto modules = memory_modules;
+   if(parameters->isOption(OPT_bus_pipelined) && parameters->getOption<bool>(OPT_bus_pipelined) &&
+      parameters->isOption(OPT_openmp) && parameters->getOption<bool>(OPT_openmp))
+   {
+      add_memory_bus_tag_adapters(SM, HLS, circuit, modules, _unique_id);
+   }
+   for(const auto& memory_module : modules)
    {
       for(unsigned int j = 0; j < GetPointer<module_o>(memory_module)->get_in_port_size(); ++j)
       {

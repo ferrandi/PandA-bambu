@@ -21,7 +21,26 @@ end
 wire [1:0] memory_ready, request_bp, response_bp;
 wire [1:0] inactive_response_bp;
 wire [127:0] memory_data;
+wire [11:0] bus_request_tag, bus_response_tag;
 wire [5:0] memory_tag;
+wire [1:0] local_ready, local_bp, bus_oe, bus_we;
+reg inject = 0;
+reg [11:0] injected_tag = 0;
+reg [1:0] injected_we = 0;
+// A controller (00) and two forks (01 and 10) share the bus. This fork uses
+// three bits of a four-bit payload, including the low context bit.
+memory_bus_tag_adapter #(.OWNER_BITS(2), .OWNER_ID(1),
+ .PORTSIZE_Mout_oe_ram(2), .PORTSIZE_Mout_we_ram(2), .PORTSIZE_Mout_tag(2),
+ .PORTSIZE_M_tag(2), .PORTSIZE_M_DataRdy(2), .PORTSIZE_M_back_pressure(2),
+ .PORTSIZE_local_Mout_oe_ram(2), .PORTSIZE_local_Mout_we_ram(2), .PORTSIZE_local_Mout_tag(2),
+ .PORTSIZE_local_M_tag(2), .PORTSIZE_local_M_DataRdy(2), .PORTSIZE_local_M_back_pressure(2),
+ .BITSIZE_local_Mout_tag(3), .BITSIZE_local_M_tag(3), .BITSIZE_Mout_tag(6), .BITSIZE_M_tag(6)) adapter(
+ .local_Mout_oe_ram(oe), .local_Mout_we_ram(injected_we), .local_Mout_tag(request_tag),
+ .Mout_oe_ram(bus_oe), .Mout_we_ram(bus_we), .Mout_tag(bus_request_tag),
+ .M_tag(inject ? injected_tag : bus_response_tag),
+ .M_DataRdy(inject ? 2'b11 : memory_ready & {2{!hold_responses}}),
+ .local_M_DataRdy(local_ready), .local_M_tag(memory_tag),
+ .local_M_back_pressure(local_bp), .M_back_pressure(response_bp));
 wire [3:0] ready, tag;
 wire [255:0] data;
 reg pending [0:7];
@@ -29,13 +48,13 @@ reg [63:0] expected [0:7];
 integer completed = 0, collisions = 0, parallel_responses = 0;
 TestbenchMEMRamulatorIntegrated #(.index(0), .QUEUE_SIZE(DEPTH),
  .BITSIZE_Mout_oe_ram(2), .BITSIZE_Mout_we_ram(2), .BITSIZE_Mout_addr_ram(128),
- .BITSIZE_Mout_Wdata_ram(128), .BITSIZE_Mout_data_ram_size(14), .BITSIZE_Mout_tag(6),
- .BITSIZE_M_tag(6), .BITSIZE_M_DataRdy(2), .BITSIZE_M_Rdata_ram(128),
+ .BITSIZE_Mout_Wdata_ram(128), .BITSIZE_Mout_data_ram_size(14), .BITSIZE_Mout_tag(12),
+ .BITSIZE_M_tag(12), .BITSIZE_M_DataRdy(2), .BITSIZE_M_Rdata_ram(128),
  .BITSIZE_M_back_pressure(2), .BITSIZE_Mout_back_pressure(2)) memory(
  .clock(clock), .reset(reset), .setup_port(setup_port), .done_port(done_port),
- .Mout_oe_ram(oe), .Mout_we_ram(2'b0), .Mout_addr_ram(addr), .Mout_Wdata_ram(128'b0),
- .Mout_data_ram_size({7'd64,7'd64}), .Mout_tag(request_tag), .Mout_back_pressure(request_bp),
- .M_DataRdy(memory_ready), .M_Rdata_ram(memory_data), .M_tag(memory_tag),
+ .Mout_oe_ram(bus_oe), .Mout_we_ram(2'b0), .Mout_addr_ram(addr), .Mout_Wdata_ram(128'b0),
+ .Mout_data_ram_size({7'd64,7'd64}), .Mout_tag(bus_request_tag), .Mout_back_pressure(request_bp),
+ .M_DataRdy(memory_ready), .M_Rdata_ram(memory_data), .M_tag(bus_response_tag),
  .M_back_pressure(hold_responses ? 2'b11 : response_bp | inactive_response_bp));
 Arbiter_connection_interface #(.ARBITER_TYPE(1),
     .INNER_TAG(1),
@@ -86,8 +105,8 @@ Arbiter_connection_interface #(.ARBITER_TYPE(1),
  .clock(clock),.reset(reset),
  .Mout_oe_ram(4'b0),.Mout_we_ram(4'b0),.Mout_addr_ram(256'b0),.Mout_Wdata_ram(256'b0),
  .Mout_data_ram_size(28'b0),.Mout_tag(4'b0),.Mout_back_pressure_out(2'b0),
- .M_DataRdy(memory_ready & {2{!hold_responses}}),.M_tag(memory_tag),.M_Rdata_ram(memory_data),
- .M_back_pressure(response_bp), .M_DataRdy_out(ready),.M_tag_out(tag),.M_Rdata_ram_out(data));
+ .M_DataRdy(local_ready),.M_tag(memory_tag),.M_Rdata_ram(memory_data),
+ .M_back_pressure(local_bp), .M_DataRdy_out(ready),.M_tag_out(tag),.M_Rdata_ram_out(data));
 // Inactive fork-call arbiters share the bus response inputs and merge their
 // backpressure outputs. Their stale selectors must not stall another fork.
 Arbiter_connection_interface #(.ARBITER_TYPE(1), .INNER_TAG(0), .IS_PIPELINED(0),
@@ -141,7 +160,22 @@ begin : run
  reset=0; setup_port=1;
  repeat(2) @(negedge clock);
  setup_port=0;
+ // Two controller completions with identical tags must neither advance the
+ // round-robin arbiter nor appear as a completion of requester zero.
+ inject=1;
+ injected_we=2'b10;
  #1;
+ if(bus_request_tag !== {6'b01_0000,6'b00_0000} || bus_we !== 2'b10) $fatal(1,"Write/idle tag");
+ if(ready !== 0 || local_bp !== 0 || response_bp !== 0) $fatal(1,"Controller response leaked into fork");
+ @(negedge clock);
+ injected_we=0;
+ injected_tag={6'b10_0110,6'b01_0110};
+ #1;
+ if(local_ready !== 2'b01 || ready !== 4'b1000 || local_bp !== 0) $fatal(1,"Sibling response collision");
+ injected_tag={6'b01_0111,6'b10_0111};
+ #1;
+ if(local_ready !== 2'b10 || ready !== 4'b1000 || tag[3] !== 1 || local_bp !== 0) $fatal(1,"Lost context");
+ inject=0;
  for(round_index=0;round_index<8;round_index=round_index+1)
  begin
   hold_responses=1;
@@ -157,6 +191,8 @@ begin : run
   oe_next=2'b11;
   @(negedge clock);
   @(posedge clock);
+  if(bus_request_tag !== {2'b01,1'b0,request_tag[5:3],2'b01,1'b0,request_tag[2:0]})
+    $fatal(1,"Incorrect owner prefix or padding");
   if(request_bp!=0) $fatal(1,"Unexpected request stall");
   oe_next=0;
   @(negedge clock);

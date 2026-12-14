@@ -70,6 +70,14 @@ class omp_fork_fu_binding : public fu_binding
       unsigned int channel_number;
       unsigned int accelerator_number;
       unsigned int accelerator_number_size;
+      /// Pipelined fork tag on the caller's bus, from MSB to LSB
+      ///   [owner | zero padding] | requester selector | [inner tag]
+      /// The inner tag carries a context ID or a nested fork's tag. outer_tag_bitsize includes
+      /// the selector and inner tag. The bus interface handles the NoC node ID separately.
+      /// On a shared multichannel bus with response backpressure, fu_binding pads each tag to
+      /// the widest sibling and adds ceil(log2(masters)) owner bits. An untagged memory controller
+      /// gets ID zero. A lone master needs no prefix. Each bus strips its prefix on return and
+      /// forwards ready only to the matching master, then the fork consumes its selector.
       unsigned int inner_tag_bitsize;
       unsigned int outer_tag_bitsize;
       unsigned int threads_size;

@@ -2249,6 +2249,78 @@ endgenerate"/>
       </circuit>
     </cell>
     <cell>
+      <name>memory_bus_tag_adapter</name>
+      <circuit>
+        <module_o id="memory_bus_tag_adapter">
+          <description>Identify the master of each pipelined memory transaction at a shared bus.</description>
+          <copyright>Copyright (C) 2026 Politecnico di Milano</copyright>
+          <license>MIT</license>
+          <structural_type_descriptor id_type="memory_bus_tag_adapter"/>
+          <parameter name="OWNER_BITS">1</parameter>
+          <parameter name="OWNER_ID">0</parameter>
+          <port_vector_o id="Mout_oe_ram" dir="OUT" is_memory="1">
+            <structural_type_descriptor type="BOOL" size="1"/>
+          </port_vector_o>
+          <port_vector_o id="Mout_we_ram" dir="OUT" is_memory="1">
+            <structural_type_descriptor type="BOOL" size="1"/>
+          </port_vector_o>
+          <port_vector_o id="Mout_tag" dir="OUT" is_memory="1">
+            <structural_type_descriptor type="VECTOR_BOOL" size="1" vector_size="1"/>
+          </port_vector_o>
+          <port_vector_o id="M_tag" dir="IN" is_memory="1">
+            <structural_type_descriptor type="VECTOR_BOOL" size="1" vector_size="1"/>
+          </port_vector_o>
+          <port_vector_o id="M_DataRdy" dir="IN" is_memory="1">
+            <structural_type_descriptor type="BOOL" size="1"/>
+          </port_vector_o>
+          <port_vector_o id="M_back_pressure" dir="OUT" is_memory="1">
+            <structural_type_descriptor type="BOOL" size="1"/>
+          </port_vector_o>
+          <port_vector_o id="local_Mout_oe_ram" dir="IN">
+            <structural_type_descriptor type="BOOL" size="1"/>
+          </port_vector_o>
+          <port_vector_o id="local_Mout_we_ram" dir="IN">
+            <structural_type_descriptor type="BOOL" size="1"/>
+          </port_vector_o>
+          <port_vector_o id="local_Mout_tag" dir="IN">
+            <structural_type_descriptor type="VECTOR_BOOL" size="1" vector_size="1"/>
+          </port_vector_o>
+          <port_vector_o id="local_M_tag" dir="OUT">
+            <structural_type_descriptor type="VECTOR_BOOL" size="1" vector_size="1"/>
+          </port_vector_o>
+          <port_vector_o id="local_M_DataRdy" dir="OUT">
+            <structural_type_descriptor type="BOOL" size="1"/>
+          </port_vector_o>
+          <port_vector_o id="local_M_back_pressure" dir="IN">
+            <structural_type_descriptor type="BOOL" size="1"/>
+          </port_vector_o>
+          <NP_functionality LIBRARY="memory_bus_tag_adapter OWNER_BITS OWNER_ID Mout_oe_ram Mout_we_ram Mout_tag M_tag M_DataRdy M_back_pressure local_Mout_oe_ram local_Mout_we_ram local_Mout_tag local_M_tag local_M_DataRdy local_M_back_pressure" VERILOG_PROVIDED="
+localparam PAYLOAD_BITS = BITSIZE_Mout_tag - OWNER_BITS;
+assign Mout_oe_ram = local_Mout_oe_ram;
+assign Mout_we_ram = local_Mout_we_ram;
+
+genvar c;
+generate
+  for(c = 0; c &lt; PORTSIZE_Mout_tag; c = c + 1)
+  begin : channel
+    // The bus merger ORs its inputs. An idle master must contribute no bits.
+    wire request = local_Mout_oe_ram[c] || local_Mout_we_ram[c];
+    wire [PAYLOAD_BITS-1:0] payload = {{(PAYLOAD_BITS-BITSIZE_local_Mout_tag){1&apos;b0}},
+                                       local_Mout_tag[c*BITSIZE_local_Mout_tag +: BITSIZE_local_Mout_tag]};
+    assign Mout_tag[c*BITSIZE_Mout_tag +: BITSIZE_Mout_tag] =
+        request ? {OWNER_ID[OWNER_BITS-1:0], payload} : {BITSIZE_Mout_tag{1&apos;b0}};
+
+    wire owned = M_tag[c*BITSIZE_M_tag + PAYLOAD_BITS +: OWNER_BITS] == OWNER_ID[OWNER_BITS-1:0];
+    assign local_M_DataRdy[c] = M_DataRdy[c] &amp;&amp; owned;
+    assign local_M_tag[c*BITSIZE_local_M_tag +: BITSIZE_local_M_tag] =
+        M_tag[c*BITSIZE_M_tag +: BITSIZE_local_M_tag];
+    assign M_back_pressure[c] = local_M_DataRdy[c] &amp;&amp; local_M_back_pressure[c];
+  end
+endgenerate"/>
+        </module_o>
+      </circuit>
+    </cell>
+    <cell>
       <name>Arbiter_connection_interface</name>
       <circuit>
         <module_o id="Arbiter_connection_interface">
