@@ -25,8 +25,9 @@ HERE = Path(__file__).resolve().parent
 EXPECTED_V4 = [
     "remark: function-pipeline: this loop keeps its own unroll request (a factor of 2), while the pipelining of "
     "'pipelined' unrolls all its other loops fully; the function keeps a loop",
-    "remark: array-partition: in function 'top': an access to a local object of type [8 x i32] selects its bank at "
-    "run time among all its 8 banks",
+    "remark: array-partition: in function 'top': the index of an access to a local object of type [8 x i32] can "
+    "select any of its 8 banks at run time, so the access is built for all of them; the index follows a value carried "
+    "around a loop",
     "remark: static-field-split: in function 'top': static 's' is not split into one object per field: a record in "
     "it is read or written as a whole",
     "remark: static-field-split: in function 'top': static 't' is not split into one object per field: a record in "

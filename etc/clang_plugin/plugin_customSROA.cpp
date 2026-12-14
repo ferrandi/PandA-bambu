@@ -1212,7 +1212,7 @@ namespace
          {
             if(transform_remarks::enabled() && partInfo.getNumPartitions() > 1)
             {
-               remarkUnnarrowed(rootGep, partInfo, why);
+               remarkUnnarrowed(rootGep, partInfo, why, indices);
             }
             return nullptr;
          }
@@ -1232,18 +1232,69 @@ namespace
          return info.var;
       }
 
+      /// True when V is computed from a value carried around a loop (a phi that its own incoming values depend on),
+      /// as a loop counter is. Only the use-def chains are walked, so the analyses are left as they are; loads and
+      /// calls end the walk.
+      static bool dependsOnLoopCarriedValue(Value* V)
+      {
+         const auto computedFrom = [](Value* from, const Value* target) {
+            SmallVector<Value*, 16> worklist{from};
+            SmallPtrSet<Value*, 32> visited;
+            while(!worklist.empty() && visited.size() < 64)
+            {
+               auto* cur = worklist.pop_back_val();
+               if(cur == target)
+               {
+                  return true;
+               }
+               auto* I = dyn_cast<Instruction>(cur);
+               if(!I || isa<LoadInst>(I) || isa<CallInst>(I) || isa<InvokeInst>(I) || !visited.insert(I).second)
+               {
+                  continue;
+               }
+               worklist.append(I->op_begin(), I->op_end());
+            }
+            return false;
+         };
+         SmallVector<Value*, 16> worklist{V};
+         SmallPtrSet<Value*, 32> visited;
+         while(!worklist.empty() && visited.size() < 64)
+         {
+            auto* I = dyn_cast<Instruction>(worklist.pop_back_val());
+            if(!I || isa<LoadInst>(I) || isa<CallInst>(I) || isa<InvokeInst>(I) || !visited.insert(I).second)
+            {
+               continue;
+            }
+            if(auto* phi = dyn_cast<PHINode>(I))
+            {
+               for(auto& incoming : phi->incoming_values())
+               {
+                  if(computedFrom(incoming, phi))
+                  {
+                     return true;
+                  }
+               }
+            }
+            worklist.append(I->op_begin(), I->op_end());
+         }
+         return false;
+      }
+
+      /// The bank analysis only tells that the index may select any bank: the access may be a read or a write.
       template <typename PartInfoT>
-      static void remarkUnnarrowed(GEPOperator* rootGep, const PartInfoT& partInfo, const BankAnalysisFailure& why)
+      static void remarkUnnarrowed(GEPOperator* rootGep, const PartInfoT& partInfo, const BankAnalysisFailure& why,
+                                   const std::vector<Value*>& indices)
       {
          const auto I = dyn_cast<GetElementPtrInst>(rootGep);
-         transform_remarks::emit("array-partition", I ? I->getFunction() : nullptr, I,
-                                 "an access to " + transform_remarks::objectName(*partitionedMemory(partInfo)) +
-                                     " selects its bank at run time among all its " +
-                                     std::to_string(partInfo.getNumPartitions()) + " banks, so every bank is read " +
-                                     "and one is chosen: " +
-                                     (why.empty() ? std::string("its index can reach every bank; unroll the loop "
-                                                                "that computes it so that the index is a constant") :
-                                                    why));
+         const auto loop_index = llvm::any_of(indices, [](Value* index) { return dependsOnLoopCarriedValue(index); });
+         transform_remarks::emit(
+             "array-partition", I ? I->getFunction() : nullptr, I,
+             "the index of an access to " + transform_remarks::objectName(*partitionedMemory(partInfo)) +
+                 " can select any of its " + std::to_string(partInfo.getNumPartitions()) +
+                 " banks at run time, so the access is built for all of them" + (why.empty() ? "" : ": " + why) +
+                 (loop_index ? "; the index follows a value carried around a loop: unrolling that loop fully would "
+                               "make it a constant" :
+                               ""));
       }
    };
 
