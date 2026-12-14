@@ -117,6 +117,7 @@ namespace InterfaceInferInternal
          const auto new_index = sl->list_of_bloc.rbegin()->first + 1U;
          const auto tail = blocRef(new bloc(new_index));
          tail->loop_id = block->loop_id;
+         tail->pipeline_conf = block->pipeline_conf;
          tail->schedule = block->schedule;
          tail->SetSSAUsesComputed();
          sl->list_of_bloc.emplace(new_index, tail);
@@ -188,17 +189,18 @@ namespace InterfaceInferInternal
       {
          THROW_ASSERT(predecessor->list_of_succ.size() == 1 && predecessor->list_of_succ.front() == join->number,
                       "Conditional call insertion requires a single predecessor edge");
-         const auto make_block = [&](const unsigned int loop_id) {
+         const auto make_block = [&]() {
             const auto index = sl->list_of_bloc.rbegin()->first + 1U;
             const auto block = blocRef(new bloc(index));
-            block->loop_id = loop_id;
+            block->loop_id = predecessor->loop_id;
+            block->pipeline_conf = predecessor->pipeline_conf;
             block->schedule = predecessor->schedule;
             block->SetSSAUsesComputed();
             sl->list_of_bloc.emplace(index, block);
             return block;
          };
-         const auto dispatch = make_block(predecessor->loop_id);
-         const auto call_block = make_block(predecessor->loop_id);
+         const auto dispatch = make_block();
+         const auto call_block = make_block();
          predecessor->list_of_succ = {dispatch->number};
          dispatch->list_of_pred.push_back(predecessor->number);
          dispatch->list_of_succ = {join->number, call_block->number};
@@ -440,10 +442,12 @@ namespace InterfaceInferInternal
       }
 #endif
 
-      const auto make_block = [&](const unsigned int loop_id) {
+      /// the new blocks are all in the loop of the preheader
+      const auto make_block = [&]() {
          const auto index = sl->list_of_bloc.rbegin()->first + 1U;
          const auto block = blocRef(new bloc(index));
-         block->loop_id = loop_id;
+         block->loop_id = parent_loop_id;
+         block->pipeline_conf = preheader->pipeline_conf;
          block->SetSSAUsesComputed();
          sl->list_of_bloc.emplace(index, block);
          return block;
@@ -516,8 +520,8 @@ namespace InterfaceInferInternal
          }
          return incoming;
       }();
-      const auto entry = make_block(parent_loop_id);
-      const auto full_configure = make_block(parent_loop_id);
+      const auto entry = make_block();
+      const auto full_configure = make_block();
       bool entry_edge_retargeted = false;
       for(auto& edge : preheader_branch->list_of_cond)
       {
@@ -734,13 +738,13 @@ namespace InterfaceInferInternal
       // Preserve configure-to-drain ordering; BuildVirtualPhi adds the loop-carried virtual PHI separately.
       addVirtualUseToStatement(scalar_read_configure, GetPointerS<const node_stmt>(scalar_drain)->vdef);
 
-      const auto full_drain_block = make_block(parent_loop_id);
+      const auto full_drain_block = make_block();
       append_call(full_drain_block, drain_decl,
                   {TM->CreateUniqueIntegerCst(3, opcode_type), TM->CreateUniqueIntegerCst(32, u32_type),
                    TM->CreateUniqueIntegerCst(0, interface_datatype), proof.write_base,
                    TM->CreateUniqueIntegerCst(0, u32_type)},
                   write_argument_name, channel_write_vdefs);
-      const auto full_drain_join = make_block(parent_loop_id);
+      const auto full_drain_join = make_block();
       const auto loop_exit = sl->list_of_bloc.at(write_region.exit);
       const auto latch_exit_branch = GetPointerS<multi_way_if_stmt>(latch->CGetStmtList().back());
       bool latch_exit_retargeted = false;

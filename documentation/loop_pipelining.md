@@ -74,11 +74,12 @@ file and line of the pragma.
 | `Multiple #pragma HLS pipeline for the same loop` | two `pipeline` pragmas in the body of the same loop | keep one |
 | `Loop pipelining initiation interval must be a decimal integer` | `II=` followed by a non-decimal number (e.g. `2.5`, `0x2`, `2u`) | write II in decimal |
 | `Loop pipelining … requested by the user for loop (BBx) not possible: the loop contains nested loops` | pragma on an outer loop | put it in the innermost loop |
+| `… not possible: the loop is irreducible` | the loop has more than one entry (e.g. a `goto` into its body) | restructure it as a loop with a single entry |
 | `… not possible: the loop body has N basic blocks` | the body keeps control flow Bambu cannot if-convert (e.g. `break`, conditional calls to non-inlined functions) | simplify the body or let the callee be inlined |
-| `Loop pipelining not possible with II=N requested by the user (minII=M)` | N is below the minimum II imposed by resources, multi-cycle operations or loop-carried dependencies | use `II>=M` |
+| `Loop pipelining with II=N requested by the user for loop (BBx) not possible: minII=M` | N is below the minimum II imposed by resources, multi-cycle operations or loop-carried dependencies | use `II>=M` |
 | `Loop pipelining with II=N requested by the user for loop (BBx) is not faster than the non-pipelined schedule (maxII=M)` | N is not shorter than the non-pipelined iteration: the hardware would be no faster than without the pragma | use `II<M` or the bare pragma |
-| `Loop pipelining with II=N requested by the user not possible` | no schedule with exactly II=N was found | try a larger II or the bare pragma |
-| `Loop pipelining not possible` | bare pragma, no II in `[minII, maxII)` could be scheduled | remove the pragma or simplify the body |
+| `Loop pipelining with II=N requested by the user for loop (BBx) not possible` | no schedule with exactly II=N was found | try a larger II or the bare pragma |
+| `Loop pipelining not possible for loop (BBx)` | bare pragma, no II in `[minII, maxII)` could be scheduled | remove the pragma or simplify the body |
 
 The pragma is ignored with a warning when a tool option disables pipelining
 for that loop:
@@ -114,9 +115,6 @@ pipelined loop under the function in `hls_results`:
 
 ## Limitations
 
-- **Multi-source and OpenMP designs**: when more than one source file is given,
-  or with `--openmp`, Bambu compiles through LTO and the pragma is currently
-  ignored without any message.
 - **Loops removed by LLVM**: a loop that LLVM fully unrolls or flattens before
   scheduling loses the pragma silently. Variable trip counts avoid this.
 - **Member functions defined inside their class**: the loop form is rejected
@@ -131,6 +129,9 @@ pipelined loop under the function in `hls_results`:
   a loop with an unbraced body. In both cases compilation stops with
   `Cannot bind pipeline annotation to loop`; move the pragma to the top of
   the function body.
+  **clang 8 and older, C89/gnu89 only**: a pragma in the unbraced body of an
+  `if` that is itself the unbraced body of a loop (`for(...) if(c)`) is taken
+  as a loop pragma instead of being rejected; brace the loop body.
 
 ## Implementation notes
 
@@ -171,7 +172,9 @@ The design decisions of the front-end stage:
     reaches `operator()`, which checks that the pragma is at function scope;
   - *invalid*, reported right away: anything else inside a function. That is
     the `)` of an `if(...)`/`switch(...)` header, a user `else` (both checked
-    by token, because in C89 `if` pushes no scope of its own), a current scope
+    by token, because in C89 `if` pushes no scope of its own: from clang 9 the
+    token watcher also records the token before each `(`, so a `)` counts as a
+    loop header only when that token is `for` or `while`), a current scope
     that is not a block (the unbraced body of an `if`/`else`/`switch`), or a
     block whose parent is not a loop (`if`/`else`/`switch` body, plain `{ }`,
     statement expression).
