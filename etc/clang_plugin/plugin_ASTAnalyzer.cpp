@@ -35,6 +35,7 @@
 #include <clang/AST/ASTConsumer.h>
 #include <clang/AST/ASTContext.h>
 #include <clang/AST/DeclCXX.h>
+#include <clang/AST/DeclFriend.h>
 #include <clang/AST/GlobalDecl.h>
 #include <clang/AST/Mangle.h>
 #include <clang/AST/RecordLayout.h>
@@ -294,9 +295,8 @@ struct pragma_line_t
    // Function whose body was being parsed when the pragma was read, if any. The bodies of the member functions defined
    // in a class are parsed after the class: the pragmas inside them have no owner.
    const FunctionDecl* owner = nullptr;
-   // Declaration without a body that the pragma precedes, for a pragma that needs the function definition: only a
-   // definition of the same function may take it.
-   const FunctionDecl* declaration = nullptr;
+   // Canonical declaration of the function the pragma is written for, once known: see HLSASTConsumer::PragmaTarget
+   const FunctionDecl* target = nullptr;
 
    pragma_line_t(Preprocessor* _PP, const SourceLocation& _pragmaLoc, const std::string& _id,
                  const SourceLocation& _loc)
@@ -2572,46 +2572,165 @@ class HLSASTConsumer : public ASTConsumer
       return ::GetFuncAttr(_func_attributes, _MC, FD);
    }
 
-   bool isBefore(const SourceLocation& loc_a, const SourceLocation& loc_b) const
+   SourceLocation ExpansionBegin(const Decl* D) const
    {
-      if(_SM.getFilename(loc_a) == _SM.getFilename(loc_b))
-      {
-         return loc_a < loc_b;
-      }
-      return false;
+#if PANDA_LLVM_CLANG_MAJOR >= 7
+      return _SM.getExpansionLoc(D->getBeginLoc());
+#else
+      return _SM.getExpansionLoc(D->getLocStart());
+#endif
    }
 
-   /// True when the pragma was written in the body of a function other than FD (or than the template FD is an
-   /// instance of). The functions do not reach the analyzer in source order (the member functions defined in a class
-   /// come before the function templates of the enclosing namespace, an instantiation comes at the end of the
-   /// translation unit), so the position alone would hand such a pragma to the first analyzed function that ends
-   /// after it.
-   bool belongsToAnotherFunction(const pragma_line_t& p, const FunctionDecl* FD) const
+   SourceLocation ExpansionEnd(const Decl* D) const
    {
-      if(p.declaration)
-      {
-         const auto* declaration = p.declaration->getCanonicalDecl();
-         const auto* pattern = FD->getTemplateInstantiationPattern();
-         return declaration != FD->getCanonicalDecl() && !(pattern && declaration == pattern->getCanonicalDecl());
-      }
-      if(!p.owner)
-      {
-         return false;
-      }
-      const auto* owner = p.owner->getCanonicalDecl();
-      const auto* pattern = FD->getTemplateInstantiationPattern();
-      if(owner == FD->getCanonicalDecl() || (pattern && owner == pattern->getCanonicalDecl()))
-      {
-         return false;
-      }
-      // A pragma read right after the closing brace of a function is not in its body.
-      const auto* body = p.owner->getBody();
-      return body &&
 #if PANDA_LLVM_CLANG_MAJOR >= 7
-             !isBefore(p.loc, body->getBeginLoc()) && isBefore(p.loc, body->getEndLoc());
+      return _SM.getExpansionLoc(D->getEndLoc());
 #else
-             !isBefore(p.loc, body->getLocStart()) && isBefore(p.loc, body->getLocEnd());
+      return _SM.getExpansionLoc(D->getLocEnd());
 #endif
+   }
+
+   /// Searches the declarations of DC parsed so far for the function the pragma at loc (an expansion location) is
+   /// written for: the function whose declaration contains loc, or else the function whose declaration begins first
+   /// after loc in the file of loc. Only the declarations are compared, never the text in between: attributes, macros,
+   /// extern "C" and the lines of an inactive preprocessor branch do not separate a pragma from its function.
+   void FindPragmaTarget(const DeclContext* DC, const SourceLocation& loc, const FunctionDecl*& target,
+                         SourceLocation& target_begin, bool& inside) const
+   {
+      for(const auto* D : DC->decls())
+      {
+         if(inside)
+         {
+            return;
+         }
+         if(D->isImplicit())
+         {
+            continue;
+         }
+         const Decl* named = D;
+         if(const auto FrD = dyn_cast<FriendDecl>(D))
+         {
+            named = FrD->getFriendDecl();
+            if(!named)
+            {
+               continue;
+            }
+         }
+         const FunctionDecl* function = nullptr;
+         const DeclContext* scope = nullptr;
+         if(const auto FTD = dyn_cast<FunctionTemplateDecl>(named))
+         {
+            function = FTD->getTemplatedDecl();
+         }
+         else if(const auto FD = dyn_cast<FunctionDecl>(named))
+         {
+            function = FD;
+         }
+         else if(const auto CTD = dyn_cast<ClassTemplateDecl>(named))
+         {
+            scope = CTD->getTemplatedDecl();
+         }
+         else if(isa<NamespaceDecl>(named) || isa<CXXRecordDecl>(named) || isa<LinkageSpecDecl>(named))
+         {
+            scope = cast<DeclContext>(named);
+         }
+         if(!function && !scope)
+         {
+            continue;
+         }
+         // The range of a function template, or of a member function defined out of its class template, begins at the
+         // template parameter list.
+         const auto begin = ExpansionBegin(D);
+         const auto end = ExpansionEnd(D);
+         if(begin.isInvalid() || end.isInvalid() || _SM.isBeforeInTranslationUnit(end, loc) ||
+            (target && !_SM.isBeforeInTranslationUnit(begin, target_begin)))
+         {
+            continue;
+         }
+         if(!_SM.isBeforeInTranslationUnit(loc, begin))
+         {
+            // D contains the pragma.
+            if(function)
+            {
+               target = function;
+               inside = true;
+               return;
+            }
+            FindPragmaTarget(scope, loc, target, target_begin, inside);
+         }
+         else if(function)
+         {
+            if(_SM.getFileID(begin) == _SM.getFileID(loc))
+            {
+               target = function;
+               target_begin = begin;
+            }
+         }
+         else
+         {
+            FindPragmaTarget(scope, loc, target, target_begin, inside);
+         }
+      }
+   }
+
+   /// The canonical declaration of the function the pragma p is written for: the function whose body was being parsed
+   /// when it was read, or else the function whose declaration contains it or follows it, as FindPragmaTarget finds.
+   /// The functions do not reach the analyzer in source order (the member functions defined in a class come before the
+   /// function templates of the enclosing namespace, the definition of a member function may come before the class
+   /// that declares it, an instantiation comes at the end of the translation unit), so the position of a pragma with
+   /// respect to the function being analyzed does not tell whose pragma it is. Searched only when the pragma precedes
+   /// the end of FD, which is analyzed: all that is written before it is parsed.
+   const FunctionDecl* PragmaTarget(pragma_line_t& p, const FunctionDecl* FD)
+   {
+      if(p.target)
+      {
+         return p.target;
+      }
+      const auto loc = _SM.getExpansionLoc(p.loc);
+      const auto fd_end = ExpansionEnd(FD);
+      if(loc.isInvalid() || fd_end.isInvalid() || !_SM.isBeforeInTranslationUnit(loc, fd_end))
+      {
+         return nullptr;
+      }
+      if(p.owner)
+      {
+         // A pragma read right after the closing brace of a function is not in its body.
+         const auto* body = p.owner->getBody();
+         if(body &&
+#if PANDA_LLVM_CLANG_MAJOR >= 7
+            !_SM.isBeforeInTranslationUnit(loc, _SM.getExpansionLoc(body->getBeginLoc())) &&
+            _SM.isBeforeInTranslationUnit(loc, _SM.getExpansionLoc(body->getEndLoc()))
+#else
+            !_SM.isBeforeInTranslationUnit(loc, _SM.getExpansionLoc(body->getLocStart())) &&
+            _SM.isBeforeInTranslationUnit(loc, _SM.getExpansionLoc(body->getLocEnd()))
+#endif
+         )
+         {
+            p.target = p.owner->getCanonicalDecl();
+            return p.target;
+         }
+      }
+      const FunctionDecl* target = nullptr;
+      SourceLocation target_begin;
+      bool inside = false;
+      FindPragmaTarget(FD->getASTContext().getTranslationUnitDecl(), loc, target, target_begin, inside);
+      if(target)
+      {
+         p.target = target->getCanonicalDecl();
+      }
+      return p.target;
+   }
+
+   /// True when the pragma p is written for FD, or for the template FD is an instance of.
+   bool isPragmaOf(pragma_line_t& p, const FunctionDecl* FD)
+   {
+      const auto* target = PragmaTarget(p, FD);
+      if(!target)
+      {
+         return false;
+      }
+      const auto* pattern = FD->getTemplateInstantiationPattern();
+      return target == FD->getCanonicalDecl() || (pattern && target == pattern->getCanonicalDecl());
    }
 
    bool isSelectedTopFunction(const FunctionDecl* FD) const
@@ -2694,111 +2813,16 @@ class HLSASTConsumer : public ASTConsumer
       }
    }
 
-   /// True when only blanks, comments, preprocessor lines and C++11 attributes ([[gnu::noinline]], which Clang leaves
-   /// out of the declaration) separate the pragma at loc from start: the pragma is written right before the
-   /// declaration that begins at start.
-   bool isWrittenRightBefore(SourceLocation loc, SourceLocation start) const
-   {
-      loc = _SM.getExpansionLoc(loc);
-      start = _SM.getExpansionLoc(start);
-      if(_SM.getFileID(loc) != _SM.getFileID(start) || !(loc < start))
-      {
-         return false;
-      }
-      bool invalid = false;
-      const char* it = _SM.getCharacterData(loc, &invalid);
-      const char* const end = invalid ? nullptr : _SM.getCharacterData(start, &invalid);
-      if(invalid)
-      {
-         return false;
-      }
-      const auto skipLine = [&]() {
-         for(; it < end && *it != '\n'; ++it)
-         {
-            if(*it == '\\' && it + 1 < end && it[1] == '\n')
-            {
-               ++it;
-            }
-         }
-      };
-      skipLine();
-      while(it < end)
-      {
-         if(std::isspace(static_cast<unsigned char>(*it)))
-         {
-            ++it;
-         }
-         else if(*it == '#' || (it[0] == '/' && it + 1 < end && it[1] == '/'))
-         {
-            skipLine();
-         }
-         else if(it[0] == '/' && it + 1 < end && it[1] == '*')
-         {
-            for(it += 2; it < end && !(it[0] == '*' && it + 1 < end && it[1] == '/'); ++it)
-            {
-            }
-            it += 2;
-         }
-         else if(it[0] == '[' && it + 1 < end && it[1] == '[')
-         {
-            for(it += 2; it < end && !(it[0] == ']' && it + 1 < end && it[1] == ']'); ++it)
-            {
-            }
-            it += 2;
-         }
-         else
-         {
-            return false;
-         }
-      }
-      return true;
-   }
-
-   /// Moves to taken the pending pragma lines of FD, which ends at fd_end: those that precede fd_end in its file and
-   /// were not written in the body of another function. A pragma that needs a definition stays pending when FD is only
-   /// a declaration, bound to FD. With a valid start, only the pragma lines that follow start, that are written right
-   /// before it or that are bound to FD are taken: the functions do not reach the analyzer in source order, so the
-   /// pending pragma lines may belong to a function defined earlier, such as a member function defined in a class,
-   /// whose pragmas have no owner.
-   void TakePragmas(const FunctionDecl* FD, const SourceLocation& fd_end, std::list<pragma_line_t>& taken,
-                    const SourceLocation& start = SourceLocation())
+   /// Moves to taken the pending pragma lines written for FD (see PragmaTarget). A pragma that needs a definition stays
+   /// pending when this declaration of FD has no body: a later definition of the same function takes it, wherever it
+   /// is, such as in the file that includes the header with the declaration.
+   void TakePragmas(const FunctionDecl* FD, std::list<pragma_line_t>& taken)
    {
       for(auto it = _pragmas.begin(); it != _pragmas.end();)
       {
-         if(belongsToAnotherFunction(*it, FD))
-         {
-            ++it;
-         }
-         else if(it->declaration)
-         {
-            // Bound to a declaration of FD (or of the template FD is an instance of): the position does not matter,
-            // since the declaration may be in a header and the definition in the file that includes it.
-            if(waitsForDefinition(*it, FD))
-            {
-               ++it;
-            }
-            else
-            {
-               taken.splice(taken.end(), _pragmas, it++);
-            }
-         }
-         else if(isBefore(it->loc, fd_end) && waitsForDefinition(*it, FD))
-         {
-            it->declaration = FD;
-            ++it;
-         }
-         else if(isBefore(it->loc, fd_end) &&
-                 (start.isInvalid() || !isBefore(it->loc, start) || isWrittenRightBefore(it->loc, start)))
+         if(isPragmaOf(*it, FD) && !waitsForDefinition(*it, FD))
          {
             taken.splice(taken.end(), _pragmas, it++);
-         }
-         else if(isBefore(it->loc, fd_end))
-         {
-            ++it;
-         }
-         else if(_SM.getFilename(it->loc) == _SM.getFilename(fd_end))
-         {
-            break;
          }
          else
          {
@@ -2817,29 +2841,6 @@ class HLSASTConsumer : public ASTConsumer
          }
          dbgs() << "\n";
       });
-   }
-
-   /// Where the declaration of a function template pattern begins: at its template parameter list, if it has one. For
-   /// any other function, where the declaration begins, or the extern "C" that precedes it without braces.
-   static SourceLocation GetTemplateBegin(const FunctionDecl* pattern)
-   {
-      const Decl* D = pattern;
-      if(const auto FTD = pattern->getDescribedFunctionTemplate())
-      {
-         D = FTD;
-      }
-      else if(const auto LSD = dyn_cast<LinkageSpecDecl>(pattern->getDeclContext()))
-      {
-         if(!LSD->hasBraces())
-         {
-            D = LSD;
-         }
-      }
-#if PANDA_LLVM_CLANG_MAJOR >= 7
-      return D->getBeginLoc();
-#else
-      return D->getLocStart();
-#endif
    }
 
    /// The pattern whose pragma lines FD takes: FD itself for a dependent template pattern, the pattern FD was
@@ -2904,10 +2905,7 @@ class HLSASTConsumer : public ASTConsumer
       const auto template_pragmas = pattern ? &_templatePragmas[pattern->getCanonicalDecl()] : nullptr;
       if(template_pragmas)
       {
-         // A declaration without a body spans only itself, even when the definition is already parsed: a member
-         // function declared in a class template and defined after it would otherwise span the other members.
-         const auto decl_end = FD->doesThisDeclarationHaveABody() ? fd_end : FD->getSourceRange().getEnd();
-         TakePragmas(FD, decl_end, template_pragmas->lines, GetTemplateBegin(pattern));
+         TakePragmas(FD, template_pragmas->lines);
       }
       if(FD->isDependentContext())
       {
@@ -2948,10 +2946,8 @@ class HLSASTConsumer : public ASTConsumer
       }
       else
       {
-         // From where its declaration begins, as for a template: a member function defined in its class may reach the
-         // analyzer before a function template written before it, whose pragma is still pending.
          std::list<pragma_line_t> pragma_lines;
-         TakePragmas(FD, fd_end, pragma_lines, GetTemplateBegin(FD));
+         TakePragmas(FD, pragma_lines);
          for(const auto& pragma_line : pragma_lines)
          {
             DebugPragma(pragma_line);

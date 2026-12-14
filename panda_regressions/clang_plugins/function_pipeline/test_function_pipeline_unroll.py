@@ -181,7 +181,8 @@ II_CASES = [
 
 
 # Cases compiled one by one, as C++14. Each case:
-# (name, source, pipelined symbols, {function: number of loops with llvm.loop.unroll.full}, warning expected).
+# (name, source, pipelined symbols, {function: number of loops with llvm.loop.unroll.full}, warning expected
+#  [, patterns that architecture.xml must contain]).
 # A pipeline pragma written before a declaration without a body: the declaration leaves it pending, the definition of the
 # same function takes it, and with no definition it is reported as not associated.
 _LOOP = '   int s = 0;\n   for(int k = 0; k < 4; ++k)\n   {\n      s += x;\n   }\n'
@@ -232,6 +233,42 @@ SEPARATE_CASES += [
     ('extern_c',
      '#pragma HLS pipeline\nextern "C" int e(int x)\n{\n' + _LOOP + '   return s;\n}\n',
      ['e'], {'e': 1}, False),
+]
+# The functions reach the plugin out of source order, and the declarations are compared, not the text in between: a
+# pragma is taken by the function written after it, even when another function declared before it or a member
+# function whose definition is analyzed first reaches the plugin earlier, or when a macro or an inactive preprocessor
+# branch separates it from the declaration.
+_BAR = 'int bar(int x)\n{\n   for(int i = 0; i < 3; i++)\n      x += i;\n   return x;\n}\n'
+_FOO = ('#pragma HLS pipeline II=2\ntemplate <class T>\nT foo(T x)\n{\n'
+        '   for(int i = 0; i < 4; i++)\n      x += i;\n   return x;\n}\n')
+_IFDEF = ('#pragma HLS pipeline II=2\n#ifdef USE_LONG\nlong foo(long x)\n#else\nint foo(int x)\n#endif\n{\n'
+          '   for(int i = 0; i < 4; i++)\n      x += i;\n   return x;\n}\n')
+SEPARATE_CASES += [
+    ('declaration_before_template_in_namespace',
+     'namespace example\n{\nint bar(int);\n' + _FOO + _BAR + '} // namespace example\n\n'
+     'int top(int a)\n{\n   return example::foo(a) + example::bar(a);\n}\n',
+     ['_ZN7example3fooIiEET_S1_'], {'_ZN7example3fooIiEET_S1_': 1, '_ZN7example3barEi': 0}, False,
+     [r'name="example::foo" pipeline_ii="2"']),
+    ('template_in_nested_namespace_before_declaration',
+     'namespace outer\n{\nnamespace inner\n{\n' + _FOO + '} // namespace inner\nint bar(int);\n' + _BAR +
+     '} // namespace outer\n\nint top(int a)\n{\n   return outer::inner::foo(a) + outer::bar(a);\n}\n',
+     ['_ZN5outer5inner3fooIiEET_S2_'], {'_ZN5outer5inner3fooIiEET_S2_': 1, '_ZN5outer3barEi': 0}, False,
+     [r'name="outer::inner::foo" pipeline_ii="2"']),
+    ('member_declaration_defined_out_of_class',
+     'namespace example\n{\nstruct X\n{\n#pragma HLS pipeline II=2\n   int foo(int x);\n};\n'
+     'int X::foo(int x)\n{\n' + _LOOP + '   return s;\n}\n} // namespace example\n',
+     ['_ZN7example1X3fooEi'], {'_ZN7example1X3fooEi': 1}, False, [r'name="example::X::foo" pipeline_ii="2"']),
+    ('attribute_macro',
+     '#define NOINLINE [[gnu::noinline]]\n#pragma HLS pipeline\nNOINLINE int g(int x)\n{\n' + _LOOP +
+     '   return s;\n}\n',
+     ['_Z1gi'], {'_Z1gi': 1}, False),
+    ('attribute_macro_interface',
+     '#define NOINLINE [[gnu::noinline]]\n#pragma HLS interface port=x mode=m_axi offset=direct bundle=gmem\n'
+     'NOINLINE int foo(int* x)\n{\n   return *x;\n}\n',
+     [], {'_Z3fooPi': 0}, False, [r'<bundle mode="m_axi" name="gmem">', r'bundle="gmem"[^>]*port="x"']),
+    ('inactive_preprocessor_branch', _IFDEF, ['_Z3fooi'], {'_Z3fooi': 1}, False, [r'name="foo" pipeline_ii="2"']),
+    ('active_preprocessor_branch', '#define USE_LONG\n' + _IFDEF, ['_Z3fool'], {'_Z3fool': 1}, False,
+     [r'name="foo" pipeline_ii="2"']),
 ]
 # The pragma written before a declaration in a header, the definition in the file that includes it: the text of a case
 # can be {file name: content}, the file compiled being case.cpp.
@@ -290,7 +327,7 @@ def check_ii_values(clang, plugin, tmp):
 def check_separate_cases(clang, plugin, tmp):
     """Return the failures of SEPARATE_CASES."""
     failures = []
-    for name, text, pipelined, unrolled, warning in SEPARATE_CASES:
+    for name, text, pipelined, unrolled, warning, *xml_patterns in SEPARATE_CASES:
         work = Path(tmp) / ('case_' + name)
         work.mkdir()
         for file_name, content in (text.items() if isinstance(text, dict) else [('case.cpp', text)]):
@@ -309,6 +346,9 @@ def check_separate_cases(clang, plugin, tmp):
                   re.findall(r'<function [^\n]*?pipeline_style="frp"[^\n]*?symbol="([^"]+)"', arch))
         if frp != set(pipelined):
             failures.append('{}: pipelined functions {}, expected {}\n{}'.format(name, sorted(frp), pipelined, arch))
+        for pattern in (xml_patterns[0] if xml_patterns else []):
+            if not re.search(pattern, arch):
+                failures.append('{}: architecture.xml does not match {}\n{}'.format(name, pattern, arch))
         requests = loop_requests((work / 'case.ll').read_text())
         for function, expected in unrolled.items():
             got = sum('llvm.loop.unroll.full' in r for r in requests.get(function, []))
