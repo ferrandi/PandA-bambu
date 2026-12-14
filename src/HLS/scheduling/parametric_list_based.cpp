@@ -2737,9 +2737,8 @@ DesignFlowStep_Status parametric_list_based::InternalExec()
    if(FB->is_function_pipelined() && vertices.size() != 3)
    {
       FB->disable_function_pipelining();
-      INDENT_OUT_MEX(OUTPUT_LEVEL_MINIMUM, output_level,
-                     "Disabled function pipelining\n    Function pipelining is not possible when one or more loops are "
-                     "present or code predication is not possible");
+      THROW_WARNING("Disabled function pipelining: it is not possible when one or more loops are present or code "
+                    "predication is not possible");
    }
    if(FB->is_function_pipelined())
    {
@@ -2909,6 +2908,8 @@ DesignFlowStep_Status parametric_list_based::InternalExec()
             clean_sched();
             exec<false>(operations, ctrl_steps, 0, emptyVector, 0, tabu_table_dummy);
             FB->disable_function_pipelining();
+            THROW_WARNING("Disabled function pipelining: minII=" + STR(minII) + " >= maxII=" + STR(maxII) +
+                          ", pipelining cannot beat the plain schedule");
          }
       }
       else

@@ -119,8 +119,11 @@ pipelined loop under the function in `hls_results`:
 - **Member functions defined inside their class**: the loop form is rejected
   there (`must be at function scope or directly inside a loop body`); define the
   member function outside the class.
-- **Function pipelining**: every loop of a function pipelined at function
-  scope is fully unrolled, so a loop pipeline pragma inside it has no effect.
+- **Function pipelining**: the loops of a function pipelined at function scope
+  are fully unrolled when their trip count is a compile-time constant and they
+  carry no unroll pragma of their own; a loop pipeline pragma inside such a loop
+  has no effect. A loop that remains disables function pipelining (`Disabled
+  function pipelining` warning), and its loop pipeline pragma is honored.
 - **clang 8 and older**: a function-scope pragma right after a loop whose last
   statement comes from a macro expansion is taken as a loop pragma.
   **clang 4 and 5**: the same happens for a function-scope pragma right after
