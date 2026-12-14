@@ -880,7 +880,7 @@ static void RequestFullUnroll(ASTContext& ctx, Stmt*& slot, const FunctionDecl* 
  *   that a user else after the loop keeps binding to the user's if, and an if (not a switch) keeps break inside the
  *   statement bound to the loop. The else cannot be injected in a braced body: a declaration or a '}' may follow.
  * - Inside a function, any other position (if/else/switch body, braced or not, plain { } block, statement expression)
- *   is an error reported here, as Vitis HLS accepts the pragma only directly in a loop body or in a function body.
+ *   is an error reported here: the pragma is accepted only directly in a loop body or in a function body.
  * - Function scope (and class or file scope) goes through the generic attribute parsing to operator(), i.e. function
  *   pipelining, which rejects a pragma that is not at function scope (e.g. a lambda, or a loop of a member function
  *   defined in its class, whose tokens are read at class scope).
@@ -1086,8 +1086,8 @@ class PipelineHLSPragmaHandler : public HLSPragmaAnalyzer, public HLSPragmaParse
          return PragmaPosition::Function;
       }
       // A braced loop body is a block whose parent is the loop scope (the C99 inner body scope is pushed only for an
-      // unbraced body). Any other block (if/else/switch body, plain { }, statement expression) is not a valid position,
-      // as in Vitis HLS, which ignores the pragma there with a warning.
+      // unbraced body). Any other block (if/else/switch body, plain { }, statement expression) is not a valid position
+      // and is reported as an error.
       return S->getParent() && (S->getParent()->getFlags() & Scope::ContinueScope) ? PragmaPosition::LoopBody :
                                                                                        PragmaPosition::Invalid;
    }

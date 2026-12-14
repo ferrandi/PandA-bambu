@@ -36,8 +36,7 @@ int sum(const int in[32], int a, int n)
   line), or right before the single statement of an unbraced body. Inside a
   function, any other position is an error: the body of an `if`, `else` or
   `switch` (braced or not), a plain `{ }` block or a statement expression,
-  even when it is inside a loop. Vitis HLS ignores the pragma in those
-  positions with a warning.
+  even when it is inside a loop.
 
   ```c
   for(int i = 0; i < n; ++i)
@@ -120,9 +119,8 @@ pipelined loop under the function in `hls_results`:
 - **Member functions defined inside their class**: the loop form is rejected
   there (`must be at function scope or directly inside a loop body`); define the
   member function outside the class.
-- **Function pipelining**: Bambu disables function pipelining on a function
-  that contains loops (`Disabled function pipelining` in the log); the loop
-  pragmas inside it are then handled as described above.
+- **Function pipelining**: every loop of a function pipelined at function
+  scope is fully unrolled, so a loop pipeline pragma inside it has no effect.
 - **clang 8 and older**: a function-scope pragma right after a loop whose last
   statement comes from a macro expansion is taken as a loop pragma.
   **clang 4 and 5**: the same happens for a function-scope pragma right after
@@ -152,10 +150,9 @@ The design decisions of the front-end stage:
 
 - **One spelling, the meaning set by the position.** As in other HLS flows,
   `pipeline` at function scope pipelines the function and inside a loop body
-  pipelines the loop. Vitis HLS takes the same decision on the AST (the pragma
-  becomes an attributed empty statement, later moved to the enclosing loop or
-  function); a Clang plugin cannot add statements to the parser, so Bambu
-  takes it in the pragma handler.
+  pipelines the loop. The decision depends on where the pragma sits in the
+  AST; a Clang plugin cannot add statements to the parser, so Bambu takes it in
+  the pragma handler.
 - **The decision is taken while the pragma is read.** The loop form has to
   inject tokens, so `HandlePragma` decides from Sema's scope stack
   (`Sema::getCurScope()`) and from the token before the pragma. `Classify()`
@@ -235,7 +232,7 @@ The design decisions of the front-end stage:
   - It is an `if` and not a `switch`, so that a `break` in the statement still
     exits the loop.
   - A closing `}` after the next statement cannot be injected, so the
-    statement cannot be wrapped in braces as Vitis HLS does.
+    statement cannot be wrapped in braces.
 - **Folding the expansion.** `__builtin_annotation` becomes `llvm.annotation`,
   which returns its first operand. The LLVM plugin replaces the call with that
   operand (0) before erasing it, so the injected branch folds and the loop body
