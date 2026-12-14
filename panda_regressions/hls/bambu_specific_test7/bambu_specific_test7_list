@@ -39,3 +39,4 @@ csroa_elem_ptr_user_nested.cpp --benchmark-name=csroa_elem_ptr_user_nested --top
 csroa_elem_ptr_user_strcmp.cpp --benchmark-name=csroa_elem_ptr_user_strcmp --top-fname=top --generate-tb=BENCHMARKS_ROOT/csroa_elem_ptr_user_strcmp_tb.cpp
 csroa_pointer_loop.cpp --benchmark-name=csroa_pointer_loop --top-fname=top --generate-tb=BENCHMARKS_ROOT/csroa_pointer_loop_tb.cpp
 csroa_global_select.cpp --benchmark-name=csroa_global_select --top-fname=top --generate-tb=BENCHMARKS_ROOT/csroa_global_select_tb.cpp
+csroa_global_row_table.cpp --benchmark-name=csroa_global_row_table --top-fname=top --generate-tb=BENCHMARKS_ROOT/csroa_global_row_table_tb.cpp
