@@ -3698,9 +3698,16 @@ namespace llvm
                   if(Loc && !MSSA.isLiveOnEntryDef(val))
                   {
                      val = MSSA.getWalker()->getClobberingMemoryAccess(val, *Loc);
-                     /// The clobbering access may be one already visited, the starting access included: through the
-                     /// markers of a local object, a lifetime marker in a loop reaches itself along the back edge.
-                     if(visited.count(val))
+                     /// The clobbering access may be a lifetime marker already visited, the starting one included:
+                     /// through the markers of a local object, a lifetime marker in a loop reaches itself along the
+                     /// back edge. Every other access keeps its edges, the self edge of a store in a loop included.
+                     const auto* clobber = llvm::dyn_cast<llvm::MemoryUseOrDef>(val);
+                     const auto* marker =
+                         clobber ? llvm::dyn_cast_or_null<llvm::IntrinsicInst>(clobber->getMemoryInst()) : nullptr;
+                     if(marker &&
+                        (marker->getIntrinsicID() == llvm::Intrinsic::lifetime_start ||
+                         marker->getIntrinsicID() == llvm::Intrinsic::lifetime_end) &&
+                        visited.count(val))
                      {
                         continue;
                      }
