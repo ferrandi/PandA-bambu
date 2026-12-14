@@ -29,8 +29,10 @@
  * This pass flattens a GEP instruction into the GEP it is chained on. That root can be an instruction
  * or a constant expression: a partitioned global reaches here as `gep i32, (gep [N x i32] @g, 0, 0), %i`.
  *
- * It also gives back their indices to the constant GEPs that LLVM 19 folds into a byte offset from a partitioned
- * alloca or global (`getelementptr i8, ptr %buf, i32 4` for `buf[1]`), which CSROA could not map to a bank.
+ * It also gives back one index per dimension to the GEPs of a partitioned object that LLVM leaves without them: the
+ * byte offsets LLVM 19 folds constant GEPs into (`getelementptr i8, ptr %buf, i32 4` for `buf[1]`), a GEP that lacks
+ * its trailing zeros or starts from a row, and the same on an argument, whose GEP CSROA would otherwise read as
+ * elements of the GEP's own type.
  */
 #ifndef NDEBUG
 #define NDEBUG
@@ -46,6 +48,13 @@
 #include "llvm/IR/IRBuilder.h"
 #include "llvm/ADT/PostOrderIterator.h"
 #include "llvm/Transforms/Utils/Local.h"
+#if LLVM_VERSION_MAJOR >= 16
+#include "llvm/Analysis/ValueTracking.h"
+#include "llvm/Support/KnownBits.h"
+#include "llvm/Support/MathExtras.h"
+
+#include <optional>
+#endif
 
 #include "debug_print.hpp"
 
@@ -138,117 +147,485 @@ bool processGEP(const DataLayout& DL, GetElementPtrInst* nextGep, ArrPartCtx& ar
 }
 
 #if LLVM_VERSION_MAJOR >= 16
-// Only opaque pointers give a GEP the object itself as base whatever its source type: with typed pointers a byte GEP
-// goes through a cast of the object.
+// The GEPs that address an element of a partitioned object without one index per dimension, which CSROA cannot map
+// to a bank. LLVM 19 folds a constant GEP into a byte offset from the object (`getelementptr i8, ptr %buf, i32 4` for
+// buf[1]); LLVM also drops the trailing zeros of a GEP (m, 0, i for m[i][0]) and starts one from a row of the object
+// (gep [4 x i32], m, 0, j for m[0][j]). Only opaque pointers give such a GEP the object itself as base: with typed
+// pointers it goes through a cast of the object, and none of this applies.
 
-/// The type of the whole partitioned object, for an alloca or a global; null for an argument, which has decayed to a
-/// pointer to its elements and whose pointer does not carry their type.
-Type* wholeObjectType(Value* base)
+/// How the GEPs of a partitioned object address it. An alloca or a global: from the object, of type objTy, so with a
+/// leading zero index. An argument: from its first element, an array argument having decayed to a pointer to it, so
+/// without that index; objTy is then built from the type its accesses use and the dimensions of the pragma.
+struct ObjectShape
 {
-   if(auto* AI = dyn_cast<AllocaInst>(base))
-   {
-      return AI->getAllocatedType();
-   }
-   if(auto* GV = dyn_cast<GlobalVariable>(base))
-   {
-      return GV->getValueType();
-   }
-   return nullptr;
-}
+   ArrayType* objTy = nullptr;
+   bool fromBase = true;
+};
 
-/// True when every user of ptr loads or stores through it a value as large as an element of type elemTy, so that the
-/// access stays inside that element, so inside one bank, or indexes from it in elements of type elemTy
-/// (`int* p = &buf[4]; p[k]`): processGEP then folds that GEP into the typed one, and CSROA checks it as any other.
-bool onlyElementAccesses(const DataLayout& DL, Value* ptr, Type* elemTy)
+/// The GEP of the object's type that addresses the same place as some GEP: its indices from the object, with the
+/// leading zero also for an argument, down to a scalar, and the type each prefix addresses (types[k] after
+/// indices[0..k]). A use takes the indices up to the depth it needs: origDepth is the depth the original GEP
+/// addresses, and minDepth the shallowest that addresses the same place, the indices after it being zeros.
+struct TypedPath
 {
-   const auto size = DL.getTypeStoreSize(elemTy);
-   for(User* U : ptr->users())
+   SmallVector<Value*, 6> indices;
+   SmallVector<Type*, 6> types;
+   unsigned origDepth = 0;
+   unsigned minDepth = 0;
+};
+
+/// The types the indices of path address from objTy, which it then follows with zeros down to a scalar: false when
+/// an index goes through anything else than an array or a struct.
+bool completePath(ArrayType* objTy, TypedPath& path)
+{
+   path.types.push_back(objTy);
+   for(auto it = std::next(path.indices.begin()); it != path.indices.end(); ++it)
    {
-      if(auto* G = dyn_cast<GetElementPtrInst>(U))
+      Type* t = path.types.back();
+      if(auto* AT = dyn_cast<ArrayType>(t))
       {
-         if(G->getPointerOperand() != ptr || G->getSourceElementType() != elemTy)
-         {
-            return false;
-         }
+         path.types.push_back(AT->getElementType());
          continue;
       }
-      if(auto* L = dyn_cast<LoadInst>(U))
-      {
-         if(DL.getTypeStoreSize(L->getType()) != size)
-         {
-            return false;
-         }
-         continue;
-      }
-      auto* S = dyn_cast<StoreInst>(U);
-      if(S == nullptr || S->getPointerOperand() != ptr || DL.getTypeStoreSize(S->getValueOperand()->getType()) != size)
+      auto* ST = dyn_cast<StructType>(t);
+      auto* field = dyn_cast<ConstantInt>(*it);
+      if(ST == nullptr || field == nullptr || field->getZExtValue() >= ST->getNumElements())
       {
          return false;
       }
+      path.types.push_back(ST->getElementType(static_cast<unsigned>(field->getZExtValue())));
    }
-   return true;
+   path.origDepth = static_cast<unsigned>(path.types.size() - 1);
+   path.minDepth = path.origDepth;
+   while(path.minDepth > 0)
+   {
+      auto* index = dyn_cast<ConstantInt>(path.indices[path.minDepth]);
+      if(index == nullptr || !index->isZero())
+      {
+         break;
+      }
+      --path.minDepth;
+   }
+   auto* zero = ConstantInt::get(Type::getInt32Ty(objTy->getContext()), 0);
+   while(true)
+   {
+      Type* t = path.types.back();
+      if(auto* AT = dyn_cast<ArrayType>(t))
+      {
+         path.types.push_back(AT->getElementType());
+      }
+      else if(auto* ST = dyn_cast<StructType>(t); ST != nullptr && ST->getNumElements() != 0)
+      {
+         path.types.push_back(ST->getElementType(0));
+      }
+      else
+      {
+         return !t->isAggregateType();
+      }
+      path.indices.push_back(zero);
+   }
 }
 
-/// LLVM 19 folds a constant GEP of an object into a byte offset from it (`getelementptr i8, ptr %buf, i32 4` for
-/// buf[1]), which has no index per dimension for CSROA to select a bank. Returns the GEP of the object's own type
-/// that addresses the same element with one index per array dimension, built at B, or null when the offset does not
-/// fall on an element accessed as a whole.
-Value* typedConstantGEP(const DataLayout& DL, GEPOperator* gep, IRBuilder<>& B)
+/// The typed path of gep from an object of the given shape, or nothing. A byte offset known only at run time is
+/// split into one index per dimension, by instructions built at B.
+std::optional<TypedPath> typedPathOf(const DataLayout& DL, GEPOperator* gep, const ObjectShape& shape, IRBuilder<>& B,
+                                     SmallVector<WeakTrackingVH, 8>& possibleDeadInsts)
 {
-   Value* base = gep->getPointerOperand();
-   Type* objTy = wholeObjectType(base);
-   if(objTy == nullptr || gep->getSourceElementType() == objTy || !gep->hasAllConstantIndices())
+   ArrayType* objTy = shape.objTy;
+   Type* src = gep->getSourceElementType();
+   TypedPath path;
+   if(gep->getNumIndices() == 0)
    {
-      return nullptr;
+      return std::nullopt;
    }
-   APInt offset(DL.getIndexTypeSizeInBits(gep->getType()), 0);
-   if(!gep->accumulateConstantOffset(DL, offset) || offset.isNegative())
+   if(shape.fromBase && src == objTy)
    {
-      return nullptr;
+      // From the object already: only its trailing zeros may be missing.
+      auto* leading = dyn_cast<ConstantInt>(*gep->idx_begin());
+      if(leading == nullptr || !leading->isZero())
+      {
+         return std::nullopt;
+      }
+      path.indices.append(gep->idx_begin(), gep->idx_end());
    }
-   Type* elemTy = objTy;
-   SmallVector<APInt> apIndices = DL.getGEPIndicesForOffset(elemTy, offset);
-   if(!offset.isZero() || apIndices.empty() || !apIndices.front().isZero())
+   else if(src == objTy->getElementType())
    {
-      return nullptr;
+      // From the first element: the shape of an argument, and of m[0][j] on an alloca or a global.
+      path.indices.push_back(B.getInt32(0));
+      path.indices.append(gep->idx_begin(), gep->idx_end());
    }
-   // An offset at the start of a row stops at the row: the partitioning needs an index for every dimension.
-   while(auto* AT = dyn_cast<ArrayType>(elemTy))
+   else if(gep->hasAllConstantIndices())
    {
-      apIndices.push_back(APInt(offset.getBitWidth(), 0));
-      elemTy = AT->getElementType();
+      APInt offset(DL.getIndexTypeSizeInBits(gep->getType()), 0);
+      if(!gep->accumulateConstantOffset(DL, offset) || offset.isNegative())
+      {
+         return std::nullopt;
+      }
+      Type* elemTy = objTy;
+      SmallVector<APInt> apIndices = DL.getGEPIndicesForOffset(elemTy, offset);
+      if(!offset.isZero() || apIndices.empty() || !apIndices.front().isZero())
+      {
+         return std::nullopt;
+      }
+      for(const auto& idx : apIndices)
+      {
+         path.indices.push_back(B.getInt32(static_cast<uint32_t>(idx.getZExtValue())));
+      }
    }
-   if(elemTy->isAggregateType() || !onlyElementAccesses(DL, gep, elemTy))
+   else
    {
-      return nullptr;
+      // An offset known at run time, as p = c ? &buf[1] : &buf[2] or a pointer loop over the array leave it: in
+      // bounds of the object, so not negative, and split by the size of each dimension. In bounds because the GEP
+      // says so, or because it is only loaded and stored through, which the code processed is assumed to do inside
+      // the object. Only through arrays, down to elements the offset is a multiple of.
+      Type* leaf = getArrayBaseType(objTy);
+      const uint64_t srcSize = DL.getTypeAllocSize(src);
+      const uint64_t leafSize = DL.getTypeAllocSize(leaf);
+      Value* index = *gep->idx_begin();
+      const bool inBounds = gep->isInBounds() || llvm::all_of(gep->uses(), [](const Use& U) {
+                               return isa<LoadInst>(U.getUser()) ||
+                                      (isa<StoreInst>(U.getUser()) &&
+                                       U.getOperandNo() == StoreInst::getPointerOperandIndex());
+                            });
+      if(gep->getNumIndices() != 1 || !inBounds || leaf->isAggregateType() || leafSize == 0 || srcSize == 0)
+      {
+         return std::nullopt;
+      }
+      const bool multiple = srcSize % leafSize == 0 ||
+                            (srcSize == 1 && isPowerOf2_64(leafSize) &&
+                             computeKnownBits(index, DL).countMinTrailingZeros() >= Log2_64(leafSize));
+      if(!multiple)
+      {
+         return std::nullopt;
+      }
+      auto track = [&](Value* v) {
+         if(auto* I = dyn_cast<Instruction>(v))
+         {
+            possibleDeadInsts.push_back(I);
+         }
+         return v;
+      };
+      Value* rest = srcSize == 1 ? index : track(B.CreateMul(index, ConstantInt::get(index->getType(), srcSize)));
+      path.indices.push_back(B.getInt32(0));
+      for(auto* AT = objTy; AT != nullptr; AT = dyn_cast<ArrayType>(AT->getElementType()))
+      {
+         const uint64_t stride = DL.getTypeAllocSize(AT->getElementType());
+         auto* strideValue = ConstantInt::get(index->getType(), stride);
+         const bool last = !isa<ArrayType>(AT->getElementType());
+         if(isPowerOf2_64(stride))
+         {
+            path.indices.push_back(track(B.CreateLShr(rest, Log2_64(stride))));
+            rest = last ? rest : track(B.CreateAnd(rest, stride - 1));
+         }
+         else
+         {
+            path.indices.push_back(track(B.CreateUDiv(rest, strideValue)));
+            rest = last ? rest : track(B.CreateURem(rest, strideValue));
+         }
+      }
    }
-   SmallVector<Value*, 4> indices;
-   for(const auto& idx : apIndices)
+   if(!completePath(objTy, path))
    {
-      indices.push_back(B.getInt32(static_cast<uint32_t>(idx.getZExtValue())));
+      return std::nullopt;
    }
-   return gep->isInBounds() ? B.CreateInBoundsGEP(objTy, base, indices) : B.CreateGEP(objTy, base, indices);
+   return path;
 }
 
-/// Replace the byte offset GEPs of a partitioned object that I is or uses (typedConstantGEP).
-bool typeByteOffsetGEPs(const DataLayout& DL, Instruction& I, ArrPartCtx& arrPartCtx,
-                        SmallVector<WeakTrackingVH, 8>& possibleDeadInsts)
+/// A load or store of a whole scalar of type leaf.
+bool wholeScalarAccess(const DataLayout& DL, Type* accessTy, Type* leaf)
 {
-   bool changed = false;
-   const auto partitioned = [&](GEPOperator* gep) {
-      return isPartitionedMemory(gep->getPointerOperand(), arrPartCtx, *I.getFunction());
+   return !leaf->isAggregateType() && DL.getTypeStoreSize(accessTy) == DL.getTypeStoreSize(leaf);
+}
+
+/// The users of ptr that load or store through it a whole scalar of type leaf, and no other.
+bool onlyScalarAccesses(const DataLayout& DL, Value* ptr, Type* leaf)
+{
+   return llvm::all_of(ptr->uses(), [&](const Use& U) {
+      if(auto* L = dyn_cast<LoadInst>(U.getUser()))
+      {
+         return wholeScalarAccess(DL, L->getType(), leaf);
+      }
+      auto* S = dyn_cast<StoreInst>(U.getUser());
+      return S != nullptr && U.getOperandNo() == StoreInst::getPointerOperandIndex() &&
+             wholeScalarAccess(DL, S->getValueOperand()->getType(), leaf);
+   });
+}
+
+/// The depth of path at which use U can take the typed GEP, or nothing. A load or a store takes the whole path, and
+/// must access one scalar: CSROA does not look at the width of an access, and one wider than an element would span
+/// two banks. A GEP chained on it, as `int* p = &buf[4]; p[k]` or `m[1][j]` reach CSROA, takes the path down to the
+/// array it steps through, so that processGEP folds it into the typed GEP; its own accesses must be of one scalar as
+/// well. Any other use, such as a call, takes the address at the depth of the original GEP, which CSROA then handles
+/// as it does with typed pointers.
+std::optional<unsigned> depthForUse(const DataLayout& DL, const Use& U, const TypedPath& path)
+{
+   const auto leafDepth = static_cast<unsigned>(path.types.size() - 1);
+   User* user = U.getUser();
+   if(auto* L = dyn_cast<LoadInst>(user))
+   {
+      return wholeScalarAccess(DL, L->getType(), path.types.back()) ? std::optional<unsigned>(leafDepth) : std::nullopt;
+   }
+   if(auto* S = dyn_cast<StoreInst>(user); S != nullptr && U.getOperandNo() == StoreInst::getPointerOperandIndex())
+   {
+      if(!wholeScalarAccess(DL, S->getValueOperand()->getType(), path.types.back()))
+      {
+         return std::nullopt;
+      }
+      return leafDepth;
+   }
+   auto* G = dyn_cast<GetElementPtrInst>(user);
+   if(G == nullptr || U.getOperandNo() != GetElementPtrInst::getPointerOperandIndex())
+   {
+      return path.origDepth >= 1 ? std::optional<unsigned>(path.origDepth) : std::nullopt;
+   }
+   for(unsigned k = leafDepth; k >= std::max(path.minDepth, 1U); --k)
+   {
+      if(path.types[k] == G->getSourceElementType() && isa<ArrayType>(path.types[k - 1]))
+      {
+         Type* reached = resultElementType(cast<GEPOperator>(G));
+         if(reached == nullptr || !onlyScalarAccesses(DL, G, reached))
+         {
+            return std::nullopt;
+         }
+         return k;
+      }
+   }
+   return std::nullopt;
+}
+
+/// The GEP of the object's type down to depth of path, built at B.
+Value* emitTypedGEP(IRBuilder<>& B, Value* base, const ObjectShape& shape, const TypedPath& path, unsigned depth,
+                    bool inBounds)
+{
+   ArrayRef<Value*> indices(path.indices.data(), depth + 1);
+   Type* src = shape.objTy;
+   if(!shape.fromBase)
+   {
+      indices = indices.drop_front();
+      src = shape.objTy->getElementType();
+   }
+   return inBounds ? B.CreateInBoundsGEP(src, base, indices) : B.CreateGEP(src, base, indices);
+}
+
+/// Moves each of uses of gep, whose base is a partitioned object of the given shape, onto the GEP of the object's
+/// type it can take (depthForUse). Returns how many it moved.
+unsigned retypeUses(const DataLayout& DL, GEPOperator* gep, const ObjectShape& shape, ArrayRef<Use*> uses,
+                    IRBuilder<>& B, SmallVector<WeakTrackingVH, 8>& possibleDeadInsts)
+{
+   auto path = typedPathOf(DL, gep, shape, B, possibleDeadInsts);
+   if(!path)
+   {
+      return 0;
+   }
+   // A GEP CSROA already reads is left to the uses that need no other depth.
+   Type* src = gep->getSourceElementType();
+   const bool native = shape.fromBase ? src == shape.objTy : src == shape.objTy->getElementType();
+   SmallDenseMap<unsigned, Value*, 4> typedByDepth;
+   unsigned moved = 0;
+   for(Use* U : uses)
+   {
+      auto depth = depthForUse(DL, *U, *path);
+      if(!depth || (native && *depth == path->origDepth))
+      {
+         continue;
+      }
+      Value*& typed = typedByDepth[*depth];
+      if(typed == nullptr)
+      {
+         typed = emitTypedGEP(B, gep->getPointerOperand(), shape, *path, *depth, gep->isInBounds());
+         if(auto* I = dyn_cast<Instruction>(typed))
+         {
+            possibleDeadInsts.push_back(I);
+         }
+      }
+      U->set(typed);
+      ++moved;
+   }
+   return moved;
+}
+
+/// The type of a partitioned argument as a whole, from the dimensions of its pragma and the type of its elements,
+/// which its pointer does not carry: the type the GEPs on it step through, or else the type its accesses load and
+/// store. Null when they disagree.
+ArrayType* argumentObjectType(Argument* arg, const std::vector<size_t>& dims)
+{
+   Type* fromGeps = nullptr;
+   Type* fromAccesses = nullptr;
+   bool gepsDisagree = false;
+   bool accessesDisagree = false;
+   auto note = [](Type*& seen, bool& disagree, Type* t) {
+      if(seen == nullptr)
+      {
+         seen = t;
+      }
+      else if(seen != t)
+      {
+         disagree = true;
+      }
    };
+   auto noteUse = [&](User* user, Value* ptr) {
+      if(auto* L = dyn_cast<LoadInst>(user))
+      {
+         note(fromAccesses, accessesDisagree, L->getType());
+      }
+      else if(auto* S = dyn_cast<StoreInst>(user); S != nullptr && S->getPointerOperand() == ptr)
+      {
+         note(fromAccesses, accessesDisagree, S->getValueOperand()->getType());
+      }
+      else if(auto* G = dyn_cast<GetElementPtrInst>(user);
+              G != nullptr && G->getPointerOperand() == ptr && !G->getSourceElementType()->isIntegerTy(8))
+      {
+         note(fromGeps, gepsDisagree, getArrayBaseType(G->getSourceElementType()));
+      }
+   };
+   for(User* user : arg->users())
+   {
+      noteUse(user, arg);
+      auto* G = dyn_cast<GetElementPtrInst>(user);
+      if(G != nullptr && G->getPointerOperand() == arg && G->getSourceElementType()->isIntegerTy(8))
+      {
+         for(User* gepUser : G->users())
+         {
+            noteUse(gepUser, G);
+         }
+      }
+   }
+   Type* leaf = fromGeps != nullptr ? (gepsDisagree ? nullptr : fromGeps) : (accessesDisagree ? nullptr : fromAccesses);
+   if(leaf == nullptr || dims.empty() || !leaf->isSized())
+   {
+      return nullptr;
+   }
+   for(auto dim = dims.rbegin(); dim != dims.rend(); ++dim)
+   {
+      leaf = ArrayType::get(leaf, *dim);
+   }
+   return cast<ArrayType>(leaf);
+}
+
+using ArgumentShapes = DenseMap<const Argument*, ArrayType*>;
+
+/// The shape of the partitioned object base, or nothing when its type is not known.
+std::optional<ObjectShape> objectShape(Value* base, Function& F, ArrPartCtx& arrPartCtx, ArgumentShapes& argShapes)
+{
+   if(auto* AI = dyn_cast<AllocaInst>(base))
+   {
+      if(auto* AT = dyn_cast<ArrayType>(AI->getAllocatedType()))
+      {
+         return ObjectShape{AT, true};
+      }
+      return std::nullopt;
+   }
+   if(auto* GV = dyn_cast<GlobalVariable>(base))
+   {
+      if(auto* AT = dyn_cast<ArrayType>(GV->getValueType()))
+      {
+         return ObjectShape{AT, true};
+      }
+      return std::nullopt;
+   }
+   auto* arg = dyn_cast<Argument>(base);
+   if(arg == nullptr)
+   {
+      return std::nullopt;
+   }
+   auto cached = argShapes.find(arg);
+   if(cached == argShapes.end())
+   {
+      ArrayType* objTy = nullptr;
+      auto fn = arrPartCtx.fnTable.find(F.getName());
+      if(fn != arrPartCtx.fnTable.end())
+      {
+         auto info = findPartInfoInContainer(arg, fn->second.args);
+         if(info != fn->second.args.end())
+         {
+            objTy = argumentObjectType(arg, info->getOrigTypeDims());
+         }
+      }
+      cached = argShapes.try_emplace(arg, objTy).first;
+   }
+   if(cached->second == nullptr)
+   {
+      return std::nullopt;
+   }
+   return ObjectShape{cached->second, false};
+}
+
+/// CSROA reads the indices of a GEP on a partitioned argument as elements of the GEP's own type, so a GEP left on one
+/// with another type than the argument's elements would silently select the wrong bank: report it instead.
+void checkArgumentGEP(GetElementPtrInst* gep, const std::optional<ObjectShape>& shape)
+{
+   if(gep->use_empty())
+   {
+      return;
+   }
+   Type* src = gep->getSourceElementType();
+   bool wrong = false;
+   if(shape)
+   {
+      wrong = src != shape->objTy->getElementType();
+   }
+   else if(src->isIntegerTy(8))
+   {
+      // The element type is not known: a byte offset is safe only into an array of bytes.
+      wrong = llvm::any_of(gep->users(), [](User* user) {
+         if(auto* L = dyn_cast<LoadInst>(user))
+         {
+            return !L->getType()->isIntegerTy(8);
+         }
+         auto* S = dyn_cast<StoreInst>(user);
+         return S != nullptr && !S->getValueOperand()->getType()->isIntegerTy(8);
+      });
+   }
+   if(wrong)
+   {
+      llvm::errs() << "[CSROA] GEP does not address an element of a partitioned argument\n[CSROA]   partitioned "
+                      "object: ";
+      gep->getPointerOperand()->print(llvm::errs());
+      llvm::errs() << "\n[CSROA]   offending user: ";
+      gep->print(llvm::errs());
+      llvm::errs() << "\n";
+      report_fatal_error("Unsupported use of an array-partitioned object");
+   }
+}
+
+/// Moves onto GEPs of the object's type the uses of a GEP of a partitioned object that I is, or that is the constant
+/// expression operand of I, a GEP on a global (typedPathOf).
+bool retypeObjectGEPs(const DataLayout& DL, Instruction& I, ArrPartCtx& arrPartCtx, ArgumentShapes& argShapes,
+                      SmallVector<WeakTrackingVH, 8>& possibleDeadInsts)
+{
+#if LLVM_VERSION_MAJOR == 16
+   // Typed pointers, as bambu runs LLVM 16: a GEP of another type goes through a cast of the object, and a GEP built
+   // here of the object's type would not have the pointer type its uses expect.
+   if(I.getContext().supportsTypedPointers())
+   {
+      return false;
+   }
+#endif
+   Function& F = *I.getFunction();
    if(auto* gep = dyn_cast<GetElementPtrInst>(&I))
    {
-      auto* op = cast<GEPOperator>(gep);
-      if(partitioned(op))
+      Value* base = gep->getPointerOperand();
+      if(isPartitionedMemory(base, arrPartCtx, F))
       {
-         IRBuilder<> B(gep);
-         if(Value* typed = typedConstantGEP(DL, op, B))
+         auto shape = objectShape(base, F, arrPartCtx, argShapes);
+         bool changed = false;
+         if(shape)
          {
-            gep->replaceAllUsesWith(typed);
+            SmallVector<Use*, 8> uses;
+            for(Use& U : gep->uses())
+            {
+               uses.push_back(&U);
+            }
+            IRBuilder<> B(gep);
+            changed = retypeUses(DL, cast<GEPOperator>(gep), *shape, uses, B, possibleDeadInsts) != 0;
+         }
+         if(isa<Argument>(base))
+         {
+            checkArgumentGEP(gep, shape);
+         }
+         if(changed && gep->use_empty())
+         {
             possibleDeadInsts.push_back(gep);
-            changed = true;
          }
          return changed;
       }
@@ -257,20 +634,20 @@ bool typeByteOffsetGEPs(const DataLayout& DL, Instruction& I, ArrPartCtx& arrPar
    {
       return false;
    }
-   // A partitioned global: the GEP is a constant expression operand of a load, a store or a GEP chained on it,
-   // replaced in this instruction only.
+   // A partitioned global: its GEP is a constant expression, retyped for this instruction only.
+   bool changed = false;
    for(Use& U : I.operands())
    {
       auto* gep = dyn_cast<GEPOperator>(U.get());
-      if(gep == nullptr || isa<Instruction>(gep) || !partitioned(gep))
+      if(gep == nullptr || isa<Instruction>(gep) || !isPartitionedMemory(gep->getPointerOperand(), arrPartCtx, F))
       {
          continue;
       }
-      IRBuilder<> B(I.getContext());
-      if(Value* typed = typedConstantGEP(DL, gep, B))
+      if(auto shape = objectShape(gep->getPointerOperand(), F, arrPartCtx, argShapes))
       {
-         U.set(typed);
-         changed = true;
+         IRBuilder<> B(&I);
+         Use* use = &U;
+         changed |= retypeUses(DL, gep, *shape, ArrayRef<Use*>(use), B, possibleDeadInsts) != 0;
       }
    }
    return changed;
@@ -285,6 +662,9 @@ bool llvm::runGEPChainFold(Function& F, ArrPartCtx& arrPartCtx)
    bool changed = false;
    const DataLayout& DL = F.getParent()->getDataLayout();
    SmallVector<WeakTrackingVH, 8> possibleDeadInsts;
+#if LLVM_VERSION_MAJOR >= 16
+   ArgumentShapes argShapes;
+#endif
    ReversePostOrderTraversal<Function*> RPOT(&F);
 
    for (BasicBlock* BB : RPOT)
@@ -292,7 +672,7 @@ bool llvm::runGEPChainFold(Function& F, ArrPartCtx& arrPartCtx)
       for (Instruction& I : *BB)
       {
 #if LLVM_VERSION_MAJOR >= 16
-         changed |= typeByteOffsetGEPs(DL, I, arrPartCtx, possibleDeadInsts);
+         changed |= retypeObjectGEPs(DL, I, arrPartCtx, argShapes, possibleDeadInsts);
 #endif
          auto* gep = dyn_cast<GetElementPtrInst>(&I);
          if (gep)

@@ -1,0 +1,90 @@
+; Author: Fabrizio Ferrandi <fabrizio.ferrandi@polimi.it>
+; CSROA array partitioning of int a[8], an argument that LLVM 19 hands over as a pointer with byte offsets from it
+; (getelementptr i8, ptr %a, i32 4 for a[1]). CSROA reads a GEP on an argument as elements of the GEP's own type, so
+; it took the offset 4 for a[4]: GEPChainFold gives it back as a GEP of the element type the accesses use.
+
+; CASE: byte_offset_argument
+; a[1] = y and a[2] = x select a_1 and a_2, not a_4 and none.
+; PASSES: customSROA,instcombine
+; EXPECT: "bambu.orig_name"="a_1" %1
+; EXPECT: "bambu.orig_name"="a_2" %2
+; EXPECT: store i32 %9, ptr %1
+; EXPECT: store i32 %8, ptr %2
+target datalayout = "e-m:e-p:32:32-p270:32:32-p271:32:32-p272:64:64-i128:128-f64:32:64-f80:32-n8:16:32-S128"
+target triple = "i386-pc-linux-gnu"
+
+declare void @__bambu_csroa_partition__(ptr, i32, i32, i32)
+
+define void @top(ptr %a, i32 %x, i32 %y, i32 %k) {
+entry:
+  call void @__bambu_csroa_partition__(ptr %a, i32 0, i32 0, i32 1)
+  %b4 = getelementptr inbounds i8, ptr %a, i32 4
+  store i32 %y, ptr %b4, align 4
+  %b8 = getelementptr inbounds i8, ptr %a, i32 8
+  store i32 %x, ptr %b8, align 4
+  ret void
+}
+
+; CASE: byte_offset_argument_chain
+; int* p = &a[4]; p[k & 3] = x: the GEP of the elements chained on the byte offset is folded into a + 4 + (k & 3),
+; which selects one of the banks 4 to 7.
+; PASSES: customSROA
+; EXPECT: = add i32 4, %
+; EXPECT: i32 7, label
+; EXPECT-NOT: i32 3, label
+target datalayout = "e-m:e-p:32:32-p270:32:32-p271:32:32-p272:64:64-i128:128-f64:32:64-f80:32-n8:16:32-S128"
+target triple = "i386-pc-linux-gnu"
+
+declare void @__bambu_csroa_partition__(ptr, i32, i32, i32)
+
+define void @top(ptr %a, i32 %x, i32 %y, i32 %k) {
+entry:
+  call void @__bambu_csroa_partition__(ptr %a, i32 0, i32 0, i32 1)
+  %b16 = getelementptr inbounds i8, ptr %a, i32 16
+  %m = and i32 %k, 3
+  %p = getelementptr inbounds i32, ptr %b16, i32 %m
+  store i32 %x, ptr %p, align 4
+  ret void
+}
+
+; CASE: byte_offset_argument_inside_element
+; A byte offset inside an element: no bank to select, reported instead of the bank of the element it would count as.
+; PASSES: customSROA
+; EXPECT-ERROR: GEP does not address an element of a partitioned argument
+target datalayout = "e-m:e-p:32:32-p270:32:32-p271:32:32-p272:64:64-i128:128-f64:32:64-f80:32-n8:16:32-S128"
+target triple = "i386-pc-linux-gnu"
+
+declare void @__bambu_csroa_partition__(ptr, i32, i32, i32)
+
+define i32 @top(ptr %a, i32 %x, i32 %y, i32 %k) {
+entry:
+  call void @__bambu_csroa_partition__(ptr %a, i32 0, i32 0, i32 1)
+  %t = trunc i32 %y to i16
+  %b6 = getelementptr inbounds i8, ptr %a, i32 6
+  store i16 %t, ptr %b6, align 2
+  %n = and i32 %k, 7
+  %q = getelementptr i32, ptr %a, i32 %n
+  %r = load i32, ptr %q, align 4
+  ret i32 %r
+}
+
+; CASE: byte_offset_argument_unknown_element
+; Only byte offsets, accessed with two different types: the element type is not known, and the offsets cannot be
+; read as elements of bytes. Reported.
+; PASSES: customSROA
+; EXPECT-ERROR: GEP does not address an element of a partitioned argument
+target datalayout = "e-m:e-p:32:32-p270:32:32-p271:32:32-p272:64:64-i128:128-f64:32:64-f80:32-n8:16:32-S128"
+target triple = "i386-pc-linux-gnu"
+
+declare void @__bambu_csroa_partition__(ptr, i32, i32, i32)
+
+define void @top(ptr %a, i32 %x, i32 %y, i32 %k) {
+entry:
+  call void @__bambu_csroa_partition__(ptr %a, i32 0, i32 0, i32 1)
+  %t = trunc i32 %y to i16
+  %b6 = getelementptr inbounds i8, ptr %a, i32 6
+  store i16 %t, ptr %b6, align 2
+  %b8 = getelementptr inbounds i8, ptr %a, i32 8
+  store i32 %x, ptr %b8, align 4
+  ret void
+}
