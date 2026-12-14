@@ -32,10 +32,12 @@ fi
 
 # A clone is broken when its git directory, or the one of a submodule nested in
 # it, has no HEAD commit, or when its working directory refers to a git
-# directory that does not exist.
+# directory that does not exist. The git directory itself is checked first: a
+# job interrupted before git wrote its config leaves it without one.
 is_broken_clone() {
    local gitdir="$1" path="$2" config target
    if [[ -d "${gitdir}" ]]; then
+      has_head_commit "${gitdir}" || return 0
       while IFS= read -r config; do
          has_head_commit "$(dirname "${config}")" || return 0
       done < <(find "${gitdir}" \( -name objects -o -name refs -o -name logs -o -name hooks -o -name info -o -name worktrees \) -prune \
