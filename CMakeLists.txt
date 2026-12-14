@@ -519,6 +519,13 @@ elseif(BUILD_TESTING)
    message(STATUS "Priority encoder regression unavailable: Verilator was not found")
 endif()
 
+find_program(PANDA_TEST_BASH bash)
+if(BUILD_TESTING AND PANDA_TEST_BASH)
+   add_test(NAME repair_submodule_clones
+      COMMAND "${PANDA_TEST_BASH}" "${CMAKE_SOURCE_DIR}/.github/scripts/test-repair-submodule-clones.sh")
+   set_tests_properties(repair_submodule_clones PROPERTIES LABELS "ci_scripts" TIMEOUT 120)
+endif()
+
 if(BUILD_TESTING)
    # The ORFS synthesis part of this test needs Docker and runs only when
    # PANDA_TEST_ORFS_IMAGE names a local image.

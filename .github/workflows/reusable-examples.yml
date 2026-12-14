@@ -64,6 +64,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v5
+      - name: Checkout submodules
+        uses: ./.github/actions/checkout-submodules
         with:
           submodules: 'true'
       - name: Download PandA distribution
@@ -153,6 +155,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v5
+      - name: Checkout submodules
+        uses: ./.github/actions/checkout-submodules
         with:
           submodules: 'true'
       - name: Download PandA distribution
@@ -237,6 +241,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v5
+      - name: Checkout submodules
+        uses: ./.github/actions/checkout-submodules
         with:
           submodules: 'true'
       - name: Download PandA distribution
