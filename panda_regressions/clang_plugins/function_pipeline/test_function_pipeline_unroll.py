@@ -216,6 +216,23 @@ SEPARATE_CASES = FORWARD_CASES + [
      'int top(int x)\n{\n   return ns::c + ns::f<3>(x) + ns::f<5>(x);\n}\n',
      ['_ZN2ns1fILi3EEEii', '_ZN2ns1fILi5EEEii'], {'_ZN2ns1fILi3EEEii': 1, '_ZN2ns1fILi5EEEii': 1}, False),
 ]
+# A member function defined in its class reaches the plugin before the function template written before it in the same
+# namespace: it must not take the pragma of the template. A pragma written before a C++11 attribute or an extern "C",
+# which Clang leaves out of the declaration, is still the pragma of the function.
+SEPARATE_CASES += [
+    ('template_before_inline_method_in_namespace',
+     'namespace example\n{\n#pragma HLS pipeline II=2\ntemplate <class T>\nT foo(T x)\n{\n'
+     '   for(int i = 0; i < 4; i++)\n      x += i;\n   return x;\n}\n'
+     'struct X\n{\n   int bar(int x)\n   {\n      return x;\n   }\n};\n} // namespace example\n\n'
+     'int top(int a)\n{\n   return example::foo(a);\n}\n',
+     ['_ZN7example3fooIiEET_S1_'], {'_ZN7example3fooIiEET_S1_': 1, '_Z3topi': 0}, False),
+    ('cxx11_attribute',
+     '#pragma HLS pipeline\n[[gnu::noinline]] int g(int x)\n{\n' + _LOOP + '   return s;\n}\n',
+     ['_Z1gi'], {'_Z1gi': 1}, False),
+    ('extern_c',
+     '#pragma HLS pipeline\nextern "C" int e(int x)\n{\n' + _LOOP + '   return s;\n}\n',
+     ['e'], {'e': 1}, False),
+]
 # The pragma written before a declaration in a header, the definition in the file that includes it: the text of a case
 # can be {file name: content}, the file compiled being case.cpp.
 SEPARATE_CASES += [

@@ -2694,8 +2694,9 @@ class HLSASTConsumer : public ASTConsumer
       }
    }
 
-   /// True when only blanks, comments and preprocessor lines separate the pragma at loc from start: the pragma is
-   /// written right before the declaration that begins at start.
+   /// True when only blanks, comments, preprocessor lines and C++11 attributes ([[gnu::noinline]], which Clang leaves
+   /// out of the declaration) separate the pragma at loc from start: the pragma is written right before the
+   /// declaration that begins at start.
    bool isWrittenRightBefore(SourceLocation loc, SourceLocation start) const
    {
       loc = _SM.getExpansionLoc(loc);
@@ -2734,6 +2735,13 @@ class HLSASTConsumer : public ASTConsumer
          else if(it[0] == '/' && it + 1 < end && it[1] == '*')
          {
             for(it += 2; it < end && !(it[0] == '*' && it + 1 < end && it[1] == '/'); ++it)
+            {
+            }
+            it += 2;
+         }
+         else if(it[0] == '[' && it + 1 < end && it[1] == '[')
+         {
+            for(it += 2; it < end && !(it[0] == ']' && it + 1 < end && it[1] == ']'); ++it)
             {
             }
             it += 2;
@@ -2811,13 +2819,21 @@ class HLSASTConsumer : public ASTConsumer
       });
    }
 
-   /// Where the declaration of a function template pattern begins: at its template parameter list, if it has one.
+   /// Where the declaration of a function template pattern begins: at its template parameter list, if it has one. For
+   /// any other function, where the declaration begins, or the extern "C" that precedes it without braces.
    static SourceLocation GetTemplateBegin(const FunctionDecl* pattern)
    {
       const Decl* D = pattern;
       if(const auto FTD = pattern->getDescribedFunctionTemplate())
       {
          D = FTD;
+      }
+      else if(const auto LSD = dyn_cast<LinkageSpecDecl>(pattern->getDeclContext()))
+      {
+         if(!LSD->hasBraces())
+         {
+            D = LSD;
+         }
       }
 #if PANDA_LLVM_CLANG_MAJOR >= 7
       return D->getBeginLoc();
@@ -2932,8 +2948,10 @@ class HLSASTConsumer : public ASTConsumer
       }
       else
       {
+         // From where its declaration begins, as for a template: a member function defined in its class may reach the
+         // analyzer before a function template written before it, whose pragma is still pending.
          std::list<pragma_line_t> pragma_lines;
-         TakePragmas(FD, fd_end, pragma_lines);
+         TakePragmas(FD, fd_end, pragma_lines, GetTemplateBegin(FD));
          for(const auto& pragma_line : pragma_lines)
          {
             DebugPragma(pragma_line);
