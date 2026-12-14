@@ -2681,15 +2681,31 @@ DesignFlowStep_Status parametric_list_based::InternalExec()
          }
       }
    }
-   /// a loop the user asked to pipeline (#pragma HLS loop_pipeline) must not be silently left out of LPBB
+   /// a loop the user asked to pipeline (#pragma HLS pipeline in its body) must not be silently left out of LPBB
    for(const auto& loop : FB->getLoops()->getList())
    {
-      if(!loop->isReducible() || LPBB.count(loop->getHeader()))
+      if(loop->isReducible() && LPBB.count(loop->getHeader()))
       {
          continue;
       }
-      const auto& block = bbg.CGetNodeInfo(loop->getHeader()).block;
-      if(block->pipeline_conf.mode == bloc::PipelineMode::None)
+      /// an irreducible loop has no header: the request is on its blocks
+      blocRef block;
+      if(loop->isReducible())
+      {
+         block = bbg.CGetNodeInfo(loop->getHeader()).block;
+      }
+      else
+      {
+         for(const auto v : loop->getBlocks())
+         {
+            if(bbg.CGetNodeInfo(v).block->pipeline_conf.mode != bloc::PipelineMode::None)
+            {
+               block = bbg.CGetNodeInfo(v).block;
+               break;
+            }
+         }
+      }
+      if(!block || block->pipeline_conf.mode == bloc::PipelineMode::None)
       {
          continue;
       }
@@ -2700,6 +2716,10 @@ DesignFlowStep_Status parametric_list_based::InternalExec()
       if(HLS->Param->isOption(OPT_discrepancy) && HLS->Param->getOption<bool>(OPT_discrepancy))
       {
          THROW_WARNING(request + " ignored: loop pipelining is not supported with --discrepancy");
+      }
+      else if(!loop->isReducible())
+      {
+         THROW_ERROR(request + " not possible: the loop is irreducible");
       }
       else if(!loop->isInnermost())
       {
@@ -2844,8 +2864,8 @@ DesignFlowStep_Status parametric_list_based::InternalExec()
             {
                if(userII < minII)
                {
-                  THROW_ERROR("Loop pipelining not possible with II=" + STR(userII) +
-                              " requested by the user (minII=" + STR(minII) + ")");
+                  THROW_ERROR("Loop pipelining with II=" + STR(userII) + " requested by the user for loop (BB" +
+                              STR(BBI.block->number) + ") not possible: minII=" + STR(minII));
                }
                if(userII >= maxII)
                {
@@ -2858,7 +2878,8 @@ DesignFlowStep_Status parametric_list_based::InternalExec()
                doLP = try_II(userII);
                if(!doLP)
                {
-                  THROW_ERROR("Loop pipelining with II=" + STR(userII) + " requested by the user not possible");
+                  THROW_ERROR("Loop pipelining with II=" + STR(userII) + " requested by the user for loop (BB" +
+                              STR(BBI.block->number) + ") not possible");
                }
             }
             else
@@ -2876,7 +2897,7 @@ DesignFlowStep_Status parametric_list_based::InternalExec()
                }
                if(LPMode == bloc::PipelineMode::Auto)
                {
-                  THROW_ERROR("Loop pipelining not possible");
+                  THROW_ERROR("Loop pipelining not possible for loop (BB" + STR(BBI.block->number) + ")");
                }
                INDENT_OUT_MEX(OUTPUT_LEVEL_MINIMUM, output_level,
                               "---  Loop pipelining not possible for loop (BB" + STR(BBI.block->number) + ")");

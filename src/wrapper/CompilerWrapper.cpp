@@ -924,6 +924,9 @@ void CompilerWrapper::FillIRManager(const ir_managerRef TM, std::vector<std::str
       if(enable_LTO)
       {
          flags |= CM_LTO_FLAG;
+         /// with LTO, CM_OPT_ALL is not used: the loop pipelining pragmas are bound to their loops in each file, before
+         /// the pre-link optimizations can move or unroll the annotations; the loop metadata survives the link
+         flags |= CM_OPT_LOOPPIPELINE;
       }
       if(multi_source)
       {

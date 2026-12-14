@@ -904,6 +904,9 @@ class PipelineHLSPragmaHandler : public HLSPragmaAnalyzer, public HLSPragmaParse
 #if PANDA_LLVM_CLANG_MAJOR >= 9
    /// last token handed to the parser, set by the token watcher
    Token _prevTok;
+   /// kind of the token before each '(' still open, and of the one before the '(' closed by the last ')'
+   std::vector<tok::TokenKind> _openParens;
+   tok::TokenKind _closedParenOwner = tok::unknown;
 #endif
    /// location of the 'else' injected by the last unbraced-body pragma: a second pragma right after it is on the same
    /// unbraced body
@@ -1031,8 +1034,13 @@ class PipelineHLSPragmaHandler : public HLSPragmaAnalyzer, public HLSPragmaParse
       if(prev == tok::r_paren && inFunction)
       {
          // ')' of for(...)/while(...): the current scope is the loop scope itself, no block has been opened.
-         // Any other ')' just before a pragma closes an if(...)/switch(...) header (in C89 if has no scope of its own)
-         return (S->getFlags() & Scope::ContinueScope) ? PragmaPosition::UnbracedLoopBody : PragmaPosition::Invalid;
+         // Any other ')' just before a pragma closes an if(...)/switch(...) header. In C89 an if has no scope of its
+         // own, so after 'for(...) if(c)' the for scope is still current: the scope alone cannot tell them apart.
+         bool loopHeader = S->getFlags() & Scope::ContinueScope;
+#if PANDA_LLVM_CLANG_MAJOR >= 9
+         loopHeader = loopHeader && (_closedParenOwner == tok::kw_for || _closedParenOwner == tok::kw_while);
+#endif
+         return loopHeader ? PragmaPosition::UnbracedLoopBody : PragmaPosition::Invalid;
       }
       // A user 'else': the body of an else branch (C99/C++ also leave the if scope current, handled below)
       if(prev == tok::kw_else && inFunction)
@@ -1160,6 +1168,15 @@ class PipelineHLSPragmaHandler : public HLSPragmaAnalyzer, public HLSPragmaParse
    /// Called by the token watcher for every token handed to the parser
    void TokenSeen(const Token& T)
    {
+      if(T.is(tok::l_paren))
+      {
+         _openParens.push_back(_prevTok.getKind());
+      }
+      else if(T.is(tok::r_paren) && !_openParens.empty())
+      {
+         _closedParenOwner = _openParens.back();
+         _openParens.pop_back();
+      }
       _prevTok = T;
    }
 #endif
