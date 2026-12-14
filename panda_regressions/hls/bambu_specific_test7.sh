@@ -7,6 +7,7 @@ OUT_SUFFIX="bambu_specific_test7"
 python3 $script_dir/../../etc/scripts/mantis.py --tool=bambu  \
    --args="--configuration-name=CLANG16 --compiler=I386_CLANG16 ${BATCH_ARGS[*]}" \
    --args="--configuration-name=CLANG16_OPAQUE --compiler=I386_CLANG16 ${BATCH_ARGS_OPAQUE[*]}" \
+   --args="--configuration-name=CLANG19 --compiler=I386_CLANG19 ${BATCH_ARGS[*]}" \
    -lbambu_specific_test7_list \
    -o "out_${OUT_SUFFIX}" -b "$script_dir/bambu_specific_test7" \
    "$@"
@@ -36,7 +37,7 @@ for src in "$script_dir"/bambu_specific_test7/reject/*.cpp; do
    done
 done
 
-for conf in CLANG16 CLANG16_OPAQUE; do
+for conf in CLANG16 CLANG16_OPAQUE CLANG19; do
    log="out_${OUT_SUFFIX}/${conf}/template_inline_pragma/execution.log"
    if [[ -f "$log" ]] && grep -Fq "HLS pragma not associated to any decl" "$log"; then
       echo "Unexpected HLS pragma association warning in ${log}" >&2
