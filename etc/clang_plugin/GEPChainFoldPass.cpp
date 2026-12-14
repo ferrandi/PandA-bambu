@@ -156,13 +156,22 @@ Type* wholeObjectType(Value* base)
    return nullptr;
 }
 
-/// True when every user of ptr loads or stores through it a value as large as an element of type elemTy: the access
-/// then stays inside that element, so inside one bank.
+/// True when every user of ptr loads or stores through it a value as large as an element of type elemTy, so that the
+/// access stays inside that element, so inside one bank, or indexes from it in elements of type elemTy
+/// (`int* p = &buf[4]; p[k]`): processGEP then folds that GEP into the typed one, and CSROA checks it as any other.
 bool onlyElementAccesses(const DataLayout& DL, Value* ptr, Type* elemTy)
 {
    const auto size = DL.getTypeStoreSize(elemTy);
    for(User* U : ptr->users())
    {
+      if(auto* G = dyn_cast<GetElementPtrInst>(U))
+      {
+         if(G->getPointerOperand() != ptr || G->getSourceElementType() != elemTy)
+         {
+            return false;
+         }
+         continue;
+      }
       if(auto* L = dyn_cast<LoadInst>(U))
       {
          if(DL.getTypeStoreSize(L->getType()) != size)
@@ -241,14 +250,15 @@ bool typeByteOffsetGEPs(const DataLayout& DL, Instruction& I, ArrPartCtx& arrPar
             possibleDeadInsts.push_back(gep);
             changed = true;
          }
+         return changed;
       }
-      return changed;
    }
-   if(!isa<LoadInst>(I) && !isa<StoreInst>(I))
+   else if(!isa<LoadInst>(I) && !isa<StoreInst>(I))
    {
       return false;
    }
-   // A partitioned global: the GEP is a constant expression operand, replaced in this instruction only.
+   // A partitioned global: the GEP is a constant expression operand of a load, a store or a GEP chained on it,
+   // replaced in this instruction only.
    for(Use& U : I.operands())
    {
       auto* gep = dyn_cast<GEPOperator>(U.get());
