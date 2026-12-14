@@ -3698,6 +3698,12 @@ namespace llvm
                   if(Loc && !MSSA.isLiveOnEntryDef(val))
                   {
                      val = MSSA.getWalker()->getClobberingMemoryAccess(val, *Loc);
+                     /// The clobbering access may be one already visited, the starting access included: through the
+                     /// markers of a local object, a lifetime marker in a loop reaches itself along the back edge.
+                     if(visited.count(val))
+                     {
+                        continue;
+                     }
                   }
                   manageMemoryDefVal(val);
                }
