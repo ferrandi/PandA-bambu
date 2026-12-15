@@ -3498,9 +3498,10 @@ namespace llvm
       /// and this serializer path walks the raw tree for calls (Loc == nullptr, the
       /// clobber walker is not consulted). The chain is kept intact; the alias analysis
       /// of the function (the same one MemorySSA was built with, on LLVM 14+) decides,
-      /// edge by edge, which seam-to-seam orderings are real. Without the argmem
-      /// memory contract on the seam declarations (set by the topfname plugin), the
-      /// query stays conservative and every edge is kept.
+      /// edge by edge, which orderings are real: with another seam call, with a store to
+      /// internal memory and with a lifetime marker (seamOrderingExcluded). Without the
+      /// argmem memory contract on the seam declarations (set by the topfname plugin),
+      /// the query stays conservative and every edge is kept.
       if(auto* ci = llvm::dyn_cast<llvm::CallInst>(inst))
       {
          if(bambu_ac_channel_primitives::classifyFunction(ci->getCalledFunction()) !=
@@ -3728,10 +3729,12 @@ namespace llvm
                                           llvm::AAResults& AA)
    {
       /// True when the edge from the origin seam call to this reaching def can be
-      /// dropped: the def must be another recognized ac_channel seam call (never the
-      /// origin itself), and the alias analysis must prove that the two calls may not
-      /// mod/ref any common memory in either direction. Everything else - load/store
-      /// defs, unknown or indirect calls, software bodies - is conservatively kept.
+      /// dropped. The def must be either another recognized ac_channel seam call (never
+      /// the origin itself) that the alias analysis proves may not mod/ref any common
+      /// memory with the origin in either direction, or a store or lifetime marker of
+      /// internal memory the origin cannot touch (callAndInternalAccessIndependent).
+      /// Everything else - stores through parameters, unknown or indirect calls,
+      /// software bodies - is conservatively kept.
       auto* od = llvm::dyn_cast<llvm::MemoryUseOrDef>(defMemAcc);
       auto* di = od ? od->getMemoryInst() : nullptr;
       if(di == origin || !di)

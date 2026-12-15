@@ -66,6 +66,8 @@
 #define PANDA_AC_CHANNEL_CROSS_ITERATION_AA_HPP
 
 #include "panda_clang_compat.hpp"
+#include <llvm/ADT/SmallPtrSet.h>
+#include <llvm/ADT/SmallVector.h>
 #include <llvm/Analysis/AliasAnalysis.h>
 #include <llvm/Analysis/MemoryLocation.h>
 #include <llvm/Analysis/ValueTracking.h>
@@ -175,22 +177,51 @@ namespace bambu_ac_channel_primitives
 #endif
    }
 
-   /// True when the seam call may not mod/ref the memory of the load, store or lifetime marker, in this iteration and
-   /// in every other one. Only internal memory qualifies: the access must be to a local object or to a global with
-   /// local linkage (a static buffer or state of the design). An access through a pointer parameter is an access to
-   /// another external interface: its order with the channel is observable and is always kept, whatever the alias
-   /// analysis says. A lifetime marker is a definition of the whole memory for MemorySSA, but only concerns its local
-   /// object (it is a no-op in hardware).
+   /// True when every use of the global is an instruction of F, also through constant expressions. A static used by
+   /// two functions may be shared by two processes of a dataflow design that synchronize through the channels.
+   inline bool globalUsedOnlyIn(const llvm::GlobalVariable* GV, const llvm::Function* F)
+   {
+      llvm::SmallVector<const llvm::User*, 16> worklist(GV->user_begin(), GV->user_end());
+      llvm::SmallPtrSet<const llvm::User*, 16> seen;
+      while(!worklist.empty())
+      {
+         const auto* U = worklist.pop_back_val();
+         if(!seen.insert(U).second)
+         {
+            continue;
+         }
+         if(const auto* inst = llvm::dyn_cast<llvm::Instruction>(U))
+         {
+            if(inst->getFunction() != F)
+            {
+               return false;
+            }
+         }
+         else if(llvm::isa<llvm::ConstantExpr>(U))
+         {
+            worklist.append(U->user_begin(), U->user_end());
+         }
+         else
+         {
+            return false;
+         }
+      }
+      return true;
+   }
+
+   /// True when the seam call may not mod/ref the memory of the store or lifetime marker, in this iteration and in
+   /// every other one. Only internal memory qualifies: the access must be to a local object or to a global with local
+   /// linkage used by this function only (a static buffer or state of the design). A store through a pointer parameter
+   /// writes another external interface: it stays ordered before a seam call that follows it, whatever the alias
+   /// analysis says. The accesses that follow a seam call are ordered by the walk of their own location, which does
+   /// not use this exclusion. A lifetime marker is a definition of the whole memory for MemorySSA, but only concerns
+   /// its local object (it is a no-op in hardware).
    inline bool callAndInternalAccessIndependent(const llvm::CallInst* C, const llvm::Instruction* I,
                                                 llvm::AAResults& AA)
    {
       const llvm::Value* ptr = nullptr;
       bool lifetime = false;
-      if(const auto* LI = llvm::dyn_cast<llvm::LoadInst>(I))
-      {
-         ptr = LI->isSimple() ? LI->getPointerOperand() : nullptr;
-      }
-      else if(const auto* SI = llvm::dyn_cast<llvm::StoreInst>(I))
+      if(const auto* SI = llvm::dyn_cast<llvm::StoreInst>(I))
       {
          ptr = SI->isSimple() ? SI->getPointerOperand() : nullptr;
       }
@@ -213,7 +244,7 @@ namespace bambu_ac_channel_primitives
       const auto* base = llvm::GetUnderlyingObject(ptr, I->getModule()->getDataLayout());
 #endif
       const auto* GV = llvm::dyn_cast<llvm::GlobalVariable>(base);
-      if(!llvm::isa<llvm::AllocaInst>(base) && !(GV && GV->hasLocalLinkage()))
+      if(!llvm::isa<llvm::AllocaInst>(base) && !(GV && GV->hasLocalLinkage() && globalUsedOnlyIn(GV, C->getFunction())))
       {
          return false;
       }
@@ -224,8 +255,7 @@ namespace bambu_ac_channel_primitives
 #else
               llvm::MemoryLocation(ptr) :
 #endif
-              (llvm::isa<llvm::LoadInst>(I) ? llvm::MemoryLocation::get(llvm::cast<llvm::LoadInst>(I)) :
-                                              llvm::MemoryLocation::get(llvm::cast<llvm::StoreInst>(I)));
+              llvm::MemoryLocation::get(llvm::cast<llvm::StoreInst>(I));
       // Without the alias tags of the access: the scopes of the restrict parameters of an inlined function hold within
       // one execution of it, one iteration, while the answer must hold across iterations. Only the objects decide.
       const llvm::MemoryLocation loc(tagged.Ptr, tagged.Size);
