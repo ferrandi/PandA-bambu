@@ -344,6 +344,8 @@ struct ArrPartCtx
    std::vector<std::string> elemSpecializations;
    /// Specialization key (callee, parameters, shape and scheme of the objects) -> fnTable key.
    std::map<std::string, std::string> elemSpecializationByKey;
+   /// Set when an access was reported as an error that the partitioning cannot handle: it must not run.
+   bool rejected = false;
 };
 
 /// A parameter of an element specialization, as architecture.xml has to describe it.

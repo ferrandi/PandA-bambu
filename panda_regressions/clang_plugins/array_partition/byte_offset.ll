@@ -216,6 +216,64 @@ entry:
   ret i32 %r
 }
 
+; CASE: byte_offset_phi_first_same_block
+; A phi of the alloca itself and of a GEP on it, where a switch sends two cases to the same block: the phi lists that
+; block twice, and both entries must get the same GEP of element 0, or the verifier rejects the phi.
+; PASSES: customSROA
+; EXPECT: store i32 %x, ptr %
+target datalayout = "e-m:e-p:32:32-p270:32:32-p271:32:32-p272:64:64-i128:128-f64:32:64-f80:32-n8:16:32-S128"
+target triple = "i386-pc-linux-gnu"
+
+declare void @__bambu_csroa_partition__(ptr, i32, i32, i32)
+
+define i32 @top(i32 %k, i32 %x) {
+entry:
+  %buf = alloca [4 x i32], align 4
+  call void @__bambu_csroa_partition__(ptr %buf, i32 0, i32 0, i32 1)
+  store i32 11, ptr %buf, align 4
+  %b8 = getelementptr inbounds i8, ptr %buf, i32 8
+  store i32 22, ptr %b8, align 4
+  switch i32 %k, label %other [ i32 0, label %join
+                                i32 3, label %join ]
+other:
+  br label %join
+join:
+  %p = phi ptr [ %buf, %entry ], [ %buf, %entry ], [ %b8, %other ]
+  store i32 %x, ptr %p, align 4
+  %v0 = load i32, ptr %buf, align 4
+  %v2 = load i32, ptr %b8, align 4
+  %r = add i32 %v0, %v2
+  ret i32 %r
+}
+
+; CASE: byte_offset_global_phi_first_same_block
+; The same on a global, with the GEP on it a constant expression.
+; PASSES: customSROA
+; EXPECT: @g_0
+; EXPECT: @g_2
+target datalayout = "e-m:e-p:32:32-p270:32:32-p271:32:32-p272:64:64-i128:128-f64:32:64-f80:32-n8:16:32-S128"
+target triple = "i386-pc-linux-gnu"
+
+@g = internal global [4 x i32] zeroinitializer, align 4
+
+declare void @__bambu_csroa_partition__(ptr, i32, i32, i32)
+
+define i32 @top(i32 %k, i32 %x) {
+entry:
+  call void @__bambu_csroa_partition__(ptr @g, i32 0, i32 0, i32 1)
+  switch i32 %k, label %other [ i32 0, label %join
+                                i32 3, label %join ]
+other:
+  br label %join
+join:
+  %p = phi ptr [ @g, %entry ], [ @g, %entry ], [ getelementptr inbounds (i8, ptr @g, i32 8), %other ]
+  store i32 %x, ptr %p, align 4
+  %v0 = load i32, ptr @g, align 4
+  %v2 = load i32, ptr getelementptr inbounds (i8, ptr @g, i32 8), align 4
+  %r = add i32 %v0, %v2
+  ret i32 %r
+}
+
 ; CASE: byte_offset_two_dimensions
 ; int m[4][4] partitioned in both dimensions: the byte offset 16 starts row 1, and still has to select one element.
 ; The banks end up in registers, and the read at a run-time index selects one of the 16.

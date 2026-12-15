@@ -45,7 +45,9 @@
 #include "llvm/IR/Module.h"
 #include "llvm/IR/Instructions.h"
 #include "llvm/IR/Constants.h"
+#include "llvm/IR/DiagnosticInfo.h"
 #include "llvm/IR/IRBuilder.h"
+#include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/PostOrderIterator.h"
 #include "llvm/Transforms/Utils/Local.h"
 #if LLVM_VERSION_MAJOR >= 16
@@ -668,7 +670,7 @@ std::optional<ObjectShape> objectShape(Value* base, Function& F, ArrPartCtx& arr
 /// with another type than the argument's elements would silently select the wrong bank: report it instead. A GEP
 /// chained on it that processGEP folds, as the stores through p + 4 after *(res++) = ... unrolled, is checked once
 /// folded.
-void checkArgumentGEP(GetElementPtrInst* gep, const std::optional<ObjectShape>& shape)
+void checkArgumentGEP(GetElementPtrInst* gep, const std::optional<ObjectShape>& shape, ArrPartCtx& arrPartCtx)
 {
    const bool folded = lastIndexCountsElements(cast<GEPOperator>(gep));
    Type* reached = resultElementType(cast<GEPOperator>(gep));
@@ -700,13 +702,25 @@ void checkArgumentGEP(GetElementPtrInst* gep, const std::optional<ObjectShape>& 
    }
    if(wrong)
    {
-      llvm::errs() << "[CSROA] GEP does not address an element of a partitioned argument\n[CSROA]   partitioned "
-                      "object: ";
-      gep->getPointerOperand()->print(llvm::errs());
-      llvm::errs() << "\n[CSROA]   offending user: ";
-      gep->print(llvm::errs());
-      llvm::errs() << "\n";
-      report_fatal_error("Unsupported use of an array-partitioned object");
+      // An error on the source line, not a crash: the code is to change, as the access does not fit the partition.
+      // It is an error in clang as well, whose in-process compiler turns a fatal error into a crash report.
+      LLVM_DEBUG({
+         dbgs() << "[CSROA] partitioned object: ";
+         gep->getPointerOperand()->print(dbgs());
+         dbgs() << "\n[CSROA] offending user: ";
+         gep->print(dbgs());
+         dbgs() << "\n";
+      });
+      auto* arg = cast<Argument>(gep->getPointerOperand());
+      const std::string name = arg->hasName() ? "'" + arg->getName().str() + "'" : std::to_string(arg->getArgNo() + 1);
+      gep->getContext().diagnose(DiagnosticInfoUnsupported(
+          *gep->getFunction(),
+          "Unsupported use of an array-partitioned object: GEP does not address an element of a partitioned "
+          "argument (parameter " +
+              name + "), so the bank it reaches cannot be selected",
+          gep->getDebugLoc()));
+      // opt exits on the error; clang goes on after it and fails at the end, but the partitioning cannot run.
+      arrPartCtx.rejected = true;
    }
 }
 
@@ -743,7 +757,7 @@ bool retypeObjectGEPs(const DataLayout& DL, Instruction& I, ArrPartCtx& arrPartC
          }
          if(isa<Argument>(base))
          {
-            checkArgumentGEP(gep, shape);
+            checkArgumentGEP(gep, shape, arrPartCtx);
          }
          if(changed && gep->use_empty())
          {
@@ -757,6 +771,9 @@ bool retypeObjectGEPs(const DataLayout& DL, Instruction& I, ArrPartCtx& arrPartC
    // element 0, which CSROA reads from the GEP it is with typed pointers.
    if(isa<SelectInst>(I) || isa<PHINode>(I))
    {
+      // A phi lists a block once per edge from it, as for two cases of a switch with the same destination: its
+      // entries for that block must keep one value, so one GEP is built per object and incoming block.
+      SmallDenseMap<std::pair<BasicBlock*, Value*>, Instruction*, 4> firsts;
       for(Use& U : I.operands())
       {
          Value* object = U.get();
@@ -777,10 +794,15 @@ bool retypeObjectGEPs(const DataLayout& DL, Instruction& I, ArrPartCtx& arrPartC
          }
          // An instruction: a constant GEP of a global with only zero indices folds into the global itself.
          auto* phi = dyn_cast<PHINode>(&I);
-         Instruction* insertBefore = phi != nullptr ? phi->getIncomingBlock(U)->getTerminator() : &I;
-         auto* first = GetElementPtrInst::CreateInBounds(shape->objTy, object, path.indices,
-                                                         object->getName() + ".first", insertBefore);
-         possibleDeadInsts.push_back(first);
+         BasicBlock* incoming = phi != nullptr ? phi->getIncomingBlock(U) : nullptr;
+         Instruction*& first = firsts[std::make_pair(incoming, object)];
+         if(first == nullptr)
+         {
+            Instruction* insertBefore = incoming != nullptr ? incoming->getTerminator() : &I;
+            first = GetElementPtrInst::CreateInBounds(shape->objTy, object, path.indices, object->getName() + ".first",
+                                                      insertBefore);
+            possibleDeadInsts.push_back(first);
+         }
          U.set(first);
          changed = true;
       }

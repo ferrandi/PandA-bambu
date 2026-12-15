@@ -3970,6 +3970,11 @@ namespace llvm
             runPointerIVToIndex(*F, LI, arrPartCtx);
             runGEPChainFold(*F, arrPartCtx);
          }
+         // An access was reported as an error: the compilation fails, and the partitioning must not run on it.
+         if(arrPartCtx.rejected)
+         {
+            return true;
+         }
 
          deleteAllUsersOfArrPartFunction(M);
          applyArrayPartition(M, arrPartCtx);
