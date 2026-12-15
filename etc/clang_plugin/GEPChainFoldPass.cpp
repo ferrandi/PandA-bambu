@@ -831,13 +831,142 @@ bool retypeObjectGEPs(const DataLayout& DL, Instruction& I, ArrPartCtx& arrPartC
 }
 #endif
 
+/// The size of what one bank of a partitioned object keeps whole, an element of its innermost partitioned dimension:
+/// the size of its leaf elements, those of architecture.xml for an argument, times the dimensions inside that one.
+/// 0 when it is not known.
+uint64_t bankUnitSize(const DataLayout& DL, const Value* base, const Function& F, ArrPartCtx& arrPartCtx)
+{
+   std::vector<size_t> dims;
+   const PartitionScheme* scheme = nullptr;
+   uint64_t leaf = 0;
+   const auto fromType = [&](Type* T) {
+      if(auto* AT = dyn_cast<ArrayType>(T))
+      {
+         dims = getDimsFromArrayType(AT);
+         Type* element = getArrayBaseType(AT);
+         leaf = element->isSized() ? static_cast<uint64_t>(DL.getTypeAllocSize(element)) : 0;
+      }
+   };
+   if(const auto* GV = dyn_cast<GlobalVariable>(base))
+   {
+      auto info = findPartInfoInContainer(GV, arrPartCtx.globalVars);
+      if(info != arrPartCtx.globalVars.end())
+      {
+         scheme = &info->scheme;
+         fromType(GV->getValueType());
+      }
+   }
+   else if(auto fn = arrPartCtx.fnTable.find(F.getName()); fn != arrPartCtx.fnTable.end())
+   {
+      if(const auto* arg = dyn_cast<Argument>(base))
+      {
+         auto info = findPartInfoInContainer(arg, fn->second.args);
+         if(info != fn->second.args.end())
+         {
+            scheme = &info->scheme;
+            dims = info->getOrigTypeDims();
+            leaf = getParamElemSizeInBytes(arrPartCtx, arg);
+         }
+      }
+      else if(const auto* AI = dyn_cast<AllocaInst>(base))
+      {
+         auto info = findPartInfoInContainer(AI, fn->second.allocs);
+         if(info != fn->second.allocs.end())
+         {
+            scheme = &info->scheme;
+            fromType(AI->getAllocatedType());
+         }
+      }
+   }
+   if(scheme == nullptr || leaf == 0 || dims.size() != scheme->size())
+   {
+      return 0;
+   }
+   size_t innermost = dims.size();
+   for(size_t d = 0; d < dims.size(); ++d)
+   {
+      if((*scheme)[d].format != PartInfoFormat::NONE)
+      {
+         innermost = d;
+      }
+   }
+   if(innermost == dims.size())
+   {
+      return 0;
+   }
+   uint64_t unit = leaf;
+   for(size_t d = innermost + 1; d < dims.size(); ++d)
+   {
+      unit *= dims[d];
+   }
+   return unit;
+}
+
+/// Reports a load or a store on a partitioned object wider than what one bank keeps whole: *(long long *)&a[2] on
+/// int a[8] completely partitioned reaches a[2] and a[3], which are in two banks, while the partitioning would
+/// redirect it to the bank of a[2] alone and write past its element. The error is at the source line of the access.
+bool checkAccessWidths(const DataLayout& DL, Function& F, ArrPartCtx& arrPartCtx)
+{
+   bool wide = false;
+   for(BasicBlock& BB : F)
+   {
+      for(Instruction& I : BB)
+      {
+         Value* pointer = nullptr;
+         Type* accessed = nullptr;
+         if(auto* L = dyn_cast<LoadInst>(&I))
+         {
+            pointer = L->getPointerOperand();
+            accessed = L->getType();
+         }
+         else if(auto* S = dyn_cast<StoreInst>(&I))
+         {
+            pointer = S->getPointerOperand();
+            accessed = S->getValueOperand()->getType();
+         }
+         else
+         {
+            continue;
+         }
+         Value* base = getUnderlyingObjectCompat(pointer, DL);
+         if(!isPartitionedMemory(base, arrPartCtx, F))
+         {
+            continue;
+         }
+         const uint64_t unit = bankUnitSize(DL, base, F, arrPartCtx);
+         const uint64_t size = DL.getTypeStoreSize(accessed);
+         if(unit == 0 || size <= unit)
+         {
+            continue;
+         }
+         const std::string name =
+             base->hasName() ? "partitioned object '" + base->getName().str() + "'" : "a partitioned object";
+         F.getContext().diagnose(DiagnosticInfoUnsupported(
+             F,
+             "Unsupported use of an array-partitioned object: an access of " + std::to_string(size) +
+                 " bytes covers more than one element, of " + std::to_string(unit) + " bytes, of " + name +
+                 ", whose elements are in different banks",
+             I.getDebugLoc()));
+         // opt exits on the error; clang goes on after it and fails at the end, but the partitioning cannot run.
+         arrPartCtx.rejected = true;
+         wide = true;
+      }
+   }
+   return wide;
+}
+
 }
 
 bool llvm::runGEPChainFold(Function& F, ArrPartCtx& arrPartCtx)
 {
    LLVM_DEBUG(dbgs() << "Started Pass: GEP Chain Fold\n");
-   bool changed = false;
    const DataLayout& DL = F.getParent()->getDataLayout();
+   // Before the GEPs are rewritten: an access too wide for a bank is an error, and the partitioning does not run.
+   if(checkAccessWidths(DL, F, arrPartCtx))
+   {
+      return false;
+   }
+   bool changed = false;
    SmallVector<WeakTrackingVH, 8> possibleDeadInsts;
 #if LLVM_VERSION_MAJOR >= 16
    ArgumentShapes argShapes;
