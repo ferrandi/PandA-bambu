@@ -38,20 +38,21 @@
 #define NDEBUG
 #endif
 
-#include "ArrPart.hpp"
 #include "GEPChainFoldPass.hpp"
-#include <llvm/IR/DataLayout.h>
+#include "ArrPart.hpp"
+#include "TransformRemarks.hpp"
+#include "llvm/ADT/DenseMap.h"
+#include "llvm/ADT/PostOrderIterator.h"
+#include "llvm/Analysis/ValueTracking.h"
 #include "llvm/Config/llvm-config.h"
-#include "llvm/IR/Module.h"
-#include "llvm/IR/Instructions.h"
 #include "llvm/IR/Constants.h"
 #include "llvm/IR/DiagnosticInfo.h"
 #include "llvm/IR/IRBuilder.h"
-#include "llvm/ADT/DenseMap.h"
-#include "llvm/ADT/PostOrderIterator.h"
+#include "llvm/IR/Instructions.h"
+#include "llvm/IR/Module.h"
 #include "llvm/Transforms/Utils/Local.h"
+#include <llvm/IR/DataLayout.h>
 #if LLVM_VERSION_MAJOR >= 16
-#include "llvm/Analysis/ValueTracking.h"
 #include "llvm/Support/KnownBits.h"
 #include "llvm/Support/MathExtras.h"
 
@@ -831,20 +832,60 @@ bool retypeObjectGEPs(const DataLayout& DL, Instruction& I, ArrPartCtx& arrPartC
 }
 #endif
 
-/// The size of what one bank of a partitioned object keeps whole, an element of its innermost partitioned dimension:
-/// the size of its leaf elements, those of architecture.xml for an argument, times the dimensions inside that one.
-/// 0 when it is not known.
-uint64_t bankUnitSize(const DataLayout& DL, const Value* base, const Function& F, ArrPartCtx& arrPartCtx)
+/// How a partitioned object is laid out in its banks: its dimensions, the size of its leaf elements, and along each
+/// dimension the run of consecutive indices that one bank keeps (the whole dimension for one that is not split).
+struct BankLayout
 {
    std::vector<size_t> dims;
-   const PartitionScheme* scheme = nullptr;
+   std::vector<uint64_t> runs;
    uint64_t leaf = 0;
+};
+
+/// The size of the leaf elements of a partitioned argument: from architecture.xml, else from its type with typed
+/// pointers, else from the GEPs on it when they agree.
+uint64_t argumentLeafSize(const DataLayout& DL, const Argument* arg, const ArrPartCtx& arrPartCtx)
+{
+   if(const uint64_t fromXml = getParamElemSizeInBytes(arrPartCtx, arg))
+   {
+      return fromXml;
+   }
+   Type* leaf = nullptr;
+#if LLVM_VERSION_MAJOR < 16
+   leaf = getArrayBaseType(arg->getType()->getPointerElementType());
+#else
+#if LLVM_VERSION_MAJOR == 16
+   if(!arg->getType()->isOpaquePointerTy())
+   {
+      leaf = getArrayBaseType(arg->getType()->getNonOpaquePointerElementType());
+   }
+#endif
+   for(const User* user : arg->users())
+   {
+      const auto* G = dyn_cast<GetElementPtrInst>(user);
+      if(leaf != nullptr && G != nullptr && G->getPointerOperand() == arg &&
+         getArrayBaseType(G->getSourceElementType()) != leaf && !G->getSourceElementType()->isIntegerTy(8))
+      {
+         return 0;
+      }
+      if(leaf == nullptr && G != nullptr && G->getPointerOperand() == arg && !G->getSourceElementType()->isIntegerTy(8))
+      {
+         leaf = getArrayBaseType(G->getSourceElementType());
+      }
+   }
+#endif
+   return leaf != nullptr && leaf->isSized() ? static_cast<uint64_t>(DL.getTypeAllocSize(leaf)) : 0;
+}
+
+/// The bank layout of an object of F partitioned by a request, when it is known.
+bool bankLayout(const DataLayout& DL, const Value* base, const Function& F, ArrPartCtx& arrPartCtx, BankLayout& layout)
+{
+   const PartitionScheme* scheme = nullptr;
    const auto fromType = [&](Type* T) {
       if(auto* AT = dyn_cast<ArrayType>(T))
       {
-         dims = getDimsFromArrayType(AT);
+         layout.dims = getDimsFromArrayType(AT);
          Type* element = getArrayBaseType(AT);
-         leaf = element->isSized() ? static_cast<uint64_t>(DL.getTypeAllocSize(element)) : 0;
+         layout.leaf = element->isSized() ? static_cast<uint64_t>(DL.getTypeAllocSize(element)) : 0;
       }
    };
    if(const auto* GV = dyn_cast<GlobalVariable>(base))
@@ -864,8 +905,8 @@ uint64_t bankUnitSize(const DataLayout& DL, const Value* base, const Function& F
          if(info != fn->second.args.end())
          {
             scheme = &info->scheme;
-            dims = info->getOrigTypeDims();
-            leaf = getParamElemSizeInBytes(arrPartCtx, arg);
+            layout.dims = info->getOrigTypeDims();
+            layout.leaf = argumentLeafSize(DL, arg, arrPartCtx);
          }
       }
       else if(const auto* AI = dyn_cast<AllocaInst>(base))
@@ -878,33 +919,73 @@ uint64_t bankUnitSize(const DataLayout& DL, const Value* base, const Function& F
          }
       }
    }
-   if(scheme == nullptr || leaf == 0 || dims.size() != scheme->size())
+   if(scheme == nullptr || layout.leaf == 0 || layout.dims.empty() || layout.dims.size() != scheme->size())
    {
-      return 0;
+      return false;
    }
-   size_t innermost = dims.size();
-   for(size_t d = 0; d < dims.size(); ++d)
+   const auto banked = getPartitionedDimsFromScheme(layout.dims, *scheme);
+   layout.runs.clear();
+   for(size_t d = 0; d < layout.dims.size(); ++d)
    {
-      if((*scheme)[d].format != PartInfoFormat::NONE)
+      switch((*scheme)[d].format)
       {
-         innermost = d;
+         case PartInfoFormat::BLOCK:
+            // A bank keeps dims[d] / factor consecutive indices, as CSROA selects it.
+            layout.runs.push_back(banked[d]);
+            break;
+         case PartInfoFormat::CYCLIC:
+            layout.runs.push_back((*scheme)[d].factor > 1 ? 1 : layout.dims[d]);
+            break;
+         case PartInfoFormat::COMPLETE:
+            layout.runs.push_back(1);
+            break;
+         default:
+            layout.runs.push_back(layout.dims[d]);
+            break;
       }
    }
-   if(innermost == dims.size())
-   {
-      return 0;
-   }
-   uint64_t unit = leaf;
-   for(size_t d = innermost + 1; d < dims.size(); ++d)
-   {
-      unit *= dims[d];
-   }
-   return unit;
+   return true;
 }
 
-/// Reports a load or a store on a partitioned object wider than what one bank keeps whole: *(long long *)&a[2] on
-/// int a[8] completely partitioned reaches a[2] and a[3], which are in two banks, while the partitioning would
-/// redirect it to the bank of a[2] alone and write past its element. The error is at the source line of the access.
+/// The underlying objects of a pointer, through phis and selects, with no limit on the steps.
+SmallVector<const Value*, 4> underlyingObjects(Value* pointer, const DataLayout& DL)
+{
+   SmallVector<const Value*, 4> objects;
+#if LLVM_VERSION_MAJOR >= 12
+   getUnderlyingObjects(pointer, objects, nullptr, 0);
+#elif LLVM_VERSION_MAJOR >= 9
+   GetUnderlyingObjects(pointer, objects, DL, nullptr, 0);
+#else
+   SmallVector<Value*, 4> found;
+   GetUnderlyingObjects(pointer, found, DL, nullptr, 0);
+   objects.append(found.begin(), found.end());
+#endif
+   return objects;
+}
+
+/// Whether pointer is base plus a constant byte offset, given in offset.
+bool constantOffsetFrom(const Value* base, Value* pointer, const DataLayout& DL, int64_t& offset)
+{
+   APInt accumulated(DL.getPointerSizeInBits(pointer->getType()->getPointerAddressSpace()), 0);
+#if LLVM_VERSION_MAJOR >= 9
+   const Value* stripped = pointer->stripAndAccumulateConstantOffsets(DL, accumulated, true);
+#else
+   const Value* stripped = pointer->stripAndAccumulateInBoundsConstantOffsets(DL, accumulated);
+#endif
+   if(stripped != base)
+   {
+      return false;
+   }
+   offset = accumulated.getSExtValue();
+   return true;
+}
+
+/// Reports a load or a store on a partitioned object that reaches more than one of its banks: *(long long *)&a[2] on
+/// int a[8] completely partitioned reaches a[2] and a[3], while the partitioning would redirect it to the bank of a[2]
+/// alone and write past its element. At a constant offset the bytes it reaches are compared with the runs of indices
+/// that the banks keep, so an access within a block of a block partitioning, or within a row of a matrix partitioned
+/// by rows, is kept. At an offset known only at run time, through a phi for example, it may not be wider than an
+/// element of the innermost dimension that is split. The error is at the source line of the access.
 bool checkAccessWidths(const DataLayout& DL, Function& F, ArrPartCtx& arrPartCtx)
 {
    bool wide = false;
@@ -928,28 +1009,71 @@ bool checkAccessWidths(const DataLayout& DL, Function& F, ArrPartCtx& arrPartCtx
          {
             continue;
          }
-         Value* base = getUnderlyingObjectCompat(pointer, DL);
-         if(!isPartitionedMemory(base, arrPartCtx, F))
-         {
-            continue;
-         }
-         const uint64_t unit = bankUnitSize(DL, base, F, arrPartCtx);
          const uint64_t size = DL.getTypeStoreSize(accessed);
-         if(unit == 0 || size <= unit)
+         for(const Value* object : underlyingObjects(pointer, DL))
          {
-            continue;
+            BankLayout layout;
+            if(!isPartitionedMemory(object, arrPartCtx, F) || !bankLayout(DL, object, F, arrPartCtx, layout))
+            {
+               continue;
+            }
+            // The size of an element along each dimension.
+            std::vector<uint64_t> element(layout.dims.size(), layout.leaf);
+            for(size_t d = layout.dims.size() - 1; d > 0; --d)
+            {
+               element[d - 1] = element[d] * layout.dims[d];
+            }
+            int64_t offset = 0;
+            const bool known = constantOffsetFrom(object, pointer, DL, offset);
+            const uint64_t total = element.front() * layout.dims.front();
+            // Out of the object: undefined behavior, which bambu assumes absent.
+            if(known && (offset < 0 || static_cast<uint64_t>(offset) + size > total))
+            {
+               continue;
+            }
+            bool reachesTwo = false;
+            uint64_t widest = 0;
+            for(size_t d = 0; d < layout.dims.size() && !reachesTwo; ++d)
+            {
+               if(layout.runs[d] >= layout.dims[d])
+               {
+                  continue;
+               }
+               widest = element[d];
+               if(known)
+               {
+                  // The first and the last byte must be in the same row of the dimension, and in the same run of
+                  // indices that one bank keeps.
+                  const uint64_t row = layout.dims[d] * element[d];
+                  const uint64_t run = layout.runs[d] * element[d];
+                  const uint64_t first = static_cast<uint64_t>(offset);
+                  const uint64_t last = first + size - 1;
+                  reachesTwo = first / row != last / row || (first % row) / run != (last % row) / run;
+               }
+               else
+               {
+                  reachesTwo = size > element[d];
+               }
+            }
+            if(!reachesTwo)
+            {
+               continue;
+            }
+            const std::string name = transform_remarks::objectName(*object);
+            const std::string what =
+                known ?
+                    "an access of " + std::to_string(size) + " bytes at byte " + std::to_string(offset) + " of " +
+                        name + " reaches more than one of its banks" :
+                    "an access of " + std::to_string(size) + " bytes to " + name + ", at an offset known at run time " +
+                        "and wider than its elements of " + std::to_string(widest) +
+                        " bytes along a partitioned dimension, can reach more than one of its banks";
+            F.getContext().diagnose(DiagnosticInfoUnsupported(
+                F, "Unsupported use of an array-partitioned object: " + what, I.getDebugLoc()));
+            // opt exits on the error; clang goes on after it and fails at the end, but the partitioning cannot run.
+            arrPartCtx.rejected = true;
+            wide = true;
+            break;
          }
-         const std::string name =
-             base->hasName() ? "partitioned object '" + base->getName().str() + "'" : "a partitioned object";
-         F.getContext().diagnose(DiagnosticInfoUnsupported(
-             F,
-             "Unsupported use of an array-partitioned object: an access of " + std::to_string(size) +
-                 " bytes covers more than one element, of " + std::to_string(unit) + " bytes, of " + name +
-                 ", whose elements are in different banks",
-             I.getDebugLoc()));
-         // opt exits on the error; clang goes on after it and fails at the end, but the partitioning cannot run.
-         arrPartCtx.rejected = true;
-         wide = true;
       }
    }
    return wide;

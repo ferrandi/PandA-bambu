@@ -387,7 +387,7 @@ entry:
 ; A load of two elements at once through a GEP chained on a byte offset would read two banks: still rejected, as an
 ; access wider than an element.
 ; PASSES: customSROA
-; EXPECT-ERROR: an access of 8 bytes covers more than one element, of 4 bytes
+; EXPECT-ERROR: an access of 8 bytes to local 'buf', at an offset known at run time and wider than its elements of 4 bytes
 target datalayout = "e-m:e-p:32:32-p270:32:32-p271:32:32-p272:64:64-i128:128-f64:32:64-f80:32-n8:16:32-S128"
 target triple = "i386-pc-linux-gnu"
 
@@ -619,7 +619,7 @@ entry:
 ; A load of two elements at once through a byte offset would read two banks: it is still rejected, as an access
 ; wider than an element.
 ; PASSES: customSROA
-; EXPECT-ERROR: an access of 8 bytes covers more than one element, of 4 bytes
+; EXPECT-ERROR: an access of 8 bytes at byte 8 of local 'buf' reaches more than one of its banks
 target datalayout = "e-m:e-p:32:32-p270:32:32-p271:32:32-p272:64:64-i128:128-f64:32:64-f80:32-n8:16:32-S128"
 target triple = "i386-pc-linux-gnu"
 

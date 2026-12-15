@@ -152,7 +152,7 @@ entry:
 ; the parameter has 32 bytes for 8 elements. Taking it for one would write both words into a_1: the access, wider
 ; than an element, is reported. byte_offset_argument checks that a[2] alone selects a_2.
 ; PASSES: customSROA
-; EXPECT-ERROR: an access of 8 bytes covers more than one element, of 4 bytes
+; EXPECT-ERROR: an access of 8 bytes at byte 8 of parameter 'a' reaches more than one of its banks
 target datalayout = "e-m:e-p:32:32-p270:32:32-p271:32:32-p272:64:64-i128:128-f64:32:64-f80:32-n8:16:32-S128"
 target triple = "i386-pc-linux-gnu"
 
