@@ -103,10 +103,13 @@
 #include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/Analysis/CallGraph.h"
+#include "llvm/IR/DiagnosticInfo.h"
 #include "llvm/IR/Function.h"
 #include "llvm/IR/IRBuilder.h"
 #include "llvm/IR/Instructions.h"
 #include "llvm/IR/Verifier.h"
+#include "llvm/Support/Signals.h"
+#include <cstdlib>
 #include <limits>
 #include <llvm/Analysis/AssumptionCache.h>
 #include <llvm/Analysis/LoopInfo.h>
@@ -892,14 +895,55 @@ namespace
 
    /// Single diagnostic site for everything the rewriting cannot express, replacing the ten
    /// scattered REPORT_WITH_PRINT calls the per-shape handlers used to carry.
+   ///
+   /// It is an error on the source line of the access, not a crash: the code is to change. opt exits on it. clang goes
+   /// on after an error, which the partitioning cannot, and inside its in-process compiler a fatal error or an exit
+   /// through LLVM prints a crash report: the plugin exits itself, once the files to remove on an interrupt are gone.
    void reportUnsupportedAccess(Value* base, User* offender, const char* what)
    {
-      llvm::errs() << "[CSROA] " << what << "\n[CSROA]   partitioned object: ";
-      base->print(llvm::errs());
-      llvm::errs() << "\n[CSROA]   offending user: ";
-      offender->print(llvm::errs());
-      llvm::errs() << "\n";
-      REPORT_FATAL_ERROR_WITH_REPORT("Unsupported use of an array-partitioned object");
+      LLVM_DEBUG({
+         dbgs() << "[CSROA] " << what << "\n[CSROA]   partitioned object: ";
+         base->print(dbgs());
+         dbgs() << "\n[CSROA]   offending user: ";
+         offender->print(dbgs());
+         dbgs() << "\n";
+      });
+      // The access, or the first instruction using the constant expression that makes it.
+      const Instruction* at = dyn_cast<Instruction>(offender);
+      for(auto* user : offender->users())
+      {
+         if(at != nullptr)
+         {
+            break;
+         }
+         at = dyn_cast<Instruction>(user);
+      }
+      const Function* F = at != nullptr ? at->getFunction() : nullptr;
+      if(F == nullptr)
+      {
+         if(const auto* arg = dyn_cast<Argument>(base))
+         {
+            F = arg->getParent();
+         }
+         else if(const auto* inst = dyn_cast<Instruction>(base))
+         {
+            F = inst->getFunction();
+         }
+      }
+      const std::string message = std::string("Unsupported use of an array-partitioned object: ") + what;
+      LLVMContext& context = base->getContext();
+      if(F != nullptr)
+      {
+         context.diagnose(DiagnosticInfoUnsupported(*F, message, at != nullptr ? at->getDebugLoc() : DebugLoc()));
+      }
+      else
+      {
+         context.emitError(message);
+      }
+      llvm::errs().flush();
+      llvm::outs().flush();
+      llvm::sys::RunInterruptHandlers();
+      std::_Exit(1);
    }
 
    /// The source element type of the GEP addressing a bank. An argument points at an array
