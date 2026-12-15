@@ -109,6 +109,7 @@
 #include "llvm/IR/Instructions.h"
 #include "llvm/IR/Verifier.h"
 #include "llvm/Support/Signals.h"
+#include <cstdio>
 #include <cstdlib>
 #include <limits>
 #include <llvm/Analysis/AssumptionCache.h>
@@ -899,6 +900,7 @@ namespace
    /// It is an error on the source line of the access, not a crash: the code is to change. opt exits on it. clang goes
    /// on after an error, which the partitioning cannot, and inside its in-process compiler a fatal error or an exit
    /// through LLVM prints a crash report: the plugin exits itself, once the files to remove on an interrupt are gone.
+   /// clang then does not print its count of errors.
    void reportUnsupportedAccess(Value* base, User* offender, const char* what)
    {
       LLVM_DEBUG({
@@ -908,15 +910,11 @@ namespace
          offender->print(dbgs());
          dbgs() << "\n";
       });
-      // The access, or the first instruction using the constant expression that makes it.
+      // The access, or the first instruction using the constant expression that makes it, through nested ones.
       const Instruction* at = dyn_cast<Instruction>(offender);
-      for(auto* user : offender->users())
+      if(at == nullptr)
       {
-         if(at != nullptr)
-         {
-            break;
-         }
-         at = dyn_cast<Instruction>(user);
+         at = transform_remarks::firstInstruction(*offender);
       }
       const Function* F = at != nullptr ? at->getFunction() : nullptr;
       if(F == nullptr)
@@ -930,8 +928,14 @@ namespace
             F = inst->getFunction();
          }
       }
-      const std::string message = std::string("Unsupported use of an array-partitioned object: ") + what;
+      const std::string message = std::string("Unsupported use of an array-partitioned object: ") + what + " (" +
+                                  transform_remarks::objectName(*base) + ")";
       LLVMContext& context = base->getContext();
+      // opt exits inside diagnose: the files to remove on an interrupt, its output among them, go first.
+      llvm::errs().flush();
+      llvm::outs().flush();
+      std::fflush(nullptr);
+      llvm::sys::RunInterruptHandlers();
       if(F != nullptr)
       {
          context.diagnose(DiagnosticInfoUnsupported(*F, message, at != nullptr ? at->getDebugLoc() : DebugLoc()));
@@ -942,7 +946,7 @@ namespace
       }
       llvm::errs().flush();
       llvm::outs().flush();
-      llvm::sys::RunInterruptHandlers();
+      std::fflush(nullptr);
       std::_Exit(1);
    }
 
