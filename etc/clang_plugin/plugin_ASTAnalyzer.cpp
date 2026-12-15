@@ -2795,6 +2795,12 @@ class AssignedVarCollector : public RecursiveASTVisitor<AssignedVarCollector>
 /// walk from an index of the first field, so the warning is given on the source. It is given only for a record of
 /// more than one member (fields and bases) whose first leaf member is an array, the shape such a split can cut: a
 /// record that starts with a scalar, or a union, is not split that way.
+///
+/// The converted pointer is followed from the conversion, explicit or, in C, implicit from a void pointer
+/// (int *p = (void *)&s), to the walk, either where the conversion is or through a local variable that keeps it,
+/// and into the functions it is passed to, whose parameter is checked the same way. Where it cannot be followed, the
+/// pointer stored in a global, a member or an aggregate, returned, or passed to a function without a body, the warning
+/// is given there.
 class RecordWalkChecker : public RecursiveASTVisitor<RecordWalkChecker>
 {
    ASTContext& _ctx;
@@ -2809,6 +2815,21 @@ class RecordWalkChecker : public RecursiveASTVisitor<RecordWalkChecker>
    {
       const auto T = E->IgnoreParens()->getType();
       return T->isPointerType() ? T->getPointeeType() : QualType();
+   }
+
+   /// E without its parentheses and the implicit read of a variable or change of qualifiers: the same pointer.
+   static const Expr* samePointer(const Expr* E)
+   {
+      for(;;)
+      {
+         E = E->IgnoreParens();
+         const auto ICE = dyn_cast<ImplicitCastExpr>(E);
+         if(!ICE || (ICE->getCastKind() != CK_LValueToRValue && ICE->getCastKind() != CK_NoOp))
+         {
+            return E;
+         }
+         E = ICE->getSubExpr();
+      }
    }
 
    /// True when the first leaf member of RD, its first base or field, down through records, is an array: a pointer
@@ -2853,31 +2874,48 @@ class RecordWalkChecker : public RecursiveASTVisitor<RecordWalkChecker>
       return n;
    }
 
-   /// E when it converts a pointer to a record of more than one member, that starts with an array, into a pointer to
-   /// a type larger than a byte.
-   const ExplicitCastExpr* recordCast(const Expr* E) const
+   /// True when T is a pointer through which an index moves by more than a byte, and not over whole records.
+   bool walksWords(QualType T) const
    {
-      const auto CE = dyn_cast<ExplicitCastExpr>(E->IgnoreParens());
-      if(!CE || !CE->getType()->isPointerType())
+      if(!T->isPointerType())
       {
-         return nullptr;
+         return false;
       }
-      const auto element = CE->getType()->getPointeeType();
+      const auto element = T->getPointeeType();
       // A cast to another record type, a base to derived cast in particular, still moves over whole objects: an
       // index of static_cast<D *>(b) steps over Ds, as on an array of them.
-      if(element->isDependentType() || element->isVoidType() || element->isFunctionType() ||
-         element->isIncompleteType() || element->isRecordType() || _ctx.getTypeSizeInChars(element).isOne())
+      return !(element->isDependentType() || element->isVoidType() || element->isFunctionType() ||
+               element->isIncompleteType() || element->isRecordType() || _ctx.getTypeSizeInChars(element).isOne());
+   }
+
+   /// E when it converts a pointer to a record of more than one member, that starts with an array, into a pointer to
+   /// a type larger than a byte: an explicit cast or, in C, the implicit conversion of a void pointer, through which
+   /// (void *)&s is converted too. record is set to the record type.
+   const CastExpr* recordCast(const Expr* E, QualType& record) const
+   {
+      const auto CE = dyn_cast<CastExpr>(E->IgnoreParens());
+      if(!CE || (isa<ImplicitCastExpr>(CE) && CE->getCastKind() != CK_BitCast) || !walksWords(CE->getType()))
       {
          return nullptr;
       }
-      const auto from = pointee(CE->getSubExpr());
+      // The pointer converted, through the conversions to a void pointer.
+      const Expr* converted = CE->getSubExpr()->IgnoreParens();
+      while(const auto inner = dyn_cast<CastExpr>(converted))
+      {
+         if(!inner->getType()->isVoidPointerType())
+         {
+            break;
+         }
+         converted = inner->getSubExpr()->IgnoreParens();
+      }
+      const auto from = pointee(converted);
       if(from.isNull() || from->isDependentType())
       {
          return nullptr;
       }
       // A cast that only adds or drops qualifiers, (const struct S *)a, still points to records: an index moves over
       // whole records, as on the original pointer.
-      if(_ctx.hasSameUnqualifiedType(element, from))
+      if(_ctx.hasSameUnqualifiedType(CE->getType()->getPointeeType(), from))
       {
          return nullptr;
       }
@@ -2887,24 +2925,42 @@ class RecordWalkChecker : public RecursiveASTVisitor<RecordWalkChecker>
       {
          return nullptr;
       }
+      record = from;
       return CE;
    }
 
-   /// The cast a pointer comes from: the expression itself, or the initializer of the local variable it names.
-   const ExplicitCastExpr* walkOrigin(const Expr* E) const
+   /// The local variable E names, when it keeps the pointer it is initialized with.
+   const VarDecl* keptLocal(const Expr* E) const
    {
-      E = E->IgnoreParenImpCasts();
-      if(const auto CE = recordCast(E))
+      const auto DRE = dyn_cast<DeclRefExpr>(samePointer(E));
+      const auto VD = DRE ? dyn_cast<VarDecl>(DRE->getDecl()) : nullptr;
+      return VD && VD->hasLocalStorage() && !isa<ParmVarDecl>(VD) && VD->getInit() && !_assigned.count(VD) ? VD :
+                                                                                                             nullptr;
+   }
+
+   /// The conversion a pointer comes from: the expression itself, or the initializer of the local variable it names.
+   const CastExpr* walkOrigin(const Expr* E, QualType& record) const
+   {
+      E = samePointer(E);
+      if(const auto CE = recordCast(E, record))
       {
          return CE;
       }
-      const auto DRE = dyn_cast<DeclRefExpr>(E);
-      const auto VD = DRE ? dyn_cast<VarDecl>(DRE->getDecl()) : nullptr;
-      if(VD && VD->hasLocalStorage() && VD->getInit() && !_assigned.count(VD))
+      const auto VD = keptLocal(E);
+      return VD ? recordCast(samePointer(VD->getInit()), record) : nullptr;
+   }
+
+   /// True when E is the parameter P, or a local variable that keeps it.
+   bool isParam(const Expr* E, const ParmVarDecl* P) const
+   {
+      const auto DRE = dyn_cast<DeclRefExpr>(samePointer(E));
+      if(DRE && DRE->getDecl() == P)
       {
-         return recordCast(VD->getInit()->IgnoreParenImpCasts());
+         return true;
       }
-      return nullptr;
+      const auto VD = keptLocal(E);
+      const auto init = VD ? dyn_cast<DeclRefExpr>(samePointer(VD->getInit())) : nullptr;
+      return init && init->getDecl() == P;
    }
 
    static bool isZero(const Expr* E)
@@ -2913,19 +2969,114 @@ class RecordWalkChecker : public RecursiveASTVisitor<RecordWalkChecker>
       return IL && IL->getValue() == 0;
    }
 
-   void warn(const Expr* use, const ExplicitCastExpr* CE)
+   /// How a function uses a parameter: Unknown for a function without a body, which could walk it.
+   enum class WalkKind
+   {
+      None,
+      Walked,
+      Unknown
+   };
+
+   /// Finds a walk through parameter P of a function: an index, an offset or an increment, in the body or in a function
+   /// P is passed to, down to a few calls.
+   class ParamWalkFinder : public RecursiveASTVisitor<ParamWalkFinder>
+   {
+      const RecordWalkChecker& _checker;
+      const ParmVarDecl* _param;
+      std::set<const FunctionDecl*>& _visited;
+      const unsigned _depth;
+
+    public:
+      bool found = false;
+
+      ParamWalkFinder(const RecordWalkChecker& checker, const ParmVarDecl* param,
+                      std::set<const FunctionDecl*>& visited, unsigned depth)
+          : _checker(checker), _param(param), _visited(visited), _depth(depth)
+      {
+      }
+
+      bool VisitArraySubscriptExpr(ArraySubscriptExpr* E)
+      {
+         found |= _checker.isParam(E->getBase(), _param) && !isZero(E->getIdx());
+         return !found;
+      }
+
+      bool VisitBinaryOperator(clang::BinaryOperator* E)
+      {
+         const auto op = E->getOpcode();
+         if(op == BO_Add || op == BO_Sub || op == BO_AddAssign || op == BO_SubAssign)
+         {
+            const auto lhs_pointer = E->getLHS()->getType()->isPointerType();
+            const auto pointer = lhs_pointer ? E->getLHS() : E->getRHS();
+            const auto offset = lhs_pointer ? E->getRHS() : E->getLHS();
+            found |= pointer->getType()->isPointerType() && offset->getType()->isIntegralOrUnscopedEnumerationType() &&
+                     _checker.isParam(pointer, _param) && !isZero(offset);
+         }
+         return !found;
+      }
+
+      bool VisitUnaryOperator(clang::UnaryOperator* E)
+      {
+         found |= E->isIncrementDecrementOp() && _checker.isParam(E->getSubExpr(), _param);
+         return !found;
+      }
+
+      bool VisitCallExpr(CallExpr* E)
+      {
+         // The arguments of an operator call start with the object of a member operator: not its parameters.
+         const auto callee = isa<CXXOperatorCallExpr>(E) ? nullptr : E->getDirectCallee();
+         for(unsigned i = 0; !found && callee && i < E->getNumArgs() && i < callee->getNumParams(); ++i)
+         {
+            if(_checker.isParam(E->getArg(i), _param))
+            {
+               found |= _checker.walksParam(callee, i, _visited, _depth + 1) != WalkKind::None;
+            }
+         }
+         return !found;
+      }
+   };
+
+   /// Whether parameter i of F is walked.
+   WalkKind walksParam(const FunctionDecl* F, unsigned i, std::set<const FunctionDecl*>& visited, unsigned depth) const
+   {
+      const FunctionDecl* def = nullptr;
+      if(!F->hasBody(def) || def == nullptr)
+      {
+         return walksWords(F->getParamDecl(i)->getType()) ? WalkKind::Unknown : WalkKind::None;
+      }
+      if(depth > 8 || !visited.insert(def).second || i >= def->getNumParams() || _assigned.count(def->getParamDecl(i)))
+      {
+         return WalkKind::None;
+      }
+      ParamWalkFinder finder(*this, def->getParamDecl(i), visited, depth);
+      finder.TraverseStmt(def->getBody());
+      return finder.found ? WalkKind::Walked : WalkKind::None;
+   }
+
+   void warn(const Expr* use, const CastExpr* CE, QualType record, const std::string& how)
    {
       const auto loc = use->getExprLoc();
       if(_ctx.getSourceManager().isInSystemHeader(loc) || !_reported.insert(loc.getRawEncoding()).second)
       {
          return;
       }
-      const auto record = pointee(CE->getSubExpr());
       Report(_D, loc, DiagnosticsEngine::Warning,
-             "pointer arithmetic on '" + record.getAsString() + "' through '" + CE->getType().getAsString() +
-                 "' is undefined behavior past its first member: bambu assumes it does not happen, and its "
-                 "optimizations of static objects may change the result");
+             "pointer arithmetic on '" + record.getAsString() + "' through '" + CE->getType().getAsString() + "'" +
+                 how +
+                 " is undefined behavior past its first member: bambu assumes it does not happen, and its "
+                 "optimizations of static objects may change the result (bambu --extra-cc-options=\"-mllvm "
+                 "-panda-static-field-split=0\" keeps static records whole)");
       Report(_D, CE->getExprLoc(), DiagnosticsEngine::Note, "pointer converted here");
+   }
+
+   /// Warns where a converted pointer goes where it is no longer followed.
+   void escapes(const Expr* E, const std::string& where)
+   {
+      QualType record;
+      if(const auto CE = walkOrigin(E, record))
+      {
+         warn(E, CE, record, ", " + where + " where bambu does not follow it,");
+      }
    }
 
  public:
@@ -2941,10 +3092,11 @@ class RecordWalkChecker : public RecursiveASTVisitor<RecordWalkChecker>
 
    bool VisitArraySubscriptExpr(ArraySubscriptExpr* E)
    {
-      const auto CE = walkOrigin(E->getBase());
+      QualType record;
+      const auto CE = walkOrigin(E->getBase(), record);
       if(CE && !isZero(E->getIdx()))
       {
-         warn(E, CE);
+         warn(E, CE, record, "");
       }
       return true;
    }
@@ -2952,6 +3104,19 @@ class RecordWalkChecker : public RecursiveASTVisitor<RecordWalkChecker>
    bool VisitBinaryOperator(clang::BinaryOperator* E)
    {
       const auto op = E->getOpcode();
+      if(op == BO_Assign)
+      {
+         // Stored in a global, a member or through a pointer: not followed. A local variable is followed while
+         // it keeps its initializer only, but a pointer it is assigned later is not its initializer: not warned.
+         const auto lhs = samePointer(E->getLHS());
+         const auto DRE = dyn_cast<DeclRefExpr>(lhs);
+         const auto VD = DRE ? dyn_cast<VarDecl>(DRE->getDecl()) : nullptr;
+         if(!VD || VD->hasGlobalStorage())
+         {
+            escapes(E->getRHS(), "stored");
+         }
+         return true;
+      }
       if(op != BO_Add && op != BO_Sub && op != BO_AddAssign && op != BO_SubAssign)
       {
          return true;
@@ -2964,20 +3129,89 @@ class RecordWalkChecker : public RecursiveASTVisitor<RecordWalkChecker>
       {
          return true;
       }
-      const auto CE = walkOrigin(pointer);
+      QualType record;
+      const auto CE = walkOrigin(pointer, record);
       if(CE && !isZero(offset))
       {
-         warn(E, CE);
+         warn(E, CE, record, "");
       }
       return true;
    }
 
    bool VisitUnaryOperator(clang::UnaryOperator* E)
    {
-      const auto CE = E->isIncrementDecrementOp() ? walkOrigin(E->getSubExpr()) : nullptr;
+      QualType record;
+      const auto CE = E->isIncrementDecrementOp() ? walkOrigin(E->getSubExpr(), record) : nullptr;
       if(CE)
       {
-         warn(E, CE);
+         warn(E, CE, record, "");
+      }
+      return true;
+   }
+
+   bool VisitCallExpr(CallExpr* E)
+   {
+      // The arguments of an operator call start with the object of a member operator: not its parameters.
+      const auto callee = isa<CXXOperatorCallExpr>(E) ? nullptr : E->getDirectCallee();
+      for(unsigned i = 0; callee && i < E->getNumArgs() && i < callee->getNumParams(); ++i)
+      {
+         QualType record;
+         const auto CE = walkOrigin(E->getArg(i), record);
+         if(!CE)
+         {
+            continue;
+         }
+         std::set<const FunctionDecl*> visited;
+         const auto walk = walksParam(callee, i, visited, 0);
+         if(walk != WalkKind::None)
+         {
+            warn(E->getArg(i), CE, record,
+                 walk == WalkKind::Walked ?
+                     " in '" + callee->getNameAsString() + "'" :
+                     ", passed to '" + callee->getNameAsString() + "' where bambu does not follow it,");
+         }
+      }
+      return true;
+   }
+
+   bool VisitVarDecl(VarDecl* VD)
+   {
+      if(VD->hasGlobalStorage() && VD->getInit())
+      {
+         escapes(VD->getInit(), "stored");
+      }
+      return true;
+   }
+
+   bool VisitInitListExpr(InitListExpr* E)
+   {
+      for(const auto init : E->inits())
+      {
+         if(init)
+         {
+            escapes(init, "stored");
+         }
+      }
+      return true;
+   }
+
+   bool VisitCXXConstructorDecl(CXXConstructorDecl* CD)
+   {
+      for(const auto init : CD->inits())
+      {
+         if(init->isMemberInitializer() && init->getInit())
+         {
+            escapes(init->getInit(), "stored");
+         }
+      }
+      return true;
+   }
+
+   bool VisitReturnStmt(ReturnStmt* S)
+   {
+      if(S->getRetValue())
+      {
+         escapes(S->getRetValue(), "returned");
       }
       return true;
    }

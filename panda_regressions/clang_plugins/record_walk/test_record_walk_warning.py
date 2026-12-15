@@ -11,6 +11,11 @@ a record that starts with a scalar, a union, a pointer assigned after its initia
 record type (a base to derived cast) and the difference of two pointers are not reported, since
 the split cannot cut them or the pointer may not be the converted one. A template instantiated with several types
 is reported once.
+
+The converted pointer is followed through the implicit conversion of a void pointer in C (int *p = (void *)&s) and
+into the functions it is passed to, down through the calls they make: a function that walks its parameter is reported
+at the call, one that only reads its first element is not. Where the pointer is no longer followed, the warning is
+given there: passed to a function without a body, stored in a global, a member or an aggregate, or returned.
 """
 import argparse
 import os
@@ -117,6 +122,56 @@ long legit_distance(struct S* x)
 {
    return ((int(*)[4])x) - &x->a;
 }
+int from_void(unsigned i)
+{
+   int* p = (void*)&s;
+   return p[i]; /* WARN */
+}
+static int helper(const int* p, unsigned i)
+{
+   return p[i];
+}
+static int helper_nested(const int* p, unsigned i)
+{
+   return helper(p, i);
+}
+static int helper_first(const int* p)
+{
+   return p[0];
+}
+int external(const int* p, unsigned i);
+int through_helper(unsigned i)
+{
+   return helper((const int*)&s, i); /* WARN */
+}
+int through_nested(unsigned i)
+{
+   const int* p = (const int*)&s;
+   return helper_nested(p, i); /* WARN */
+}
+int legit_helper_first(void)
+{
+   return helper_first((const int*)&s);
+}
+int through_external(unsigned i)
+{
+   return external((const int*)&s, i); /* WARN */
+}
+static int* kept;
+void keep(void)
+{
+   kept = (int*)&s; /* WARN */
+}
+int later(unsigned i)
+{
+   return kept[i];
+}
+struct Holder { int* p; };
+static struct Holder holder = { (int*)&s }; /* WARN */
+int* give(void)
+{
+   return (int*)&s; /* WARN */
+}
 '''
 
 CXX_SOURCE = r'''
@@ -174,6 +229,22 @@ int legit(unsigned i)
 int legit_const(S* a, unsigned i)
 {
    return static_cast<const S*>(a)[i].n + const_cast<S*>(static_cast<const S*>(a))[1].n;
+}
+int through_void(unsigned i)
+{
+   const int* q = static_cast<const int*>(static_cast<const void*>(&s));
+   return q[i]; // WARN
+}
+struct Keeper
+{
+   const int* p;
+   Keeper() : p(reinterpret_cast<const int*>(&s)) // WARN
+   {
+   }
+};
+int kept(unsigned i)
+{
+   return Keeper().p[i];
 }
 '''
 
