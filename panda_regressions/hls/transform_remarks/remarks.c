@@ -46,7 +46,8 @@ int top(int x, const int a[8], const float c[32], float y)
    s.a += x;
    s.b ^= x;
    t = s;
-   /* A partitioned array indexed at run time by a loop counter: array-partition, any bank, unroll the loop. */
+   /* A partitioned array indexed at run time by a loop counter: array-partition, any bank, unroll the loop; the
+      index (i + x) & 7 keeps x once unrolled, and gets no advice. */
    int buf[8];
 #pragma HLS array_partition variable=buf complete
    for(int i = 0; i < 8; i++)

@@ -26,8 +26,8 @@ EXPECTED_V4 = [
     "remark: function-pipeline: this loop keeps its own unroll request (a factor of 2), while the pipelining of "
     "'pipelined' unrolls all its other loops fully; the function keeps a loop",
     "remark: array-partition: in function 'top': the index of an access to a local object of type [8 x i32] can "
-    "select any of its 8 banks at run time, so the access is built for all of them; the index follows a value carried "
-    "around a loop",
+    "select any of its 8 banks at run time, so the access is built for all of them; the index depends only on loop "
+    "counters and constants: unrolling those loops fully may make it a constant",
     "remark: static-field-split: in function 'top': static 's' is not split into one object per field: a record in "
     "it is read or written as a whole",
     "remark: static-field-split: in function 'top': static 't' is not split into one object per field: a record in "
@@ -36,6 +36,11 @@ EXPECTED_V4 = [
     "it is accessed at an offset",
     "not considered for loop pipelining: it contains other loops",
     "not pipelined: its minimum initiation interval minII=",
+]
+# Ends of lines that -v4 must print, once each: buf[(i + x) & 7] keeps x once unrolled, and gets no advice.
+EXPECTED_V4_ENDS = [
+    "remark: array-partition: in function 'top': the index of an access to a local object of type [8 x i32] can "
+    "select any of its 8 banks at run time, so the access is built for all of them",
 ]
 WARNING_MARKER = 'warning: "transform-remarks-test: compiler output marker"'
 
@@ -94,6 +99,10 @@ def main():
             count = sum(1 for line in v4 if text in line)
             if count != 1:
                 failures.append("-v4: {} lines with: {}".format(count, text))
+        for text in EXPECTED_V4_ENDS:
+            count = sum(1 for line in v4 if line.rstrip().endswith(text))
+            if count != 1:
+                failures.append("-v4: {} lines ending with: {}".format(count, text))
         repeated = [line for line, n in collections.Counter(l for l in v4 if "remark:" in l).items() if n > 1]
         if repeated:
             failures.append("-v4: remarks printed more than once:\n" + "\n".join(repeated))
