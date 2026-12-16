@@ -1136,6 +1136,12 @@ namespace
          {
             return false;
          }
+         // A call that accesses the source may not reach the destination too: once merged, the two would be one
+         // object, e.g. f(S_out, dst_in) would become f(dst, dst).
+         if(isa<CallBase>(access) && isModOrRefSet(AA.getModRefInfo(access, dstLoc)))
+         {
+            return false;
+         }
          // Nothing may access the destination between the access, which will use it, and the copy.
          if(mayAccessBetween(access, copyStart, dstLoc, false, AA, ignored))
          {
