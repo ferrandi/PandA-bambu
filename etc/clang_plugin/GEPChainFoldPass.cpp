@@ -500,6 +500,43 @@ unsigned retypeUses(const DataLayout& DL, GEPOperator* gep, const ObjectShape& s
    return moved;
 }
 
+/// The loads and stores whose address is ptr, directly or through phis and selects of it, as p = c ? &a[1] : &a[4].
+/// Its other users are left out.
+SmallVector<Instruction*, 8> accessesThrough(Value* ptr)
+{
+   SmallVector<Instruction*, 8> accesses;
+   SmallPtrSet<Value*, 8> seen;
+   SmallVector<Value*, 8> work{ptr};
+   seen.insert(ptr);
+   while(!work.empty())
+   {
+      Value* v = work.pop_back_val();
+      for(Use& U : v->uses())
+      {
+         User* user = U.getUser();
+         if(isa<LoadInst>(user) || (isa<StoreInst>(user) && U.getOperandNo() == StoreInst::getPointerOperandIndex()))
+         {
+            accesses.push_back(cast<Instruction>(user));
+         }
+         else if((isa<PHINode>(user) || (isa<SelectInst>(user) && U.getOperandNo() != 0)) && seen.insert(user).second)
+         {
+            work.push_back(user);
+         }
+      }
+   }
+   return accesses;
+}
+
+/// The type of the value a load or a store accesses.
+Type* accessedType(const Instruction* access)
+{
+   if(auto* S = dyn_cast<StoreInst>(access))
+   {
+      return S->getValueOperand()->getType();
+   }
+   return access->getType();
+}
+
 /// The type of a partitioned argument as a whole, from the dimensions of its pragma and the type of its elements,
 /// which its pointer does not carry. The element type is the first, in this order, of: the type the GEPs on it step
 /// through, the element type of the object each caller passes, the type its accesses load and store. It must have
@@ -527,30 +564,31 @@ ArrayType* argumentObjectType(const DataLayout& DL, Argument* arg, const std::ve
          disagree = true;
       }
    };
-   auto noteUse = [&](User* user, Value* ptr) {
-      if(auto* L = dyn_cast<LoadInst>(user))
+   // The accesses through a phi or a select count as well, as *p = x after p = c ? &a[1] : &a[4].
+   auto noteAccesses = [&](Value* ptr) {
+      for(Instruction* access : accessesThrough(ptr))
       {
-         note(fromAccesses, accessesDisagree, L->getType());
+         note(fromAccesses, accessesDisagree, accessedType(access));
       }
-      else if(auto* S = dyn_cast<StoreInst>(user); S != nullptr && S->getPointerOperand() == ptr)
-      {
-         note(fromAccesses, accessesDisagree, S->getValueOperand()->getType());
-      }
-      else if(auto* G = dyn_cast<GetElementPtrInst>(user);
-              G != nullptr && G->getPointerOperand() == ptr && !G->getSourceElementType()->isIntegerTy(8))
+   };
+   auto noteGep = [&](User* user, Value* ptr) {
+      if(auto* G = dyn_cast<GetElementPtrInst>(user);
+         G != nullptr && G->getPointerOperand() == ptr && !G->getSourceElementType()->isIntegerTy(8))
       {
          note(fromGeps, gepsDisagree, getArrayBaseType(G->getSourceElementType()));
       }
    };
+   noteAccesses(arg);
    for(User* user : arg->users())
    {
-      noteUse(user, arg);
+      noteGep(user, arg);
       auto* G = dyn_cast<GetElementPtrInst>(user);
       if(G != nullptr && G->getPointerOperand() == arg && G->getSourceElementType()->isIntegerTy(8))
       {
+         noteAccesses(G);
          for(User* gepUser : G->users())
          {
-            noteUse(gepUser, G);
+            noteGep(gepUser, G);
          }
       }
    }
@@ -691,15 +729,10 @@ void checkArgumentGEP(GetElementPtrInst* gep, const std::optional<ObjectShape>& 
    }
    else if(src->isIntegerTy(8))
    {
-      // The element type is not known: a byte offset is safe only into an array of bytes.
-      wrong = llvm::any_of(gep->users(), [](User* user) {
-         if(auto* L = dyn_cast<LoadInst>(user))
-         {
-            return !L->getType()->isIntegerTy(8);
-         }
-         auto* S = dyn_cast<StoreInst>(user);
-         return S != nullptr && !S->getValueOperand()->getType()->isIntegerTy(8);
-      });
+      // The element type is not known: a byte offset is safe only into an array of bytes. The accesses through a phi
+      // or a select of the GEP count as well.
+      wrong = llvm::any_of(accessesThrough(gep),
+                           [](const Instruction* access) { return !accessedType(access)->isIntegerTy(8); });
    }
    if(wrong)
    {
@@ -714,12 +747,20 @@ void checkArgumentGEP(GetElementPtrInst* gep, const std::optional<ObjectShape>& 
       });
       auto* arg = cast<Argument>(gep->getPointerOperand());
       const std::string name = arg->hasName() ? "'" + arg->getName().str() + "'" : std::to_string(arg->getArgNo() + 1);
+      // A constant offset outside the object, as a[9] on int a[8], which LLVM 19 turns into a byte offset: no bank
+      // holds it, and CSROA says so in the same words when the GEP reaches it.
+      const DataLayout& DL = gep->getModule()->getDataLayout();
+      APInt offset(DL.getIndexTypeSizeInBits(gep->getType()), 0);
+      const bool outside = shape && gep->accumulateConstantOffset(DL, offset) &&
+                           (offset.isNegative() ||
+                            offset.getZExtValue() >= DL.getTypeAllocSize(shape->objTy).getFixedValue());
+      const std::string what =
+          outside ? "a constant index of an access to a partitioned object is out of its bounds (parameter " + name +
+                        ")" :
+                    "GEP does not address an element of a partitioned argument (parameter " + name +
+                        "), so the bank it reaches cannot be selected";
       gep->getContext().diagnose(DiagnosticInfoUnsupported(
-          *gep->getFunction(),
-          "Unsupported use of an array-partitioned object: GEP does not address an element of a partitioned "
-          "argument (parameter " +
-              name + "), so the bank it reaches cannot be selected",
-          gep->getDebugLoc()));
+          *gep->getFunction(), "Unsupported use of an array-partitioned object: " + what, gep->getDebugLoc()));
       // opt exits on the error; clang goes on after it and fails at the end, but the partitioning cannot run.
       arrPartCtx.rejected = true;
    }

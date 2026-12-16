@@ -165,3 +165,88 @@ entry:
   store i64 123456789012, ptr %b8, align 4
   ret void
 }
+
+; CASE: byte_offset_argument_phi
+; p = k ? &a[1] : &a[4]; *p = 7: the byte offsets reach the store through a phi, which tells their element type as a
+; store on them does. Each becomes a GEP of a_1 and a_4 in its own block, not a GEP of the banks 4 and 16 that are not
+; there.
+; PASSES: customSROA
+; EXPECT-BLOCK: one getelementptr i32, ptr %1,
+; EXPECT-BLOCK: two getelementptr i32, ptr %4,
+; EXPECT: store i32 7, ptr
+; EXPECT-NOT: getelementptr i8
+target datalayout = "e-m:e-p:32:32-p270:32:32-p271:32:32-p272:64:64-i128:128-f64:32:64-f80:32-n8:16:32-S128"
+target triple = "i386-pc-linux-gnu"
+
+declare void @__bambu_csroa_partition__(ptr, i32, i32, i32)
+declare void @g(i32)
+
+define void @top(ptr %a, i32 %x, i32 %y, i32 %k) {
+entry:
+  call void @__bambu_csroa_partition__(ptr %a, i32 0, i32 0, i32 1)
+  %t = icmp ne i32 %k, 0
+  br i1 %t, label %one, label %two
+one:
+  %b4 = getelementptr inbounds i8, ptr %a, i32 4
+  call void @g(i32 1)
+  br label %join
+two:
+  %b16 = getelementptr inbounds i8, ptr %a, i32 16
+  call void @g(i32 2)
+  br label %join
+join:
+  %p = phi ptr [ %b4, %one ], [ %b16, %two ]
+  store i32 7, ptr %p, align 4
+  ret void
+}
+
+; CASE: byte_offset_argument_phi_unknown_element
+; The same phi, stored to as an int and loaded from as a short: the element type is not known, and the offsets cannot
+; be read as elements of bytes. Reported, as when the accesses are on the GEPs themselves.
+; PASSES: customSROA
+; EXPECT-ERROR: GEP does not address an element of a partitioned argument
+target datalayout = "e-m:e-p:32:32-p270:32:32-p271:32:32-p272:64:64-i128:128-f64:32:64-f80:32-n8:16:32-S128"
+target triple = "i386-pc-linux-gnu"
+
+declare void @__bambu_csroa_partition__(ptr, i32, i32, i32)
+declare void @g(i32)
+
+define i16 @top(ptr %a, i32 %x, i32 %y, i32 %k) {
+entry:
+  call void @__bambu_csroa_partition__(ptr %a, i32 0, i32 0, i32 1)
+  %t = icmp ne i32 %k, 0
+  br i1 %t, label %one, label %two
+one:
+  %b4 = getelementptr inbounds i8, ptr %a, i32 4
+  call void @g(i32 1)
+  br label %join
+two:
+  %b16 = getelementptr inbounds i8, ptr %a, i32 16
+  call void @g(i32 2)
+  br label %join
+join:
+  %p = phi ptr [ %b4, %one ], [ %b16, %two ]
+  %v = load i16, ptr %p, align 2
+  store i32 7, ptr %p, align 4
+  ret i16 %v
+}
+
+; CASE: byte_offset_argument_out_of_bounds
+; a[9] on int a[8]: no bank holds it. Reported, not a crash in the lookup of bank 9: by CSROA, or by GEPChainFold when
+; LLVM 19 has made it the byte offset 36.
+; PASSES: customSROA
+; EXPECT-ERROR: a constant index of an access to a partitioned object is out of its bounds
+target datalayout = "e-m:e-p:32:32-p270:32:32-p271:32:32-p272:64:64-i128:128-f64:32:64-f80:32-n8:16:32-S128"
+target triple = "i386-pc-linux-gnu"
+
+declare void @__bambu_csroa_partition__(ptr, i32, i32, i32)
+
+define void @top(ptr %a, i32 %x, i32 %y, i32 %k) {
+entry:
+  call void @__bambu_csroa_partition__(ptr %a, i32 0, i32 0, i32 1)
+  %b1 = getelementptr inbounds i32, ptr %a, i32 1
+  store i32 %y, ptr %b1, align 4
+  %b9 = getelementptr inbounds i32, ptr %a, i32 9
+  store i32 %x, ptr %b9, align 4
+  ret void
+}

@@ -1434,6 +1434,12 @@ namespace
       if(allConstantIndices(indices))
       {
          singleBank = constantBankOf(indices, partInfo);
+         // An index past its dimension may select a bank that is not there: an error, not a crash in its lookup.
+         if(partInfo.partitionMap.find(*singleBank) == partInfo.partitionMap.end())
+         {
+            reportUnsupportedAccess(rootGep->getPointerOperand(), rootGep,
+                                    "a constant index of an access to a partitioned object is out of its bounds");
+         }
       }
       else
       {
@@ -2341,6 +2347,12 @@ namespace
          }
       }
 
+      User* operandUser = chain.links.empty() ? static_cast<User*>(chain.rootGep) : chain.links.back();
+      if(singleBank && operandUser != nullptr && partInfo.partitionMap.find(*singleBank) == partInfo.partitionMap.end())
+      {
+         reportUnsupportedAccess(chain.base, operandUser,
+                                 "a constant index of an access to a partitioned object is out of its bounds");
+      }
       if(singleBank)
       {
          std::vector<Value*> indicesBank = computeIndexCellInMemory(b, indices, partInfo, partTy);

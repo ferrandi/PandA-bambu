@@ -41,3 +41,4 @@ csroa_pointer_loop.cpp --benchmark-name=csroa_pointer_loop --top-fname=top --gen
 csroa_global_select.cpp --benchmark-name=csroa_global_select --top-fname=top --generate-tb=BENCHMARKS_ROOT/csroa_global_select_tb.cpp
 csroa_global_row_table.cpp --benchmark-name=csroa_global_row_table --top-fname=top --generate-tb=BENCHMARKS_ROOT/csroa_global_row_table_tb.cpp
 csroa_struct_elements.cpp --benchmark-name=csroa_struct_elements --top-fname=top --generate-tb=BENCHMARKS_ROOT/csroa_struct_elements_tb.cpp
+csroa_argument_phi_select.cpp --benchmark-name=csroa_argument_phi_select --top-fname=top --generate-tb=BENCHMARKS_ROOT/csroa_argument_phi_select_tb.cpp
