@@ -250,3 +250,21 @@ entry:
   store i32 %x, ptr %b9, align 4
   ret void
 }
+
+; CASE: byte_offset_argument_byte_of_element
+; ((char*)a)[4], the low byte of a[1], is the only access: the element type is not known from it, but architecture.xml
+; gives 4-byte elements, so the byte offset 4 is not a[4]. Reported, instead of reading a_4.
+; PASSES: customSROA
+; EXPECT-ERROR: GEP does not address an element of a partitioned argument
+target datalayout = "e-m:e-p:32:32-p270:32:32-p271:32:32-p272:64:64-i128:128-f64:32:64-f80:32-n8:16:32-S128"
+target triple = "i386-pc-linux-gnu"
+
+declare void @__bambu_csroa_partition__(ptr, i32, i32, i32)
+
+define i8 @top(ptr %a, i32 %x, i32 %y, i32 %k) {
+entry:
+  call void @__bambu_csroa_partition__(ptr %a, i32 0, i32 0, i32 1)
+  %b4 = getelementptr inbounds i8, ptr %a, i32 4
+  %v = load i8, ptr %b4, align 1
+  ret i8 %v
+}

@@ -729,10 +729,13 @@ void checkArgumentGEP(GetElementPtrInst* gep, const std::optional<ObjectShape>& 
    }
    else if(src->isIntegerTy(8))
    {
-      // The element type is not known: a byte offset is safe only into an array of bytes. The accesses through a phi
-      // or a select of the GEP count as well.
-      wrong = llvm::any_of(accessesThrough(gep),
-                           [](const Instruction* access) { return !accessedType(access)->isIntegerTy(8); });
+      // The element type is not known: a byte offset is safe only into an array of bytes. That is not one when its
+      // elements are wider in architecture.xml, even if bytes are accessed: ((char*)a)[4] is a byte of a[1], which
+      // CSROA would take for a[4]. The accesses through a phi or a select of the GEP count as well.
+      const uint64_t elemSize = getParamElemSizeInBytes(arrPartCtx, cast<Argument>(gep->getPointerOperand()));
+      wrong = elemSize > 1 || llvm::any_of(accessesThrough(gep), [](const Instruction* access) {
+                 return !accessedType(access)->isIntegerTy(8);
+              });
    }
    if(wrong)
    {
