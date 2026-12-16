@@ -588,14 +588,25 @@ foreach(_ver RANGE 13 30)
 endforeach()
 
 # CopyLoopForwardingPass and ImplicitCopyLoopMarkPass on small IR cases, with the runner of the DFConstArgPass cases
-# (PASSES directive in each case). The cases use opaque pointers: LLVM >= 16.
+# (PASSES directive in each case). The *_typed.ll cases use typed pointers, as bambu asks of clang up to 16 (LLVM 13
+# to 16 read them, LLVM 16 with -opaque-pointers=0 as bambu runs it); the others use opaque pointers (LLVM >= 16).
 file(GLOB _copy_loop_cases CONFIGURE_DEPENDS "${CMAKE_SOURCE_DIR}/etc/clang_plugin/test_CopyLoopForwarding/*.ll")
-foreach(_ver RANGE 16 30)
+foreach(_ver RANGE 13 30)
    if(BUILD_TESTING AND TARGET clang_plugin_${_ver}_opt_customsroa AND PANDA_CLANG${_ver}_LLVMOPT)
       foreach(_case IN LISTS _copy_loop_cases)
          get_filename_component(_case_name "${_case}" NAME_WE)
+         set(_opt_args "")
+         if(_case_name MATCHES "_typed$")
+            if(_ver GREATER 16)
+               continue()
+            elseif(_ver EQUAL 16)
+               set(_opt_args "-opaque-pointers=0")
+            endif()
+         elseif(_ver LESS 16)
+            continue()
+         endif()
          add_test(NAME copy_loop_${_case_name}_clang${_ver}
-            COMMAND "${CMAKE_COMMAND}" "-DOPT=${PANDA_CLANG${_ver}_LLVMOPT}"
+            COMMAND "${CMAKE_COMMAND}" "-DOPT=${PANDA_CLANG${_ver}_LLVMOPT}" "-DOPT_ARGS=${_opt_args}"
                     "-DPLUGIN=$<TARGET_FILE:clang_plugin_${_ver}_opt_customsroa>" "-DCASE=${_case}"
                     "-DWORK=${CMAKE_BINARY_DIR}/copy_loop_tests/clang${_ver}/${_case_name}"
                     -P "${CMAKE_SOURCE_DIR}/etc/clang_plugin/test_DFConstArgPass/run_case.cmake")

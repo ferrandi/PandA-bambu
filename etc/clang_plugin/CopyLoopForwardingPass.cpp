@@ -722,13 +722,15 @@ namespace
    Value* createOffsetPointer(Value* base, int64_t offset, Type* type, Instruction* point)
    {
       IRBuilder<> builder(point);
+      if(!offset)
+      {
+         // With typed pointers, no cast at all when the types match.
+         return builder.CreatePointerCast(base, type);
+      }
       auto& ctx = point->getContext();
       const auto addressSpace = base->getType()->getPointerAddressSpace();
       Value* ptr = builder.CreatePointerCast(base, bytePointerType(ctx, addressSpace));
-      if(offset)
-      {
-         ptr = builder.CreateGEP(Type::getInt8Ty(ctx), ptr, builder.getInt64(static_cast<uint64_t>(offset)));
-      }
+      ptr = builder.CreateGEP(Type::getInt8Ty(ctx), ptr, builder.getInt64(static_cast<uint64_t>(offset)));
       return builder.CreatePointerCast(ptr, type);
    }
 
