@@ -15,9 +15,10 @@ is reported once.
 The converted pointer is followed through the implicit conversion of a void pointer in C (int *p = (void *)&s) and
 into the functions it is passed to, down through the calls they make: a function that walks its parameter is reported
 at the call, one that only reads its first element is not. Where the pointer is no longer followed, the warning is
-given there: passed to a function without a body or through a function pointer, stored in a global, a member or an
-aggregate, or returned, also by a function it is passed to. A member operator and a constructor are followed as
-functions are. A variadic argument (printf("%p", p)) is not reported.
+given there: passed to a function without a body or through a function pointer, stored in a global, a member, an
+aggregate or through a reference, or returned, also by a function it is passed to. A member operator and a
+constructor are followed as functions are. A variadic argument (printf("%p", p)) is not reported, nor a call in a
+template that depends on its arguments, whose instantiations are followed instead.
 
 Each warning is checked by kind: WARN for a walk where the pointer is converted, WARN-CALL for a walk in a function it
 is passed to ("in 'f'"), WARN-ESCAPE for a pointer that goes where it is not followed.
@@ -304,6 +305,40 @@ int through_constructor()
 int through_operator(unsigned i)
 {
    return Walker(&s.n)(reinterpret_cast<const int*>(&s), i); // WARN-CALL
+}
+static int nowalk(const int* p, int)
+{
+   return p[0];
+}
+static int nowalk(const int* p, long)
+{
+   return p[0];
+}
+template <class T>
+int dependent(T t)
+{
+   return nowalk(reinterpret_cast<const int*>(&s), t);
+}
+int legit_dependent_call()
+{
+   return dependent<int>(1) + dependent<long>(2);
+}
+static void out(const int* p, const int*& o)
+{
+   o = p;
+}
+int through_reference_parameter(unsigned i)
+{
+   const int* q = nullptr;
+   out(reinterpret_cast<const int*>(&s), q); // WARN-ESCAPE
+   return q[i];
+}
+int through_reference(unsigned i)
+{
+   const int* q = nullptr;
+   const int*& r = q;
+   r = reinterpret_cast<const int*>(&s); // WARN-ESCAPE
+   return q[i];
 }
 '''
 

@@ -2997,12 +2997,13 @@ class RecordWalkChecker : public RecursiveASTVisitor<RecordWalkChecker>
       return static_cast<int>(i);
    }
 
-   /// True when an assignment to E stores to memory that is not followed: anything but a local variable.
+   /// True when an assignment to E stores to memory that is not followed: anything but a local variable. A reference,
+   /// as a parameter const int*& o or a local const int*& r = q, stores to the variable it refers to.
    static bool storesAway(const Expr* E)
    {
       const auto DRE = dyn_cast<DeclRefExpr>(samePointer(E));
       const auto VD = DRE ? dyn_cast<VarDecl>(DRE->getDecl()) : nullptr;
-      return !VD || VD->hasGlobalStorage();
+      return !VD || VD->hasGlobalStorage() || VD->getType()->isReferenceType();
    }
 
    /// Finds what a function does with parameter P: an index, an offset or an increment (a walk), or a use that lets it
@@ -3085,6 +3086,11 @@ class RecordWalkChecker : public RecursiveASTVisitor<RecordWalkChecker>
 
       bool VisitCallExpr(CallExpr* E)
       {
+         // A call of a template that depends on its arguments has no callee yet: its instantiations are visited.
+         if(E->isInstantiationDependent())
+         {
+            return !done();
+         }
          const auto callee = E->getDirectCallee();
          for(unsigned i = 0; !done() && i < E->getNumArgs(); ++i)
          {
@@ -3311,7 +3317,12 @@ class RecordWalkChecker : public RecursiveASTVisitor<RecordWalkChecker>
 
    bool VisitCallExpr(CallExpr* E)
    {
-      checkArguments(E, E->getDirectCallee(), E->getArgs(), E->getNumArgs());
+      // In a template, a call that depends on its arguments has no callee yet, as if through a function pointer: its
+      // instantiations, which have one, are visited instead.
+      if(!E->isInstantiationDependent())
+      {
+         checkArguments(E, E->getDirectCallee(), E->getArgs(), E->getNumArgs());
+      }
       return true;
    }
 
