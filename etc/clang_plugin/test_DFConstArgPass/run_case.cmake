@@ -1,8 +1,9 @@
-# Runs DFConstArgPass alone on one IR case and checks the result.
+# Runs one pass of the customSROA plugin (DFConstArgPass by default) on one IR case and checks the result.
 #
 #   cmake -DOPT=<opt> -DPLUGIN=<opt_plugin_customSROA.so> -DCASE=<dir>/<name>.ll -DWORK=<dir> -P run_case.cmake
 #
-# <name>.xml is copied to WORK/architecture.xml before the run. Directives, as comments in <name>.ll:
+# <name>.xml, when it exists, is copied to WORK/architecture.xml before the run. Directives, as comments in <name>.ll:
+#   ; PASSES: <opt pipeline>   default: dfConstArg,verify
 #   ; ARGS: <extra opt arguments>
 #   ; EXPECT: <text>          the output IR contains <text>
 #   ; EXPECT-NOT: <text>      the output IR does not contain <text>
@@ -22,12 +23,15 @@ get_filename_component(_dir "${CASE}" DIRECTORY)
 get_filename_component(_name "${CASE}" NAME_WE)
 file(REMOVE_RECURSE "${WORK}")
 file(MAKE_DIRECTORY "${WORK}")
-configure_file("${_dir}/${_name}.xml" "${WORK}/architecture.xml" COPYONLY)
+if(EXISTS "${_dir}/${_name}.xml")
+   configure_file("${_dir}/${_name}.xml" "${WORK}/architecture.xml" COPYONLY)
+endif()
 
 # The directives start with ';', the CMake list separator: replace it before splitting the lines.
 file(READ "${CASE}" _content)
 string(REPLACE ";" "@SEMI@" _content "${_content}")
 string(REGEX MATCHALL "@SEMI@ [A-Z-]+: [^\n]*" _lines "${_content}")
+set(_passes "dfConstArg,verify")
 set(_args "")
 set(_expect "")
 set(_expect_not "")
@@ -38,7 +42,9 @@ foreach(_line IN LISTS _lines)
    string(REGEX MATCH "^@SEMI@ ([A-Z-]+): (.*)$" _ "${_line}")
    set(_key "${CMAKE_MATCH_1}")
    set(_value "${CMAKE_MATCH_2}")
-   if(_key STREQUAL "ARGS")
+   if(_key STREQUAL "PASSES")
+      set(_passes "${_value}")
+   elseif(_key STREQUAL "ARGS")
       separate_arguments(_value UNIX_COMMAND "${_value}")
       list(APPEND _args ${_value})
    elseif(_key STREQUAL "EXPECT")
@@ -60,7 +66,7 @@ set(_out "${WORK}/${_name}.out.ll")
 # A fatal error of opt-13 prints a stack trace: do not spend seconds symbolizing it.
 set(ENV{LLVM_DISABLE_SYMBOLIZATION} 1)
 execute_process(
-   COMMAND "${OPT}" "-load=${PLUGIN}" "-load-pass-plugin=${PLUGIN}" "-passes=dfConstArg,verify"
+   COMMAND "${OPT}" "-load=${PLUGIN}" "-load-pass-plugin=${PLUGIN}" "-passes=${_passes}"
            "-panda-outputdir-csroa=${WORK}" "-panda-TFN-csroa=top" ${_args} -S -o "${_out}" "${CASE}"
    RESULT_VARIABLE _rc
    OUTPUT_VARIABLE _stdout
@@ -88,7 +94,10 @@ else()
       list(APPEND _failures "the verifier rejects the output: ${_verr}")
    endif()
    file(READ "${_out}" _ir)
-   file(READ "${WORK}/architecture.xml" _xml)
+   set(_xml "")
+   if(EXISTS "${WORK}/architecture.xml")
+      file(READ "${WORK}/architecture.xml" _xml)
+   endif()
    foreach(_text IN LISTS _expect)
       string(FIND "${_ir}" "${_text}" _pos)
       if(_pos EQUAL -1)

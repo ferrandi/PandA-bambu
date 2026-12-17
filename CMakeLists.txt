@@ -587,6 +587,24 @@ foreach(_ver RANGE 13 30)
    endif()
 endforeach()
 
+# CopyLoopForwardingPass and ImplicitCopyLoopMarkPass on small IR cases, with the runner of the DFConstArgPass cases
+# (PASSES directive in each case). The cases use opaque pointers: LLVM >= 16.
+file(GLOB _copy_loop_cases CONFIGURE_DEPENDS "${CMAKE_SOURCE_DIR}/etc/clang_plugin/test_CopyLoopForwarding/*.ll")
+foreach(_ver RANGE 16 30)
+   if(BUILD_TESTING AND TARGET clang_plugin_${_ver}_opt_customsroa AND PANDA_CLANG${_ver}_LLVMOPT)
+      foreach(_case IN LISTS _copy_loop_cases)
+         get_filename_component(_case_name "${_case}" NAME_WE)
+         add_test(NAME copy_loop_${_case_name}_clang${_ver}
+            COMMAND "${CMAKE_COMMAND}" "-DOPT=${PANDA_CLANG${_ver}_LLVMOPT}"
+                    "-DPLUGIN=$<TARGET_FILE:clang_plugin_${_ver}_opt_customsroa>" "-DCASE=${_case}"
+                    "-DWORK=${CMAKE_BINARY_DIR}/copy_loop_tests/clang${_ver}/${_case_name}"
+                    -P "${CMAKE_SOURCE_DIR}/etc/clang_plugin/test_DFConstArgPass/run_case.cmake")
+         set_tests_properties(copy_loop_${_case_name}_clang${_ver} PROPERTIES
+            LABELS "frontend;copy_loop;clang-${_ver}" TIMEOUT 60)
+      endforeach()
+   endif()
+endforeach()
+
 if(BUILD_TESTING AND TARGET clang_plugin_16_opt_openmp AND PANDA_CLANG16_EXE AND PANDA_CLANG16_CLANGPP
    AND PANDA_CLANG16_LLVMLINK AND PANDA_CLANG16_LLVMOPT)
    add_test(NAME openmp_reduction_16
