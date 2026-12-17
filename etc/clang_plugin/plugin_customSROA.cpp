@@ -55,6 +55,7 @@
 // #undef NDEBUG
 #include "ArrPart.hpp"
 #include "CopyLoopForwardingPass.hpp"
+#include "StaticFieldSplitPass.hpp"
 #include "StaticStatePromotionPass.hpp"
 #include "DFConstArgPass.hpp"
 #include "ScalarizeArrayOfFifo.hpp"
@@ -4125,6 +4126,13 @@ llvm::PassPluginLibraryInfo getCustomSROAInfo()
                  MPM.addPass(llvm::createModuleToFunctionPassAdaptor(llvm::PromotePass()));
                  MPM.addPass(llvm::VerifierPass());
 
+                 // An internal global of structs is one memory whatever field an access reaches: the head index of
+                 // a circular buffer shares the memory, and the ports, of its data. Give each field its own global,
+                 // and each element of a scalar field accessed with constant indices its own scalar, so that the
+                 // promotion below can carry such a field in a register.
+                 MPM.addPass(llvm::StaticFieldSplitPass());
+                 MPM.addPass(llvm::VerifierPass());
+
                  // The statics of the inlined kernels are a memory recurrence across the iterations of the loop that
                  // now holds them: the position counters of a line buffer, and the banks of its window once CSROA
                  // has partitioned it. Carry them in registers across the innermost loops: here the kernel loops
@@ -4156,6 +4164,12 @@ llvm::PassPluginLibraryInfo getCustomSROAInfo()
                  if(Name == "scalarizeSingletonBanks")
                  {
                     MPM.addPass(llvm::ScalarizeSingletonBanksPass());
+                    return true;
+                 }
+                 // Alone, for the IR cases in panda_regressions/clang_plugins/field_split.
+                 if(Name == "staticFieldSplit")
+                 {
+                    MPM.addPass(llvm::StaticFieldSplitPass());
                     return true;
                  }
                  // DFConstArgPass alone, for the IR cases in panda_regressions/clang_plugins/dfconstarg.
