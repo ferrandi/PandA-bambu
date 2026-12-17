@@ -28,6 +28,8 @@
 #include "StaticFieldSplitPass.hpp"
 
 #if LLVM_VERSION_MAJOR >= 13
+#include "TransformRemarks.hpp"
+
 #include "llvm/ADT/APInt.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/Analysis/ValueTracking.h"
@@ -171,6 +173,43 @@ namespace
       return false;
    }
 
+   /// True when T holds a type clang names union.*, for the remarks.
+   bool containsNamedUnion(Type* T)
+   {
+      if(const auto ST = dyn_cast<StructType>(T))
+      {
+         return (ST->hasName() && ST->getName().substr(0, 6) == "union.") ||
+                std::any_of(ST->element_begin(), ST->element_end(), [](Type* E) { return containsNamedUnion(E); });
+      }
+      if(const auto AT = dyn_cast<ArrayType>(T))
+      {
+         return containsNamedUnion(AT->getElementType());
+      }
+      return false;
+   }
+
+   bool containsStruct(Type* T);
+
+   /// Why containsUnion holds for T, for the remarks: a union, or a literal struct type, which clang gives to an
+   /// initialized union and to an aggregate initialized in parts; empty for a literal struct of arrays and scalars
+   /// only, an array whose initializer ends in zeros (static const char t[64] = {8, 7}), which has no field to split.
+   std::string unionReason(Type* T, const char* what)
+   {
+      if(containsNamedUnion(T))
+      {
+         return std::string(what) + " a union, whose members overlap: the same bytes may be reached as another member, "
+                                    "which a split by field would separate";
+      }
+      const auto ST = dyn_cast<StructType>(T);
+      if(ST && ST->isLiteral() &&
+         std::none_of(ST->element_begin(), ST->element_end(), [](Type* E) { return containsStruct(E); }))
+      {
+         return "";
+      }
+      return std::string(what) + " a literal struct type, as clang gives to an initialized union or to an aggregate "
+                                 "initialized in parts: the type does not tell the fields of the source apart";
+   }
+
    bool containsStruct(Type* T)
    {
       if(T->isStructTy())
@@ -240,6 +279,19 @@ namespace
       std::set<Slot> whole;
       /// The GEP and cast instructions derived from the global, parents first.
       std::vector<Instruction*> chain;
+      /// Why a use cannot be mapped, for the remarks: the first reason, and the user it is about.
+      std::string why;
+      const User* why_user = nullptr;
+
+      bool fail(const Twine& reason, const User* user)
+      {
+         if(why.empty())
+         {
+            why = reason.str();
+            why_user = user;
+         }
+         return false;
+      }
 
       GlobalUses(const DataLayout& _DL, Type* _root, IntegerType* _index_type)
           : DL(_DL), root(_root), index_type(_index_type)
@@ -494,8 +546,23 @@ namespace
       /// object at P: the i8 GEPs of LLVM 19 are byte offsets, whatever object their source type happens to match. A
       /// GEP with variable indices is followed through its typed indices from the object of its source type; its
       /// first index may move the pointer over the elements of the array that holds that object, within the array.
-      bool applyGEP(const GEPOperator& GEP, Position& P) const
+      bool applyGEP(const GEPOperator& GEP, Position& P, std::string& reason) const
       {
+         static const char* byte_walk =
+             "a variable index walks an array of bytes that is not the whole object, and a pointer to bytes may walk "
+             "all the bytes of the object, the other fields included; bound the index (a mask or a comparison)";
+         // The index of a field array, or the index of the whole global in a GEP that is not inbounds.
+         const auto leaves = [](const Position& Q) -> const char* {
+            return Q.size() > 1 ?
+                       "an index of an array field is not known to stay in that array: LLVM IR, unlike C and C++, "
+                       "allows it to reach the other fields; bound the index (a mask or a comparison) or compile the "
+                       "C/C++ source" :
+                       "an index of the object, in an address computation that is not inbounds, is not known to stay "
+                       "in it: its offset may wrap around the address space, differently once the object is split; "
+                       "bound the index (a mask or a comparison) or compile the C/C++ source";
+         };
+         static const char* back_to_field = "a variable index of an array field may be negative and reach back "
+                                            "into an earlier field (pointer arithmetic from the end of a field)";
          if(GEP.getNumIndices() == 0)
          {
             return true;
@@ -505,6 +572,11 @@ namespace
          // An access through a union type: the object is also seen as another member, which the split ignores.
          if(containsUnion(SE))
          {
+            reason = unionReason(SE, "it is accessed through");
+            if(reason.empty())
+            {
+               reason = "it is accessed through a literal struct type, which does not tell its fields apart";
+            }
             return false;
          }
          APInt offset(DL.getIndexTypeSizeInBits(GEP.getType()), 0);
@@ -521,6 +593,7 @@ namespace
          Position Q = P;
          if(!descendTo(Q, SE))
          {
+            reason = "an address computation over an object of another type: its fields cannot be told apart";
             return false;
          }
          auto it = GEP.idx_begin();
@@ -530,15 +603,41 @@ namespace
             // generic address arithmetic, not an index into an array of bytes. From a position reached through a
             // byte offset, a step back may be meant for the element before it (one past the end of s.a is the start
             // of s.b): only an index known not to be negative is unambiguous there.
-            if(Q.empty() || Q.back().isStruct() || Q.back().element() != SE || (!first && SE->isIntegerTy(8)) ||
-               (Q.back().boundary && !nonNegative(*it)))
+            if(Q.empty() || Q.back().isStruct() || Q.back().element() != SE)
             {
+               reason = Q.empty() ? "pointer arithmetic moves its address beyond the whole object" :
+                                    "pointer arithmetic moves a pointer to a field beyond that field";
+               return false;
+            }
+            if(!first && SE->isIntegerTy(8))
+            {
+               reason = "a variable byte offset is added to its address";
+               return false;
+            }
+            if(Q.back().boundary && !nonNegative(*it))
+            {
+               reason = back_to_field;
                return false;
             }
             Q.back().addends.push_back(*it);
-            if(!Q.back().inRange() || !indexStaysInArray(Q) || indexMayLeaveArray(Q, GEP.isInBounds()) ||
-               byteWalkMayLeaveArray(Q, typed))
+            if(!Q.back().inRange())
             {
+               reason = "a constant index is outside its array";
+               return false;
+            }
+            if(!indexStaysInArray(Q))
+            {
+               reason = back_to_field;
+               return false;
+            }
+            if(indexMayLeaveArray(Q, GEP.isInBounds()))
+            {
+               reason = leaves(Q);
+               return false;
+            }
+            if(byteWalkMayLeaveArray(Q, typed))
+            {
+               reason = byte_walk;
                return false;
             }
          }
@@ -550,6 +649,7 @@ namespace
                const auto CI = dyn_cast<ConstantInt>(*it);
                if(!CI)
                {
+                  reason = "a field is selected at run time";
                   return false;
                }
                Q.push_back(Step{ST, {CI}, !Q.empty() && Q.back().boundary && CI->isZero()});
@@ -559,15 +659,31 @@ namespace
             {
                const auto zero = isa<ConstantInt>(*it) && cast<ConstantInt>(*it)->isZero();
                Q.push_back(Step{AT, {*it}, !Q.empty() && Q.back().boundary && zero});
-               if(!Q.back().inRange() || !indexStaysInArray(Q) || indexMayLeaveArray(Q, GEP.isInBounds()) ||
-                  byteWalkMayLeaveArray(Q, typed))
+               if(!Q.back().inRange())
                {
+                  reason = "a constant index is outside its array";
+                  return false;
+               }
+               if(!indexStaysInArray(Q))
+               {
+                  reason = back_to_field;
+                  return false;
+               }
+               if(indexMayLeaveArray(Q, GEP.isInBounds()))
+               {
+                  reason = leaves(Q);
+                  return false;
+               }
+               if(byteWalkMayLeaveArray(Q, typed))
+               {
+                  reason = byte_walk;
                   return false;
                }
                cur = AT->getElementType();
             }
             else
             {
+               reason = "an address computation indexes into a scalar";
                return false;
             }
          }
@@ -596,25 +712,41 @@ namespace
             const auto user = U.getUser();
             if(const auto LI = dyn_cast<LoadInst>(user))
             {
-               if(!LI->isSimple() || !addAccess(*LI, LI->getType(), P, inbounds))
+               if(!LI->isSimple())
                {
-                  return false;
+                  return fail("it has a volatile or atomic access", LI);
+               }
+               if(!addAccess(*LI, LI->getType(), P, inbounds))
+               {
+                  return fail(mismatch(P, LI->getType()), LI);
                }
             }
             else if(const auto SI = dyn_cast<StoreInst>(user))
             {
-               if(!SI->isSimple() || U.getOperandNo() != SI->getPointerOperandIndex() ||
-                  !addAccess(*SI, SI->getValueOperand()->getType(), P, inbounds))
+               if(U.getOperandNo() != SI->getPointerOperandIndex())
                {
-                  return false;
+                  return fail(transform_remarks::describeEscape(*SI, &V), SI);
+               }
+               if(!SI->isSimple())
+               {
+                  return fail("it has a volatile or atomic access", SI);
+               }
+               if(!addAccess(*SI, SI->getValueOperand()->getType(), P, inbounds))
+               {
+                  return fail(mismatch(P, SI->getValueOperand()->getType()), SI);
                }
             }
             else if(const auto GEP = dyn_cast<GEPOperator>(user))
             {
                Position Q = P;
-               if(GEP->getPointerOperand() != &V || !applyGEP(*GEP, Q))
+               if(GEP->getPointerOperand() != &V)
                {
-                  return false;
+                  return fail(transform_remarks::describeEscape(*user, &V), user);
+               }
+               std::string reason;
+               if(!applyGEP(*GEP, Q, reason))
+               {
+                  return fail(reason, user);
                }
                if(const auto I = dyn_cast<Instruction>(user))
                {
@@ -634,7 +766,20 @@ namespace
                if(!user->getType()->isPointerTy() || (pointee && !descendTo(Q, pointee)) ||
                   (!pointee && pointeeType(V.getType())))
                {
-                  return false;
+                  // With typed pointers the copy of a whole record goes through a cast to i8*.
+                  for(const auto cast_user : user->users())
+                  {
+                     if(transform_remarks::isWholeCopy(*cast_user))
+                     {
+                        return fail(transform_remarks::describeEscape(*cast_user, user), user);
+                     }
+                  }
+                  // A cast to an integer as wide as the record at that position: a copy of the whole record.
+                  if(pointee && coversWholeRecord(P, pointee))
+                  {
+                     return fail(whole_record, user);
+                  }
+                  return fail("its address is converted to a pointer to an object of another type", user);
                }
                if(const auto I = dyn_cast<Instruction>(user))
                {
@@ -647,10 +792,56 @@ namespace
             }
             else
             {
-               return false;
+               return fail(transform_remarks::describeEscape(*user, &V), user);
             }
          }
          return true;
+      }
+
+      static constexpr const char* whole_record =
+          "a record in it is read or written as a whole (an assignment of the whole struct, which LLVM turns into "
+          "one access as wide as the record), so its fields cannot be separated";
+
+      /// True when an access of type T at P covers exactly a record there, or one of the records that start there.
+      bool coversWholeRecord(const Position& P, Type* T) const
+      {
+         if(!T->isSized())
+         {
+            return false;
+         }
+         const auto bytes = static_cast<uint64_t>(DL.getTypeStoreSize(T));
+         for(auto cur = typeAt(root, P, P.size());;)
+         {
+            if(const auto ST = dyn_cast<StructType>(cur); ST && !ST->isOpaque() && ST->getNumElements() != 0)
+            {
+               if(static_cast<uint64_t>(DL.getTypeStoreSize(ST)) == bytes)
+               {
+                  return true;
+               }
+               cur = ST->getElementType(0);
+            }
+            else if(const auto AT = dyn_cast<ArrayType>(cur); AT && AT->getNumElements() != 0)
+            {
+               cur = AT->getElementType();
+            }
+            else
+            {
+               return false;
+            }
+         }
+      }
+
+      std::string mismatch(const Position& P, Type* T) const
+      {
+         if(coversWholeRecord(P, T))
+         {
+            return whole_record;
+         }
+         std::string type;
+         raw_string_ostream os(type);
+         T->print(os);
+         return "an access as " + os.str() +
+                " does not match a field at its offset (the bytes of the object are reinterpreted as another type)";
       }
 
       /// The number of steps of P up to the object it ends in once the global is split: the first position, from the
@@ -837,11 +1028,30 @@ namespace
       return name;
    }
 
-   bool candidate(const GlobalVariable& G)
+   /// The globals the pass would look at if they held no union.
+   bool candidateButUnions(const GlobalVariable& G)
    {
       return G.hasLocalLinkage() && !G.isThreadLocal() && !G.isExternallyInitialized() && !G.hasSection() &&
-             G.hasInitializer() && G.getName().substr(0, 5) != "llvm." && containsStruct(G.getValueType()) &&
-             !containsUnion(G.getValueType());
+             G.hasInitializer() && G.getName().substr(0, 5) != "llvm." && containsStruct(G.getValueType());
+   }
+
+   bool candidate(const GlobalVariable& G)
+   {
+      return candidateButUnions(G) && !containsUnion(G.getValueType());
+   }
+
+   void remarkNotSplit(const GlobalVariable& G, const std::string& why, const User* where)
+   {
+      if(!transform_remarks::enabled() || why.empty())
+      {
+         return;
+      }
+      // A use by a constant expression is located at the first instruction that uses it.
+      const auto I = where ? transform_remarks::firstInstruction(*where) : nullptr;
+      transform_remarks::emitForGlobal("static-field-split", G, I ? I->getFunction() : nullptr, I,
+                                       std::string(G.isConstant() ? "constant " : "static ") +
+                                           transform_remarks::objectName(G) +
+                                           " is not split into one object per field: " + why);
    }
 
    bool splitGlobal(GlobalVariable& G)
@@ -850,7 +1060,12 @@ namespace
       const auto& DL = M.getDataLayout();
       G.removeDeadConstantUsers();
       GlobalUses uses(DL, G.getValueType(), cast<IntegerType>(DL.getIndexType(G.getType())));
-      if(!uses.visit(G, Position(), true) || uses.accesses.empty())
+      if(!uses.visit(G, Position(), true))
+      {
+         remarkNotSplit(G, uses.why, uses.why_user);
+         return false;
+      }
+      if(uses.accesses.empty())
       {
          return false;
       }
@@ -899,6 +1114,21 @@ namespace
       // Only a split of a struct is worth it: the arrays without structs are left to the array partitioning.
       if(scalar_slot.size() < 2)
       {
+         // A single piece that still holds a record: the record is accessed as a whole somewhere.
+         if(transform_remarks::enabled())
+         {
+            for(const auto& access : uses.accesses)
+            {
+               if(containsStruct(typeAt(root, access.position, access.depth)))
+               {
+                  remarkNotSplit(G,
+                                 "a record in it is read or written as a whole (an assignment or a copy of the whole "
+                                 "struct, for example), so its fields cannot be separated",
+                                 access.I);
+                  break;
+               }
+            }
+         }
          return false;
       }
 
@@ -925,6 +1155,7 @@ namespace
          }
          if(!value || value->getType() != T)
          {
+            remarkNotSplit(G, "its initial value cannot be divided by field", nullptr);
             return false;
          }
          inits[piece] = value;
@@ -1006,6 +1237,12 @@ PreservedAnalyses StaticFieldSplitPass::run(Module& M, ModuleAnalysisManager&)
       if(candidate(G))
       {
          globals.push_back(&G);
+      }
+      else if(transform_remarks::enabled() && !G.use_empty() && candidateButUnions(G) &&
+              containsUnion(G.getValueType()))
+      {
+         // Nothing for an array with a literal type: it has no field to split.
+         remarkNotSplit(G, unionReason(G.getValueType(), "it holds"), *G.user_begin());
       }
    }
    bool changed = false;

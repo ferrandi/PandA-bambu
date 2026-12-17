@@ -331,6 +331,21 @@ static void Report(DiagnosticsEngine& D, const SourceLocation& loc, DiagnosticsE
    D.Report(loc, D.getCustomDiagID(level, "%0")).AddString(msg);
 }
 
+/// Set by -transform-remarks (bambu passes it at verbosity 4 or higher): remarks about the requests of the HLS pragmas
+/// that are accepted but cannot be honored as written.
+static bool TransformRemarks = false;
+
+/// A remark of -transform-remarks, once per location and message: the pragmas of a function template are analyzed for
+/// each instantiation.
+static void TransformRemark(DiagnosticsEngine& D, const SourceLocation& loc, StringRef msg)
+{
+   static std::set<std::pair<unsigned, std::string>> reported;
+   if(TransformRemarks && reported.emplace(loc.getRawEncoding(), msg.str()).second)
+   {
+      D.Report(loc, D.getCustomDiagID(DiagnosticsEngine::Remark, "%0")).AddString(msg);
+   }
+}
+
 static void ReportDuplicate(DiagnosticsEngine& D, const SourceLocation& loc, const SourceLocation& prev, StringRef msg)
 {
    Report(D, loc, DiagnosticsEngine::Error, "");
@@ -625,6 +640,129 @@ static bool HasUnrollHint(ArrayRef<const Attr*> attrs)
    return false;
 }
 
+/// The unroll request among the attributes of a loop that keeps it a loop: a factor or a request not to unroll.
+static const LoopHintAttr* PartialUnrollHint(ArrayRef<const Attr*> attrs)
+{
+   for(const auto* attr : attrs)
+   {
+      if(const auto* hint = dyn_cast<LoopHintAttr>(attr))
+      {
+         if(hint->getOption() == LoopHintAttr::UnrollCount ||
+            (hint->getOption() == LoopHintAttr::Unroll && hint->getState() == LoopHintAttr::Disable))
+         {
+            return hint;
+         }
+      }
+   }
+   return nullptr;
+}
+
+/// The value of E when it is an integer constant expression.
+static bool EvaluateInteger(const Expr* E, const ASTContext& ctx, int64_t& value)
+{
+   if(!E || E->isValueDependent() || E->isTypeDependent())
+   {
+      return false;
+   }
+#if PANDA_LLVM_CLANG_MAJOR >= 8
+   Expr::EvalResult result;
+   if(!E->EvaluateAsInt(result, ctx) || !result.Val.getInt().isSignedIntN(64))
+   {
+      return false;
+   }
+   value = result.Val.getInt().getExtValue();
+#else
+   llvm::APSInt result;
+   if(!E->EvaluateAsInt(result, ctx) || !result.isSignedIntN(64))
+   {
+      return false;
+   }
+   value = result.getExtValue();
+#endif
+   return true;
+}
+
+/// The trip count of a for loop of the usual form, for(i = a; i < b; i++) or i <= b, i != b, i += s with constants,
+/// or -1 when it is not known from the source.
+static int64_t ConstantTripCount(const Stmt* loop, const ASTContext& ctx)
+{
+   const auto* FS = dyn_cast<ForStmt>(loop);
+   if(!FS || !FS->getInit() || !FS->getCond() || !FS->getInc())
+   {
+      return -1;
+   }
+   const VarDecl* var = nullptr;
+   int64_t start = 0;
+   if(const auto* DS = dyn_cast<DeclStmt>(FS->getInit()))
+   {
+      var = DS->isSingleDecl() ? dyn_cast<VarDecl>(DS->getSingleDecl()) : nullptr;
+      if(!var || !EvaluateInteger(var->getInit(), ctx, start))
+      {
+         return -1;
+      }
+   }
+   else
+   {
+      const auto* BO = dyn_cast<clang::BinaryOperator>(FS->getInit());
+      const auto* DRE =
+          BO && BO->getOpcode() == BO_Assign ? dyn_cast<DeclRefExpr>(BO->getLHS()->IgnoreParenImpCasts()) : nullptr;
+      var = DRE ? dyn_cast<VarDecl>(DRE->getDecl()) : nullptr;
+      if(!var || !EvaluateInteger(BO->getRHS(), ctx, start))
+      {
+         return -1;
+      }
+   }
+   const auto isVar = [&](const Expr* E) {
+      const auto* DRE = dyn_cast<DeclRefExpr>(E->IgnoreParenImpCasts());
+      return var && DRE && DRE->getDecl() == var;
+   };
+   const auto* cond = dyn_cast<clang::BinaryOperator>(FS->getCond()->IgnoreParenImpCasts());
+   if(!cond)
+   {
+      return -1;
+   }
+   auto op = cond->getOpcode();
+   int64_t end = 0;
+   if(!(isVar(cond->getLHS()) && EvaluateInteger(cond->getRHS(), ctx, end)))
+   {
+      if(!(isVar(cond->getRHS()) && EvaluateInteger(cond->getLHS(), ctx, end)))
+      {
+         return -1;
+      }
+      // b > i is i < b.
+      op = op == BO_GT ? BO_LT : op == BO_GE ? BO_LE : op;
+   }
+   int64_t step = 0;
+   const auto* inc = FS->getInc()->IgnoreParenImpCasts();
+   const auto* UO = dyn_cast<clang::UnaryOperator>(inc);
+   const auto* CA = dyn_cast<clang::CompoundAssignOperator>(inc);
+   if(UO && UO->isIncrementOp() && isVar(UO->getSubExpr()))
+   {
+      step = 1;
+   }
+   else if(!(CA && CA->getOpcode() == BO_AddAssign && isVar(CA->getLHS()) && EvaluateInteger(CA->getRHS(), ctx, step)))
+   {
+      return -1;
+   }
+   if(step <= 0)
+   {
+      return -1;
+   }
+   if(op == BO_LT)
+   {
+      return end > start ? (end - start + step - 1) / step : 0;
+   }
+   if(op == BO_LE)
+   {
+      return end >= start ? (end - start) / step + 1 : 0;
+   }
+   if(op == BO_NE && step == 1)
+   {
+      return end >= start ? end - start : -1;
+   }
+   return -1;
+}
+
 static bool IsLoop(const Stmt* S)
 {
    return isa<ForStmt>(S) || isa<WhileStmt>(S) || isa<DoStmt>(S) || isa<CXXForRangeStmt>(S);
@@ -645,7 +783,7 @@ static LoopHintAttr* CreateFullUnrollHint(ASTContext& ctx)
 /// user's choice and is kept. The loop is wrapped in an AttributedStmt that replaces it in its parent, so CodeGen
 /// emits llvm.loop.unroll.full and the LLVM unroller replicates the loop when its trip count is a compile-time
 /// constant. Lambdas and blocks are separate functions and are not entered.
-static void RequestFullUnroll(ASTContext& ctx, Stmt*& slot)
+static void RequestFullUnroll(ASTContext& ctx, Stmt*& slot, const FunctionDecl* FD)
 {
    auto* S = slot;
    if(!S || isa<LambdaExpr>(S) || isa<BlockExpr>(S))
@@ -658,17 +796,51 @@ static void RequestFullUnroll(ASTContext& ctx, Stmt*& slot)
    {
       for(auto& child : S->children())
       {
-         RequestFullUnroll(ctx, child);
+         RequestFullUnroll(ctx, child, FD);
       }
       return;
    }
    // The nested loops first: the loop statement itself stays in place, only its parent slot changes.
    for(auto& child : loop->children())
    {
-      RequestFullUnroll(ctx, child);
+      RequestFullUnroll(ctx, child, FD);
    }
    if(AS)
    {
+      const auto* hint = PartialUnrollHint(AS->getAttrs());
+      int64_t factor = 0;
+      const auto trip = hint ? ConstantTripCount(loop, ctx) : -1;
+      // A factor at least as large as a trip count known from the source unrolls the loop fully: no remark.
+      const auto unrolled_fully = hint && hint->getOption() == LoopHintAttr::UnrollCount &&
+                                  EvaluateInteger(hint->getValue(), ctx, factor) && trip >= 0 && factor >= trip;
+      if(hint && !unrolled_fully)
+      {
+         // Before clang 11 the attributes of a pragma have no location of their own: the loop has.
+         auto loc = hint->getLocation();
+         if(loc.isInvalid())
+         {
+            loc = AS->getAttrLoc();
+         }
+         if(loc.isInvalid())
+         {
+#if PANDA_LLVM_CLANG_MAJOR >= 7
+            loc = loop->getBeginLoc();
+#else
+            loc = loop->getLocStart();
+#endif
+         }
+         const auto request = hint->getOption() != LoopHintAttr::UnrollCount ? std::string("no unrolling") :
+                              factor > 0                                     ? "a factor of " + std::to_string(factor) :
+                                                                               std::string("a factor");
+         // A loop is kept for sure only when the trip count is known and the factor does not reach it.
+         const auto keeps = hint->getOption() != LoopHintAttr::UnrollCount || (trip >= 0 && factor > 0);
+         TransformRemark(ctx.getDiagnostics(), loc,
+                         "function-pipeline: this loop keeps its own unroll request (" + request +
+                             "), while the pipelining of '" + FD->getNameAsString() +
+                             "' unrolls all its other loops fully; the function " + (keeps ? "keeps" : "may keep") +
+                             " a loop, and a function that still has a loop is not pipelined: remove the request or "
+                             "unroll it fully");
+      }
       if(!HasUnrollHint(AS->getAttrs()))
       {
          SmallVector<const Attr*, 4> attrs(AS->getAttrs().begin(), AS->getAttrs().end());
@@ -701,7 +873,7 @@ class PipelineHLSPragmaHandler : public HLSPragmaAnalyzer, public HLSPragmaParse
       }
       if(auto* body = FD->getBody())
       {
-         RequestFullUnroll(FD->getASTContext(), body);
+         RequestFullUnroll(FD->getASTContext(), body, FD);
       }
    }
 
@@ -3555,6 +3727,10 @@ namespace clang
                   begin = end + 1;
                }
             }
+            else if(arg == "-transform-remarks")
+            {
+               TransformRemarks = true;
+            }
             else if(arg == "-help")
             {
                PrintHelp(errs());
@@ -3577,7 +3753,9 @@ namespace clang
              << " -cppflag\n"
              << "   Input source file is C++\n"
              << " -top-fname <function[,function...]>\n"
-             << "   Check the selected top function signatures\n";
+             << "   Check the selected top function signatures\n"
+             << " -transform-remarks\n"
+             << "   Remark the HLS pragma requests that are accepted but cannot be honored as written\n";
       }
 
       PluginASTAction::ActionType getActionType() override

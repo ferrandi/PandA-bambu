@@ -28,6 +28,7 @@
 #endif
 // #undef NDEBUG
 #include "ArrPart.hpp"
+#include "TransformRemarks.hpp"
 #include "llvm/IR/Operator.h"
 #include "llvm/Support/FileSystem.h"
 #include "llvm/Support/raw_ostream.h"
@@ -530,6 +531,24 @@ void diffuseArrPartConfigs(ArrPartCtx& arrPartCtx)
       // A request in a function the top function never calls is ignored: CSROA never visits it
       if(!tracked.count(entry.second.fnOriginal))
       {
+         if(transform_remarks::enabled() && entry.second.fnOriginal)
+         {
+            const auto fn = entry.second.fnOriginal;
+            const auto ignored = [&](const Value* mem, const Instruction* at) {
+               transform_remarks::emit("array-partition", fn, at,
+                                       "the array partitioning of " + describeMemory(mem) +
+                                           " is ignored: the top function never calls '" +
+                                           transform_remarks::functionName(*fn) + "'");
+            };
+            for(const auto& argPartInfo : entry.second.args)
+            {
+               ignored(argPartInfo.arg, nullptr);
+            }
+            for(const auto& allocPartInfo : entry.second.allocs)
+            {
+               ignored(allocPartInfo.inst, allocPartInfo.inst);
+            }
+         }
          continue;
       }
       for(const auto& argPartInfo : entry.second.args)

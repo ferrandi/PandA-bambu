@@ -509,6 +509,9 @@ void CompilerWrapper::CompileFile(std::string& input_filename, const std::string
    std::string real_filename = input_filename;
    std::string load_prefix = "";
    std::string command;
+   // The remarks of the compiler plugins about the transformations they tried and could not apply, printed with the
+   // rest of the compiler output, which is shown from OUTPUT_LEVEL_VERBOSE on.
+   const auto transform_remarks = output_level >= OUTPUT_LEVEL_VERY_PEDANTIC;
    const auto load_and_run_plugin = [&](const std::string& plugin_name) {
       if(cm & CM_COMPILER_STD)
       {
@@ -650,6 +653,10 @@ void CompilerWrapper::CompileFile(std::string& input_filename, const std::string
       {
          command += SCRIPT_NEWLINE "-Xclang -plugin-arg-" COMPILER_ASTANALYZER_PLUGIN " -Xclang -action";
          command += SCRIPT_NEWLINE "-Xclang -plugin-arg-" COMPILER_ASTANALYZER_PLUGIN " -Xclang optimize";
+         if(transform_remarks)
+         {
+            command += SCRIPT_NEWLINE "-Xclang -plugin-arg-" COMPILER_ASTANALYZER_PLUGIN " -Xclang -transform-remarks";
+         }
       }
    }
 
@@ -717,6 +724,10 @@ void CompilerWrapper::CompileFile(std::string& input_filename, const std::string
       if((cm & CM_COMPILER_OPT) && isCurrentOrNewer(compiler_target, CompilerWrapper_CompilerTarget::CT_I386_CLANG13))
       {
          append_arg("-panda-static-field-split-ir-bounds");
+      }
+      if(transform_remarks)
+      {
+         append_arg("-panda-transform-remarks");
       }
       load_and_run_plugin(COMPILER_CUSTOMSROA_PLUGIN);
    }
@@ -815,7 +826,7 @@ void CompilerWrapper::CompileFile(std::string& input_filename, const std::string
       PRINT_OUT_MEX(OUTPUT_LEVEL_NONE, 0, "Error in compilation");
       if(std::filesystem::exists(std::filesystem::path(compiler_output_filename)))
       {
-         CopyStdout(compiler_output_filename);
+         CopyCommandOutput(Param, compiler_output_filename);
          THROW_ERROR_CODE(COMPILING_EC,
                           "Front-end compiler returns an error during compilation " + std::to_string(errno));
          THROW_ERROR("Front-end compiler returns an error during compilation " + std::to_string(errno));
@@ -829,7 +840,8 @@ void CompilerWrapper::CompileFile(std::string& input_filename, const std::string
    {
       if(output_level >= OUTPUT_LEVEL_VERBOSE)
       {
-         CopyStdout(compiler_output_filename);
+         // At OUTPUT_LEVEL_PEDANTIC and above PandaSystem may have shown it already, while the compiler ran.
+         CopyCommandOutput(Param, compiler_output_filename);
       }
       else
       {
@@ -1675,7 +1687,7 @@ void CompilerWrapper::QueryCompilerConfig(const std::string& compiler_option) co
       THROW_ERROR_USAGE(
           "Failed to query compiler configuration. Check compiler installation and command-line options.");
    }
-   CopyStdout(output_file_name);
+   CopyCommandOutput(Param, output_file_name);
 }
 
 std::string CompilerWrapper::GetCompilerParameters(const std::string& extra_compiler_options,
@@ -1745,7 +1757,7 @@ void CompilerWrapper::CreateExecutable(const std::vector<std::filesystem::path>&
 
    if(IsError(PandaSystem(Param, command, false, compiler_output_filename)))
    {
-      CopyStdout(compiler_output_filename);
+      CopyCommandOutput(Param, compiler_output_filename);
       THROW_ERROR_CODE(COMPILING_EC, "Front-end compiler returns an error during compilation " + std::to_string(errno) +
                                          " - Command is " + command);
    }
@@ -1753,7 +1765,7 @@ void CompilerWrapper::CreateExecutable(const std::vector<std::filesystem::path>&
    {
       if(output_level >= OUTPUT_LEVEL_VERBOSE)
       {
-         CopyStdout(compiler_output_filename);
+         CopyCommandOutput(Param, compiler_output_filename);
       }
    }
    INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level, "<--");

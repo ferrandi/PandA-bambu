@@ -18,6 +18,11 @@
 #   ; EXPECT-XML: <text>      the architecture.xml left by the pass contains <text>
 #   ; EXPECT-XML-NOT: <text>  same, does not contain <text>
 #   ; EXPECT-ERROR: <text>    opt fails and its error output contains <text>
+#   ; EXPECT-STDERR: <text>   opt succeeds and its error output contains <text> (the remarks of -panda-transform-remarks)
+#   ; EXPECT-STDERR-NOT: <text>  opt succeeds and its error output does not contain <text>
+# When the arguments hold -panda-transform-remarks, opt runs a second time without it, in WORK/no_remarks, and both its
+# output IR (but the ModuleID and source_filename lines) and its architecture.xml must be the same: the remarks must
+# not change what the passes do.
 # Otherwise opt must succeed, and the output must also pass the verifier in a separate opt run.
 cmake_minimum_required(VERSION 3.16)
 
@@ -92,6 +97,8 @@ set(_expect_not_block "")
 set(_expect_xml "")
 set(_expect_xml_not "")
 set(_expect_error "")
+set(_expect_stderr "")
+set(_expect_stderr_not "")
 foreach(_line IN LISTS _lines)
    string(REGEX MATCH "^@SEMI@ ([A-Z-]+): (.*)$" _ "${_line}")
    set(_key "${CMAKE_MATCH_1}")
@@ -115,6 +122,10 @@ foreach(_line IN LISTS _lines)
       list(APPEND _expect_xml_not "${_value}")
    elseif(_key STREQUAL "EXPECT-ERROR")
       list(APPEND _expect_error "${_value}")
+   elseif(_key STREQUAL "EXPECT-STDERR")
+      list(APPEND _expect_stderr "${_value}")
+   elseif(_key STREQUAL "EXPECT-STDERR-NOT")
+      list(APPEND _expect_stderr_not "${_value}")
    elseif(_key STREQUAL "CASE")
       # The name of a case of a file with several cases.
    else()
@@ -148,7 +159,10 @@ else()
       message(FATAL_ERROR "${_name}: opt failed (${_rc})\n${_stdout}\n${_stderr}")
    endif()
    # A second, plugin-free run of the verifier on the printed module.
-   execute_process(COMMAND "${OPT}" ${OPT_ARGS} -passes=verify -disable-output "${_out}"
+   # Without the plugin: the options of the plugin are left out.
+   set(_verify_args ${OPT_ARGS})
+   list(FILTER _verify_args EXCLUDE REGEX "^-panda-")
+   execute_process(COMMAND "${OPT}" ${_verify_args} -passes=verify -disable-output "${_out}"
                    RESULT_VARIABLE _vrc ERROR_VARIABLE _verr)
    if(NOT _vrc EQUAL 0)
       list(APPEND _failures "the verifier rejects the output: ${_verr}")
@@ -157,6 +171,40 @@ else()
    set(_xml "")
    if(EXISTS "${WORK}/architecture.xml")
       file(READ "${WORK}/architecture.xml" _xml)
+   endif()
+   if("-panda-transform-remarks" IN_LIST _args)
+      set(_plain_args ${_args})
+      list(REMOVE_ITEM _plain_args "-panda-transform-remarks")
+      set(_plain_work "${WORK}/no_remarks")
+      file(MAKE_DIRECTORY "${_plain_work}")
+      if(EXISTS "${_dir}/${_name}.xml")
+         configure_file("${_dir}/${_name}.xml" "${_plain_work}/architecture.xml" COPYONLY)
+      endif()
+      set(_plain_out "${_plain_work}/${_name}.out.ll")
+      execute_process(
+         COMMAND "${OPT}" "-load=${PLUGIN}" "-load-pass-plugin=${PLUGIN}" "-passes=${_passes}"
+                 "-panda-outputdir-csroa=${_plain_work}" "-panda-TFN-csroa=top" ${_plain_args} -S -o "${_plain_out}"
+                 "${CASE}"
+         RESULT_VARIABLE _plain_rc
+         ERROR_VARIABLE _plain_err)
+      if(NOT _plain_rc EQUAL 0)
+         list(APPEND _failures "opt fails without -panda-transform-remarks: ${_plain_err}")
+      else()
+         file(STRINGS "${_out}" _with_lines)
+         file(STRINGS "${_plain_out}" _plain_lines)
+         list(FILTER _with_lines EXCLUDE REGEX "ModuleID = |^source_filename = ")
+         list(FILTER _plain_lines EXCLUDE REGEX "ModuleID = |^source_filename = ")
+         if(NOT _with_lines STREQUAL _plain_lines)
+            list(APPEND _failures "the output IR differs without -panda-transform-remarks (${_plain_out})")
+         endif()
+         set(_plain_xml "")
+         if(EXISTS "${_plain_work}/architecture.xml")
+            file(READ "${_plain_work}/architecture.xml" _plain_xml)
+         endif()
+         if(NOT _xml STREQUAL _plain_xml)
+            list(APPEND _failures "architecture.xml differs without -panda-transform-remarks")
+         endif()
+      endif()
    endif()
    foreach(_text IN LISTS _expect)
       string(FIND "${_ir}" "${_text}" _pos)
@@ -194,6 +242,20 @@ else()
             list(APPEND _failures "block ${_label} contains: ${_text}")
          endif()
       endforeach()
+   endforeach()
+   # The directives cannot hold a ';': @SEMI@ stands for it, as in the directive lines read above.
+   string(REPLACE ";" "@SEMI@" _err "${_stderr}")
+   foreach(_text IN LISTS _expect_stderr)
+      string(FIND "${_err}" "${_text}" _pos)
+      if(_pos EQUAL -1)
+         list(APPEND _failures "error output lacks: ${_text}")
+      endif()
+   endforeach()
+   foreach(_text IN LISTS _expect_stderr_not)
+      string(FIND "${_err}" "${_text}" _pos)
+      if(NOT _pos EQUAL -1)
+         list(APPEND _failures "error output contains: ${_text}")
+      endif()
    endforeach()
    foreach(_text IN LISTS _expect_xml)
       string(FIND "${_xml}" "${_text}" _pos)

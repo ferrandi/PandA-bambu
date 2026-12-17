@@ -30,15 +30,22 @@
 #if LLVM_VERSION_MAJOR >= 13
 #include "plugin_includes.hpp"
 
+#include "TransformRemarks.hpp"
+
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/Analysis/AliasAnalysis.h"
+#include "llvm/Analysis/AssumptionCache.h"
+#include "llvm/Analysis/BasicAliasAnalysis.h"
 #include "llvm/Analysis/LoopInfo.h"
 #include "llvm/Analysis/MemoryLocation.h"
 #include "llvm/Analysis/PostDominators.h"
 #include "llvm/Analysis/ScalarEvolution.h"
 #include "llvm/Analysis/ScalarEvolutionExpressions.h"
+#include "llvm/Analysis/ScopedNoAliasAA.h"
+#include "llvm/Analysis/TargetLibraryInfo.h"
+#include "llvm/Analysis/TypeBasedAliasAnalysis.h"
 #include "llvm/IR/Dominators.h"
 #include "llvm/IR/IRBuilder.h"
 #include "llvm/IR/InstIterator.h"
@@ -114,6 +121,16 @@ namespace
       read,
       write
    };
+
+   /// Records the first reason a check fails, for the remarks, and returns false.
+   bool reject(std::string* why, const Twine& reason)
+   {
+      if(why && why->empty())
+      {
+         *why = reason.str();
+      }
+      return false;
+   }
 
    bool hasLoopMetadata(const Loop* L, StringRef prefix)
    {
@@ -217,11 +234,12 @@ namespace
    /// Recognizes the copy loop nest rooted at L: constant trip counts, no memory operation other than stores of
    /// values loaded in the same iteration (same type, no conversion), at affine addresses relative to one destination
    /// base and one source base, the stores covering a contiguous region exactly once.
-   bool recognizeCopyLoop(Loop* L, ScalarEvolution& SE, DominatorTree& DT, const DataLayout& DL, CopyLoop& copy)
+   bool recognizeCopyLoop(Loop* L, ScalarEvolution& SE, DominatorTree& DT, const DataLayout& DL, CopyLoop& copy,
+                          std::string* why = nullptr)
    {
       if(!L->getLoopPreheader() || !L->getExitBlock() || !L->getLoopLatch())
       {
-         return false;
+         return reject(why, "the loop has more than one entry, exit or latch block");
       }
       std::map<const Loop*, uint64_t> tripCounts;
       for(auto* sub : L->getLoopsInPreorder())
@@ -231,12 +249,13 @@ namespace
          const auto trip = SE.getSmallConstantTripCount(sub);
          if(!trip || !sub->getLoopLatch() || sub->getExitingBlock() != sub->getLoopLatch())
          {
-            return false;
+            return reject(why, trip ? "a loop of the nest does not leave from its latch" :
+                                      "a loop of the nest has no trip count known at compile time");
          }
          // A nested loop runs its whole trip count in every iteration of its parent.
          if(sub != L && !DT.dominates(sub->getHeader(), sub->getParentLoop()->getLoopLatch()))
          {
-            return false;
+            return reject(why, "an inner loop does not run in every iteration of its parent");
          }
          tripCounts[sub] = trip;
       }
@@ -250,7 +269,7 @@ namespace
             {
                if(!L->contains(cast<Instruction>(U)))
                {
-                  return false;
+                  return reject(why, "a value computed in the loop is used after it");
                }
             }
             if(auto* SI = dyn_cast<StoreInst>(&I))
@@ -258,13 +277,13 @@ namespace
                auto* LI = dyn_cast<LoadInst>(SI->getValueOperand());
                if(!SI->isSimple() || !LI || !LI->isSimple() || !LI->hasOneUse() || LI->getParent() != BB)
                {
-                  return false;
+                  return reject(why, "a store does not write a value just loaded, unchanged");
                }
                // Every element is copied once per iteration of its loop.
                const auto* inner = innermostLoop(L, BB);
                if(!DT.dominates(BB, inner->getLoopLatch()))
                {
-                  return false;
+                  return reject(why, "an element is copied only in some iterations");
                }
                CopyElement element{SI, LI, {}, {}, DL.getTypeStoreSize(LI->getType()).getFixedValue()};
                Value* dstBase = nullptr;
@@ -273,13 +292,14 @@ namespace
                   !decompose(SE, SE.getSCEV(LI->getPointerOperand()), L, srcBase, element.src) ||
                   element.dst.steps != element.src.steps)
                {
-                  return false;
+                  return reject(why, "an address is not an affine function of the loop counters, or the source and "
+                                     "the destination advance at different steps");
                }
                for(const auto& loopStep : element.dst.steps)
                {
                   if(!loopStep.first->contains(BB))
                   {
-                     return false;
+                     return reject(why, "an address depends on the counter of a loop that does not contain it");
                   }
                }
                if(copy.elements.empty())
@@ -291,7 +311,7 @@ namespace
                        element.src.offset - element.dst.offset !=
                            copy.elements.front().src.offset - copy.elements.front().dst.offset)
                {
-                  return false;
+                  return reject(why, "the stores do not copy one object into another at a fixed distance");
                }
                copyLoads.insert(LI);
                copy.elements.push_back(element);
@@ -305,13 +325,13 @@ namespace
             }
             if(I.mayHaveSideEffects() || I.mayReadFromMemory() || isa<CallBase>(&I))
             {
-               return false;
+               return reject(why, "the loop does something else than copying (a call or another side effect)");
             }
          }
       }
       if(copy.elements.empty() || copy.dstBase == copy.srcBase)
       {
-         return false;
+         return reject(why, copy.elements.empty() ? "the loop has no store" : "the loop copies an object onto itself");
       }
       for(auto* BB : L->blocks())
       {
@@ -319,7 +339,7 @@ namespace
          {
             if(isa<LoadInst>(&I) && !copyLoads.count(&I))
             {
-               return false;
+               return reject(why, "the loop reads memory for something else than the copy");
             }
          }
       }
@@ -330,7 +350,7 @@ namespace
          {
             if(L->contains(I) || !DT.dominates(I, L->getLoopPreheader()->getTerminator()))
             {
-               return false;
+               return reject(why, "the source or the destination is computed in the loop");
             }
          }
       }
@@ -353,7 +373,7 @@ namespace
             combinations *= trip;
             if(combinations > maxEnumeratedIterations)
             {
-               return false;
+               return reject(why, "the copy has too many iterations to be checked");
             }
          }
          copy.copiedElements += combinations;
@@ -380,7 +400,7 @@ namespace
       }
       if(hi <= lo || static_cast<uint64_t>(hi - lo) > maxRegionBytes)
       {
-         return false;
+         return reject(why, "the copied region is too large to be checked");
       }
       std::vector<bool> covered(static_cast<size_t>(hi - lo), false);
       for(const auto& [offset, bytes] : writes)
@@ -390,14 +410,14 @@ namespace
             const auto index = static_cast<size_t>(offset - lo) + b;
             if(covered[index])
             {
-               return false;
+               return reject(why, "a byte is written more than once");
             }
             covered[index] = true;
          }
       }
       if(std::find(covered.begin(), covered.end(), false) != covered.end())
       {
-         return false;
+         return reject(why, "the written bytes do not form a contiguous region");
       }
       copy.L = L;
       copy.dstOffset = lo;
@@ -416,7 +436,7 @@ namespace
    /// the pointer phis of the loop). Inside the loop only the copy may use it, as destination or as source.
    template <typename CallFilter>
    bool collectUses(AllocaInst* object, const CopyLoop& copy, bool isDestination, CallFilter callFilter,
-                    ObjectUses& uses)
+                    ObjectUses& uses, std::string* why = nullptr)
    {
       SmallPtrSet<const Instruction*, 16> copyAccesses;
       for(const auto& element : copy.elements)
@@ -450,7 +470,7 @@ namespace
                {
                   continue;
                }
-               return false;
+               return reject(why, "it is used inside the copy loop by something else than the copy");
             }
             if(isLifetimeMarker(user))
             {
@@ -460,7 +480,7 @@ namespace
             {
                if(!LI->isSimple())
                {
-                  return false;
+                  return reject(why, "it has a volatile or atomic access");
                }
                uses.reads.push_back(user);
                continue;
@@ -469,7 +489,7 @@ namespace
             {
                if(!SI->isSimple() || U.getOperandNo() != StoreInst::getPointerOperandIndex())
                {
-                  return false;
+                  return reject(why, transform_remarks::describeEscape(*SI, V));
                }
                uses.writes.push_back(user);
                continue;
@@ -478,7 +498,7 @@ namespace
             {
                if(!CB->isArgOperand(&U))
                {
-                  return false;
+                  return reject(why, transform_remarks::describeEscape(*CB, V));
                }
                switch(callFilter(*CB, CB->getArgOperandNo(&U)))
                {
@@ -490,10 +510,11 @@ namespace
                      continue;
                   case CallAccess::unsupported:
                   default:
-                     return false;
+                     return reject(why, transform_remarks::describeEscape(*CB, V) +
+                                            ", which may write it or keep its address");
                }
             }
-            return false;
+            return reject(why, transform_remarks::describeEscape(*user, V));
          }
       }
       return true;
@@ -967,19 +988,23 @@ namespace
 
    /// Replaces the local object by base + offset and drops the copy.
    bool replaceObject(CopyLoop& copy, AllocaInst* object, Value* base, int64_t offset, bool baseIsDestination,
-                      Function& F, DominatorTree& DT)
+                      Function& F, DominatorTree& DT, std::string* why = nullptr, bool dryRun = false)
    {
       auto* point = pointAfter(base, F);
       if(!dominatesAllUses(point, object, DT))
       {
-         return false;
+         return reject(why, "the object that would replace the other one is defined after some of its uses");
       }
       // The accesses to the object assume its alignment: base + offset may guarantee less.
       const auto& DL = F.getParent()->getDataLayout();
       const auto cap = std::min(object->getAlign(), replacementAlignment(copy, base, offset, baseIsDestination, DL));
       if(!callsAcceptAlignment(object, cap))
       {
-         return false;
+         return reject(why, "a call needs a larger alignment than the object that would replace it has");
+      }
+      if(dryRun)
+      {
+         return true;
       }
       // Built before anything is erased: point may be one of the lifetime markers or copy accesses erased below.
       auto* replacement = createOffsetPointer(base, offset, object->getType(), point);
@@ -1006,34 +1031,50 @@ namespace
 
    /// Forwarding: the destination is a local object written only by the copy and then only read, and the source is
    /// not modified before those reads: the reads use the source.
-   bool tryForwarding(CopyLoop& copy, Function& F, DominatorTree& DT, AAResults& AA, const DataLayout& DL)
+   bool tryForwarding(CopyLoop& copy, Function& F, DominatorTree& DT, AAResults& AA, const DataLayout& DL,
+                      std::string* why = nullptr, bool dryRun = false)
    {
       auto* A = dyn_cast<AllocaInst>(copy.dstBase);
-      if(!A || copy.dstOffset != 0 || allocaBytes(A, DL) != copy.bytes || mayBePartitioned(copy.srcBase))
+      if(!A)
       {
-         return false;
+         return reject(why, "the destination is not a local object");
+      }
+      if(copy.dstOffset != 0 || allocaBytes(A, DL) != copy.bytes)
+      {
+         return reject(why, "the copy does not fill the whole destination");
+      }
+      if(mayBePartitioned(copy.srcBase))
+      {
+         return reject(why, !isa<AllocaInst>(copy.srcBase) ?
+                                "the source is not a local object (a global or a parameter)" :
+                                "the source is a local object that may not stay whole - it is passed to a call, or the "
+                                "array partitioning may split it");
       }
       ObjectUses uses;
       const auto callFilter = [](CallBase& CB, unsigned argNo) {
          // The channel write of ac_channel takes its payload by value: it only reads the temporary (the channel itself
          // is the first argument).
          if((channelPrimitive(CB) == bambu_ac_channel_primitives::Op::Write && argNo != 0) ||
-            CB.isByValArgument(argNo) ||
-            (CB.onlyReadsMemory(argNo) && CB.doesNotCapture(argNo)))
+            CB.isByValArgument(argNo) || (CB.onlyReadsMemory(argNo) && CB.doesNotCapture(argNo)))
          {
             return CallAccess::read;
          }
          return CallAccess::unsupported;
       };
-      if(!collectUses(A, copy, true, callFilter, uses) || !uses.writes.empty())
+      std::string useWhy;
+      if(!collectUses(A, copy, true, callFilter, uses, &useWhy))
       {
-         return false;
+         return reject(why, "the destination is used in a way that is not a read: " + useWhy);
+      }
+      if(!uses.writes.empty())
+      {
+         return reject(why, "the destination is also written outside the copy");
       }
       auto* exit = copy.L->getExitBlock();
       auto* exiting = copy.L->getExitingBlock();
       if(!exiting)
       {
-         return false;
+         return reject(why, "the copy loop leaves from more than one block");
       }
       // The reads must happen after the copy: dominated by the edge that leaves the loop (the exit block may have
       // other predecessors).
@@ -1050,26 +1091,30 @@ namespace
       {
          if(!DT.dominates(exitEdge, read->getParent()) || (read->getParent() == exit && read->comesBefore(exitStart)))
          {
-            return false;
+            return reject(why, "the destination is read where the copy may not have run");
          }
          // Nothing may modify the source between the copy and the read, nor before the read runs again.
          if(mayModifyBeforeRead(copy.L, exitStart, read, srcLoc, AA, ignored))
          {
-            return false;
+            return reject(why, "the source may be modified between the copy and a read of the destination");
          }
       }
-      return replaceObject(copy, A, copy.srcBase, copy.srcOffset, false, F, DT);
+      return replaceObject(copy, A, copy.srcBase, copy.srcOffset, false, F, DT, why, dryRun);
    }
 
    /// Stack move: the source is a local object written before the copy and dead after it: it is replaced by the
    /// destination, written in place.
    bool tryStackMove(CopyLoop& copy, Function& F, DominatorTree& DT, PostDominatorTree& PDT, AAResults& AA,
-                     const DataLayout& DL)
+                     const DataLayout& DL, std::string* why = nullptr, bool dryRun = false)
    {
       auto* S = dyn_cast<AllocaInst>(copy.srcBase);
-      if(!S || copy.srcOffset != 0 || allocaBytes(S, DL) != copy.bytes)
+      if(!S)
       {
-         return false;
+         return reject(why, "the source is not a local object");
+      }
+      if(copy.srcOffset != 0 || allocaBytes(S, DL) != copy.bytes)
+      {
+         return reject(why, "the copy does not read the whole source");
       }
       // The destination takes the place of the source: it must stay whole for CSROA (see mayBePartitioned). A
       // destination that something else writes too keeps its own object: merged with the source it would be written
@@ -1078,23 +1123,31 @@ namespace
       // member is unrolled instead.
       if(mayBePartitioned(copy.dstBase))
       {
-         return false;
+         return reject(why, !isa<AllocaInst>(copy.dstBase) ?
+                                "the destination is not a local object (a global or a parameter)" :
+                                "the destination is a local object that may not stay whole - it is passed to a call, "
+                                "or the array partitioning may split it");
       }
       // The source becomes a part of the destination: it must lie inside it.
       const auto dstBytes = allocaBytes(cast<AllocaInst>(copy.dstBase), DL);
       if(copy.dstOffset < 0 || static_cast<uint64_t>(copy.dstOffset) > dstBytes ||
          copy.bytes > dstBytes - static_cast<uint64_t>(copy.dstOffset))
       {
-         return false;
+         return reject(why, "the copy writes outside the destination object");
       }
       {
          ObjectUses dstUses;
          const auto anyCall = [](CallBase& CB, unsigned argNo) {
             return CB.doesNotCapture(argNo) && CB.onlyReadsMemory(argNo) ? CallAccess::read : CallAccess::write;
          };
-         if(!collectUses(cast<AllocaInst>(copy.dstBase), copy, true, anyCall, dstUses) || !dstUses.writes.empty())
+         std::string useWhy;
+         if(!collectUses(cast<AllocaInst>(copy.dstBase), copy, true, anyCall, dstUses, &useWhy))
          {
-            return false;
+            return reject(why, "the destination: " + useWhy);
+         }
+         if(!dstUses.writes.empty())
+         {
+            return reject(why, "the destination is also written outside the copy");
          }
       }
       ObjectUses uses;
@@ -1112,9 +1165,10 @@ namespace
          }
          return CallAccess::unsupported;
       };
-      if(!collectUses(S, copy, false, callFilter, uses))
+      std::string useWhy;
+      if(!collectUses(S, copy, false, callFilter, uses, &useWhy))
       {
-         return false;
+         return reject(why, "the source: " + useWhy);
       }
       auto* preheader = copy.L->getLoopPreheader();
       auto* copyStart = preheader->getTerminator();
@@ -1136,7 +1190,7 @@ namespace
          // Every access runs before the copy, and the copy runs whenever it does.
          if(!DT.dominates(access, copyStart) || !PDT.dominates(preheader, access->getParent()))
          {
-            return false;
+            return reject(why, "the source is used after the copy, or where the copy may not follow");
          }
          // A call that accesses the source may not reach the destination too: once merged, the two would be one
          // object, e.g. f(S_out, dst_in) would become f(dst, dst).
@@ -1147,10 +1201,10 @@ namespace
          // Nothing may access the destination between the access, which will use it, and the copy.
          if(mayAccessBetween(access, copyStart, dstLoc, false, AA, ignored))
          {
-            return false;
+            return reject(why, "the destination is accessed between a use of the source and the copy");
          }
       }
-      return replaceObject(copy, S, copy.dstBase, copy.dstOffset, true, F, DT);
+      return replaceObject(copy, S, copy.dstBase, copy.dstOffset, true, F, DT, why, dryRun);
    }
 
    void report(const Function& F, const CopyLoop& copy, StringRef what)
@@ -1163,10 +1217,122 @@ namespace
    }
 } // namespace
 
+namespace
+{
+   /// The remarks of a run that changes nothing: the copy loops with a local object on one side that neither the
+   /// forwarding nor the stack move removes, and the copy loops of the implicit copy members that are not unrolled.
+   /// The analyses of the remarks, built here and dropped at the end: taken from the analysis manager they would stay
+   /// cached for the passes that follow (a scalar evolution computed for the remarks would be the one a later pass
+   /// starts from), and the remarks could change what those passes do. The declaration order is the construction
+   /// order.
+   struct RemarkAnalyses
+   {
+      DominatorTree DT;
+      PostDominatorTree PDT;
+      LoopInfo LI;
+      AssumptionCache AC;
+      TargetLibraryInfoImpl TLII;
+      TargetLibraryInfo TLI;
+      ScalarEvolution SE;
+      BasicAAResult BAA;
+      ScopedNoAliasAAResult SNAA;
+      TypeBasedAAResult TBAA;
+      AAResults AA;
+
+      explicit RemarkAnalyses(Function& F)
+          : DT(F),
+            PDT(F),
+            LI(DT),
+            AC(F),
+            TLII(),
+            TLI(TLII),
+            SE(F, TLI, AC, DT, LI),
+            BAA(F.getParent()->getDataLayout(), F, TLI, AC, &DT),
+            SNAA(),
+            TBAA(),
+            AA(TLI)
+      {
+         // The alias analyses of the default AAManager, without the module-wide GlobalsAA.
+         AA.addAAResult(BAA);
+         AA.addAAResult(SNAA);
+         AA.addAAResult(TBAA);
+      }
+   };
+
+   void remarkKeptCopies(Function& F, unsigned maxImplicitCopyElements)
+   {
+      // A copy or move member itself copies between its parameters: the remarks are about the places it is inlined.
+      if(F.hasFnAttribute(implicitCopyFunctionAttr))
+      {
+         return;
+      }
+      static const char* pass = "copy-loop-forwarding";
+      const auto& DL = F.getParent()->getDataLayout();
+      RemarkAnalyses analyses(F);
+      auto& DT = analyses.DT;
+      auto& PDT = analyses.PDT;
+      auto& LI = analyses.LI;
+      auto& SE = analyses.SE;
+      auto& AA = analyses.AA;
+      for(auto* L : LI.getLoopsInPreorder())
+      {
+         const auto implicit = hasLoopMetadata(L, implicitCopyLoopMD) && !hasLoopMetadata(L, "llvm.loop.unroll.full");
+         CopyLoop copy;
+         std::string notCopy;
+         if(!recognizeCopyLoop(L, SE, DT, DL, copy, &notCopy))
+         {
+            // Once per nest of the member: its inner loops carry the same metadata.
+            if(implicit && !(L->getParentLoop() && hasLoopMetadata(L->getParentLoop(), implicitCopyLoopMD)))
+            {
+               transform_remarks::emitForLoop(pass, &F, *L,
+                                              "the loop of a copy or move member generated by the compiler is not "
+                                              "unrolled: it is not a plain element-wise copy (" +
+                                                  notCopy + ")");
+            }
+            continue;
+         }
+         if(isa<AllocaInst>(copy.dstBase) || isa<AllocaInst>(copy.srcBase))
+         {
+            std::string forwarding;
+            std::string stackMove;
+            if(!tryForwarding(copy, F, DT, AA, DL, &forwarding, true) &&
+               !tryStackMove(copy, F, DT, PDT, AA, DL, &stackMove, true))
+            {
+               transform_remarks::emitForLoop(
+                   pass, &F, *L,
+                   "the copy of " + std::to_string(copy.bytes) + " bytes from " +
+                       transform_remarks::objectName(*copy.srcBase) + " to " +
+                       transform_remarks::objectName(*copy.dstBase) +
+                       " stays a loop with a memory on each side; the reads cannot use the source (" + forwarding +
+                       "), and the source cannot be built in place in the destination (" + stackMove + ")");
+            }
+         }
+         if(implicit && copy.copiedElements > maxImplicitCopyElements)
+         {
+            transform_remarks::emitForLoop(pass, &F, *L,
+                                           "the copy of " + std::to_string(copy.copiedElements) +
+                                               " elements made by a copy or move member generated by the compiler "
+                                               "is not unrolled: it has more elements than "
+                                               "implicit-copy-unroll-max-elements (" +
+                                               std::to_string(maxImplicitCopyElements) + ")");
+         }
+      }
+   }
+} // namespace
+
 PreservedAnalyses CopyLoopForwardingPass::run(Function& F, FunctionAnalysisManager& AM)
 {
    if(F.isDeclaration())
    {
+      return PreservedAnalyses::all();
+   }
+   if(remarksOnly)
+   {
+      if(transform_remarks::enabled())
+      {
+         // Its own analyses: nothing is cached in AM, so the passes that follow see what they would without remarks.
+         remarkKeptCopies(F, maxImplicitCopyElements);
+      }
       return PreservedAnalyses::all();
    }
    const auto& DL = F.getParent()->getDataLayout();
