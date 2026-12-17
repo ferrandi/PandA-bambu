@@ -43,6 +43,54 @@ memory_bus_tag_adapter #(.OWNER_BITS(2), .OWNER_ID(1),
  .local_M_back_pressure(local_bp), .M_back_pressure(response_bp));
 wire [3:0] ready, tag;
 wire [255:0] data;
+
+// Two masters share a one-bit owner field. Echo the OR-merged request tags
+// to both adapters, with the fork asking to stall both response channels.
+reg [1:0] fork_oe = 2'b01;
+reg [1:0] pair_ready = 2'b11;
+wire [7:0] fork_tag, controller_tag;
+wire [7:0] pair_tag = fork_tag | controller_tag;
+wire [5:0] returned_tag;
+wire [1:0] fork_ready, controller_ready, fork_bp, controller_bp;
+memory_bus_tag_adapter #(.OWNER_BITS(1), .OWNER_ID(1),
+ .PORTSIZE_Mout_oe_ram(2), .PORTSIZE_Mout_we_ram(2), .PORTSIZE_Mout_tag(2),
+ .PORTSIZE_M_tag(2), .PORTSIZE_M_DataRdy(2), .PORTSIZE_M_back_pressure(2),
+ .PORTSIZE_local_Mout_oe_ram(2), .PORTSIZE_local_Mout_we_ram(2), .PORTSIZE_local_Mout_tag(2),
+ .PORTSIZE_local_M_tag(2), .PORTSIZE_local_M_DataRdy(2), .PORTSIZE_local_M_back_pressure(2),
+ .BITSIZE_local_Mout_tag(3), .BITSIZE_local_M_tag(3), .BITSIZE_Mout_tag(4), .BITSIZE_M_tag(4)) unpadded_fork(
+ .local_Mout_oe_ram(fork_oe), .local_Mout_we_ram(2'b00), .local_Mout_tag({3'b110,3'b101}),
+ .Mout_oe_ram(), .Mout_we_ram(), .Mout_tag(fork_tag),
+ .M_tag(pair_tag), .M_DataRdy(pair_ready), .local_M_DataRdy(fork_ready), .local_M_tag(returned_tag),
+ .local_M_back_pressure(2'b11), .M_back_pressure(fork_bp));
+memory_bus_tag_adapter #(.OWNER_BITS(1), .OWNER_ID(0),
+ .PORTSIZE_Mout_oe_ram(2), .PORTSIZE_Mout_we_ram(2), .PORTSIZE_Mout_tag(2),
+ .PORTSIZE_M_tag(2), .PORTSIZE_M_DataRdy(2), .PORTSIZE_M_back_pressure(2),
+ .PORTSIZE_local_Mout_oe_ram(2), .PORTSIZE_local_Mout_we_ram(2), .PORTSIZE_local_Mout_tag(2),
+ .PORTSIZE_local_M_tag(2), .PORTSIZE_local_M_DataRdy(2), .PORTSIZE_local_M_back_pressure(2),
+ .BITSIZE_local_Mout_tag(1), .BITSIZE_local_M_tag(1), .BITSIZE_Mout_tag(4), .BITSIZE_M_tag(4)) controller(
+ .local_Mout_oe_ram(~fork_oe), .local_Mout_we_ram(2'b00), .local_Mout_tag(2'b00),
+ .Mout_oe_ram(), .Mout_we_ram(), .Mout_tag(controller_tag),
+ .M_tag(pair_tag), .M_DataRdy(pair_ready), .local_M_DataRdy(controller_ready), .local_M_tag(),
+ .local_M_back_pressure(2'b00), .M_back_pressure(controller_bp));
+initial
+begin : check_two_masters
+ #1;
+ if(controller_tag !== 0 || pair_tag !== 8'b0000_1101 || returned_tag[2:0] !== 3'b101)
+   $fatal(1,"Incorrect unpadded tag on channel 0");
+ if(fork_ready !== 2'b01 || controller_ready !== 2'b10 || fork_bp !== 2'b01 || controller_bp !== 0)
+   $fatal(1,"Controller response stalled on channel 1");
+ fork_oe=2'b10;
+ #1;
+ if(controller_tag !== 0 || pair_tag !== 8'b1110_0000 || returned_tag[5:3] !== 3'b110)
+   $fatal(1,"Incorrect unpadded tag on channel 1");
+ if(fork_ready !== 2'b10 || controller_ready !== 2'b01 || fork_bp !== 2'b10 || controller_bp !== 0)
+   $fatal(1,"Controller response stalled on channel 0");
+ pair_ready=0;
+ #1;
+ if(fork_ready !== 0 || controller_ready !== 0 || fork_bp !== 0 || controller_bp !== 0)
+   $fatal(1,"Stale owner triggered ready or backpressure");
+end
+
 reg pending [0:7];
 reg [63:0] expected [0:7];
 integer completed = 0, collisions = 0, parallel_responses = 0;
