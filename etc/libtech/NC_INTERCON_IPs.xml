@@ -2296,6 +2296,7 @@ endgenerate"/>
           </port_vector_o>
           <NP_functionality LIBRARY="memory_bus_tag_adapter OWNER_BITS OWNER_ID Mout_oe_ram Mout_we_ram Mout_tag M_tag M_DataRdy M_back_pressure local_Mout_oe_ram local_Mout_we_ram local_Mout_tag local_M_tag local_M_DataRdy local_M_back_pressure" VERILOG_PROVIDED="
 localparam PAYLOAD_BITS = BITSIZE_Mout_tag - OWNER_BITS;
+localparam [OWNER_BITS-1:0] OWNER = OWNER_ID[OWNER_BITS-1:0];
 assign Mout_oe_ram = local_Mout_oe_ram;
 assign Mout_we_ram = local_Mout_we_ram;
 
@@ -2312,9 +2313,9 @@ generate
       assign payload[PAYLOAD_BITS-1:BITSIZE_local_Mout_tag] = {(PAYLOAD_BITS-BITSIZE_local_Mout_tag){1&apos;b0}};
     end
     assign Mout_tag[c*BITSIZE_Mout_tag +: BITSIZE_Mout_tag] =
-        request ? {OWNER_ID[OWNER_BITS-1:0], payload} : {BITSIZE_Mout_tag{1&apos;b0}};
+        request ? {OWNER, payload} : {BITSIZE_Mout_tag{1&apos;b0}};
 
-    wire owned = M_tag[c*BITSIZE_M_tag + PAYLOAD_BITS +: OWNER_BITS] == OWNER_ID[OWNER_BITS-1:0];
+    wire owned = M_tag[c*BITSIZE_M_tag + PAYLOAD_BITS +: OWNER_BITS] == OWNER;
     assign local_M_DataRdy[c] = M_DataRdy[c] &amp;&amp; owned;
     assign local_M_tag[c*BITSIZE_local_M_tag +: BITSIZE_local_M_tag] =
         M_tag[c*BITSIZE_M_tag +: BITSIZE_local_M_tag];
