@@ -2678,8 +2678,8 @@ namespace
          adapter->SetParameter("OWNER_BITS", STR(owner_bits));
          const auto oe = master->find_member(MOUT_OE_PORT_NAME, port_vector_o_K, master);
          const auto channels = GetPointerS<port_o>(oe)->get_ports_size();
-         for(const std::string name : {MOUT_OE_PORT_NAME, "Mout_we_ram", MOUT_TAG_PORT_NAME, M_TAG_PORT_NAME,
-                                       "M_DataRdy", M_BACK_PRESSURE_PORT_NAME})
+         for(const std::string name : {MOUT_OE_PORT_NAME, MOUT_WE_PORT_NAME, MOUT_TAG_PORT_NAME, M_TAG_PORT_NAME,
+                                       M_DATA_RDY_PORT_NAME, M_BACK_PRESSURE_PORT_NAME})
          {
             const auto port = master->find_member(name, port_vector_o_K, master);
             const auto local = adapter->find_member("local_" + name, port_vector_o_K, adapter);
