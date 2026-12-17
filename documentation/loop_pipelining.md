@@ -35,8 +35,7 @@ int sum(const int in[32], int a, int n)
 - The loops nested in a pipelined loop, at any depth, are fully unrolled when
   their trip count is a compile-time constant and they carry no unroll pragma
   of their own; a loop pipeline pragma inside such a loop has no effect. A
-  nested loop that remains makes Bambu ignore the request with a warning (see
-  below), and the pragmas of that nested loop are honored.
+  nested loop that remains is an error (see below).
 - It may be anywhere directly in the braced body of the loop (usually its first
   line), or right before the single statement of an unbraced body. Inside a
   function, any other position is an error: the body of an `if`, `else` or
@@ -77,26 +76,18 @@ file and line of the pragma.
 | `#pragma HLS pipeline must be at function scope or directly inside a loop body` | the pragma is in the body of an `if`/`else`/`switch` (braced or not, inside a loop or not), in a plain `{ }` block, in a lambda, or in a loop of a member function defined inside its class (see Limitations) | move it directly into the loop body, or to the function body for function pipelining |
 | `Multiple #pragma HLS pipeline for the same loop` | two `pipeline` pragmas in the body of the same loop | keep one |
 | `Loop pipelining initiation interval must be a decimal integer` | `II=` followed by a non-decimal number (e.g. `2.5`, `0x2`, `2u`) | write II in decimal |
+| `Loop pipelining … requested by the user for loop (BBx) not possible: the loop contains nested loops that could not be fully unrolled (variable trip count or unroll pragma of their own)` | a loop nested in the pipelined loop has a trip count that is not a compile-time constant, or an unroll pragma of its own (e.g. `#pragma clang loop unroll(disable)`) | make the trip count constant, remove the unroll pragma, or put the pragma in the innermost loop |
 | `… not possible: the loop is irreducible` | the loop has more than one entry (e.g. a `goto` into its body) | restructure it as a loop with a single entry |
 | `… not possible: the loop body has N basic blocks` | the body keeps control flow Bambu cannot if-convert (e.g. `break`, conditional calls to non-inlined functions) | simplify the body or let the callee be inlined |
 | `Loop pipelining with II=N requested by the user for loop (BBx) not possible: minII=M` | N is below the minimum II imposed by resources, multi-cycle operations or loop-carried dependencies | use `II>=M` |
 | `Loop pipelining with II=N requested by the user for loop (BBx) is not faster than the non-pipelined schedule (maxII=M)` | N is not shorter than the non-pipelined iteration: the hardware would be no faster than without the pragma | use `II<M` or the bare pragma |
 | `Loop pipelining with II=N requested by the user for loop (BBx) not possible` | no schedule with exactly II=N was found | try a larger II or the bare pragma |
 | `Loop pipelining not possible for loop (BBx)` | bare pragma, no II in `[minII, maxII)` could be scheduled | remove the pragma or simplify the body |
+| `… not possible: loop pipelining is not supported with --discrepancy` | `--discrepancy` is given | remove the pragma or the option |
 
-The pragma is ignored with a warning when a tool option disables pipelining
-for that loop:
+The pragma is ignored with a warning when a tool option excludes that loop:
 
-- `… ignored: loop pipelining is not supported with --discrepancy`
 - `… ignored: the loop is not in LP-BB-list` (`--bambu-parameter=LP-BB-list=…`)
-
-The pragma is also ignored with a warning when a nested loop could not be fully
-unrolled, because its trip count is not a compile-time constant or because it
-carries an unroll pragma of its own (e.g. `#pragma clang loop unroll(disable)`):
-
-- `… ignored: the loop contains nested loops that could not be fully unrolled (variable trip count or unroll pragma of their own)`
-
-Make the trip count constant, or put the pragma in the innermost loop.
 
 When pipelining cannot beat the non-pipelined schedule (`minII >= maxII`), the
 loop keeps that schedule and a warning says the pragma is useless:

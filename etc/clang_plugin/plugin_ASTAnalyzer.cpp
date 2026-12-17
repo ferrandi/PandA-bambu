@@ -845,8 +845,8 @@ static void RequestFullUnroll(ASTContext& ctx, Stmt*& slot, const FunctionDecl* 
                                 "), while the pipelining of the loop that contains it unrolls all its other nested "
                                 "loops fully; that loop " +
                                 (keeps ? "keeps" : "may keep") +
-                                " a nested loop, and a loop that still has a nested loop is not pipelined: remove the "
-                                "request or unroll it fully");
+                                " a nested loop, and pipelining a loop that still has a nested loop is an error: "
+                                "remove the request or unroll it fully");
          }
          else
          {
@@ -923,7 +923,7 @@ static const Stmt* LoopBody(const Stmt* loop)
 /// '#pragma clang loop unroll(full)', unless it carries an unroll request of its own (RequestFullUnroll). This is
 /// done on the AST because -fno-unroll-loops marks every loop without an unroll pragma with llvm.loop.unroll.disable,
 /// and in the IR that mark cannot be told from a user's '#pragma clang loop unroll(disable)'. A nested loop that is not
-/// unrolled (variable trip count, unroll request of its own) makes the scheduler ignore the loop pipelining request.
+/// unrolled (variable trip count, unroll request of its own) makes the scheduler reject the loop pipelining request.
 static void UnrollLoopsNestedInPipelinedLoops(ASTContext& ctx, Stmt* S, const FunctionDecl* FD)
 {
    if(!S || isa<LambdaExpr>(S) || isa<BlockExpr>(S))
