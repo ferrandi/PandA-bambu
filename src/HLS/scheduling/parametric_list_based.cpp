@@ -63,6 +63,7 @@
 #include "utility.hpp"
 #include "xml_document.hpp"
 
+#include <algorithm>
 #include <utility>
 
 PrioritySorter::PrioritySorter(refcount<priority_data<int>> _priority, const OpGraph& _op_graph)
@@ -2723,6 +2724,24 @@ DesignFlowStep_Status parametric_list_based::InternalExec()
       }
       else if(!loop->isInnermost())
       {
+         /// a nested loop that carries this loop's own request was not in the source: the compiler split the loop
+         /// into a nest because an iteration can end on more than one path, and the request went to both loops
+         const auto split_by_compiler =
+             std::any_of(loop->getSubLoops().begin(), loop->getSubLoops().end(), [&](const LoopConstRef& sub) {
+                if(!sub->isReducible())
+                {
+                   return false;
+                }
+                const auto& conf = bbg.CGetNodeInfo(sub->getHeader()).block->pipeline_conf;
+                return conf.mode == block->pipeline_conf.mode && conf.ii == block->pipeline_conf.ii;
+             });
+         if(split_by_compiler)
+         {
+            THROW_ERROR(request +
+                        " not possible: the compiler turned the loop into a loop nest because an iteration can end on "
+                        "more than one path (for example a counter updated in both branches of an if); rewrite the "
+                        "loop so that every iteration ends on the same path, for example with ?: instead of if/else");
+         }
          /// the front-end asked to fully unroll the nested loops: one remains when its trip count is not a
          /// compile-time constant or when it carries an unroll pragma of its own
          THROW_ERROR(request +

@@ -40,6 +40,48 @@ extern "C" int lp_nest_const(const int in[N], int n)
    return acc;
 }
 
+/* A pipelined loop alone in the body of its outer loop: from LLVM 16 the compiler merges the two loops into one, and
+ * the request moves to the merged loop (tested in bambu_specific_test7, which runs clang 16 and 19) */
+extern "C" int lp_perfect_nest(const int in[N])
+{
+   int acc = 0;
+   for(int i = 0; i < 4; ++i)
+   {
+      for(int j = 0; j < 8; ++j)
+      {
+#pragma HLS pipeline II=2
+         acc += in[i * 8 + j] * (j + 3);
+      }
+   }
+   return acc;
+}
+
+/* The counters are updated on two paths: the compiler splits the loop into a loop nest, so the request is an error
+ * (tested in bambu_specific_test7, which runs clang 16 and 19) */
+extern "C" int lp_split_counter(const int in[N], int n)
+{
+   static int x = 0, y = 0;
+   int acc = 0;
+   for(int i = 0; i < n; ++i)
+   {
+#pragma HLS pipeline II=1
+      if(x > 1 && y > 1)
+      {
+         acc += in[i];
+      }
+      if(x + 1 == 4)
+      {
+         x = 0;
+         y = y + 1 == 4 ? 0 : y + 1;
+      }
+      else
+      {
+         x = x + 1;
+      }
+   }
+   return acc;
+}
+
 extern "C" int lp_two_loops(const int in[N], int n)
 {
    int s = 0, p = 1;
