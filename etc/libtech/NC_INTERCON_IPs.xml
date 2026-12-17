@@ -2305,8 +2305,12 @@ generate
   begin : channel
     // The bus merger ORs its inputs. An idle master must contribute no bits.
     wire request = local_Mout_oe_ram[c] || local_Mout_we_ram[c];
-    wire [PAYLOAD_BITS-1:0] payload = {{(PAYLOAD_BITS-BITSIZE_local_Mout_tag){1&apos;b0}},
-                                       local_Mout_tag[c*BITSIZE_local_Mout_tag +: BITSIZE_local_Mout_tag]};
+    wire [PAYLOAD_BITS-1:0] payload;
+    assign payload[BITSIZE_local_Mout_tag-1:0] = local_Mout_tag[c*BITSIZE_local_Mout_tag +: BITSIZE_local_Mout_tag];
+    if(PAYLOAD_BITS &gt; BITSIZE_local_Mout_tag)
+    begin : pad_tag
+      assign payload[PAYLOAD_BITS-1:BITSIZE_local_Mout_tag] = {(PAYLOAD_BITS-BITSIZE_local_Mout_tag){1&apos;b0}};
+    end
     assign Mout_tag[c*BITSIZE_Mout_tag +: BITSIZE_Mout_tag] =
         request ? {OWNER_ID[OWNER_BITS-1:0], payload} : {BITSIZE_Mout_tag{1&apos;b0}};
 
