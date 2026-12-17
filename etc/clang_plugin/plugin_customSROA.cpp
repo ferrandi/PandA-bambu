@@ -4135,9 +4135,10 @@ llvm::PassPluginLibraryInfo getCustomSROAInfo()
 
                  // The statics of the inlined kernels are a memory recurrence across the iterations of the loop that
                  // now holds them: the position counters of a line buffer, and the banks of its window once CSROA
-                 // has partitioned it. Carry them in registers across the innermost loops: here the kernel loops
-                 // are unrolled, so the streaming loop is the innermost one, and the callees that referenced the
-                 // statics are gone.
+                 // has partitioned it. Carry them in registers across the outermost loop of each nest that allows
+                 // it (here the kernel loops are unrolled and the callees that referenced the statics are gone), so
+                 // that nothing is stored between the loops over the rows and the pixels and the nest can be
+                 // flattened.
                  {
                     FunctionPassManager FPM_Static;
                     FPM_Static.addPass(llvm::LoopSimplifyPass());
