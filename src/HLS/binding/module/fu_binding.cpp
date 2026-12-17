@@ -2641,6 +2641,7 @@ namespace
       {
          const auto oe = mod->find_member(MOUT_OE_PORT_NAME, port_vector_o_K, mod);
          if(!oe || oe->get_kind() != port_vector_o_K || !GetPointerS<port_o>(oe)->get_is_memory() ||
+            GetPointerS<port_o>(oe)->get_port_direction() != port_o::OUT ||
             GetPointerS<port_o>(oe)->get_ports_size() < 2U)
          {
             continue;
