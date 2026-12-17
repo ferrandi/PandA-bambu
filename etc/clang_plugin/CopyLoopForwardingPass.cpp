@@ -66,7 +66,8 @@ namespace
    /// Upper bounds of the enumeration that checks the region a copy loop writes: a larger copy is left alone.
    constexpr uint64_t maxEnumeratedIterations = 1u << 16;
    constexpr uint64_t maxRegionBytes = 1u << 20;
-   /// A forwarding or a stack move can enable another one (a chain of copies): the function is scanned again.
+   /// A forwarding or a stack move can enable another one (a chain of copies): the function is scanned again, up to
+   /// this many times. Each scan rewrites every copy it can, so this bounds the length of a chain, not the copies.
    constexpr unsigned maxRounds = 16;
 
    /// Affine address: base + offset + sum(step * iteration) over the loops of the nest.
@@ -721,13 +722,15 @@ namespace
    Value* createOffsetPointer(Value* base, int64_t offset, Type* type, Instruction* point)
    {
       IRBuilder<> builder(point);
+      if(!offset)
+      {
+         // With typed pointers, no cast at all when the types match.
+         return builder.CreatePointerCast(base, type);
+      }
       auto& ctx = point->getContext();
       const auto addressSpace = base->getType()->getPointerAddressSpace();
       Value* ptr = builder.CreatePointerCast(base, bytePointerType(ctx, addressSpace));
-      if(offset)
-      {
-         ptr = builder.CreateGEP(Type::getInt8Ty(ctx), ptr, builder.getInt64(static_cast<uint64_t>(offset)));
-      }
+      ptr = builder.CreateGEP(Type::getInt8Ty(ctx), ptr, builder.getInt64(static_cast<uint64_t>(offset)));
       return builder.CreatePointerCast(ptr, type);
    }
 
@@ -1135,6 +1138,12 @@ namespace
          {
             return false;
          }
+         // A call that accesses the source may not reach the destination too: once merged, the two would be one
+         // object, e.g. f(S_out, dst_in) would become f(dst, dst).
+         if(isa<CallBase>(access) && isModOrRefSet(AA.getModRefInfo(access, dstLoc)))
+         {
+            return false;
+         }
          // Nothing may access the destination between the access, which will use it, and the copy.
          if(mayAccessBetween(access, copyStart, dstLoc, false, AA, ignored))
          {
@@ -1173,30 +1182,45 @@ PreservedAnalyses CopyLoopForwardingPass::run(Function& F, FunctionAnalysisManag
       auto& SE = AM.getResult<ScalarEvolutionAnalysis>(F);
       auto& AA = AM.getResult<AAManager>(F);
       bool roundChanged = false;
+      // Every copy loop of the function is tried in one round. A rewrite leaves the analyses of the round stale only
+      // around it: the objects it copied between, whose uses it rewired, and the loop nest it emptied. The copies on
+      // them wait for the next round, as the copies that a rewrite exposes, the next link of a chain.
+      SmallPtrSet<const Value*, 16> rewrittenObjects;
+      SmallVector<const Loop*, 16> rewrittenLoops;
       for(auto* L : LI.getLoopsInPreorder())
       {
-         CopyLoop copy;
-         if(!recognizeCopyLoop(L, SE, DT, DL, copy))
+         if(llvm::any_of(rewrittenLoops, [&](const Loop* R) { return R->contains(L) || L->contains(R); }))
          {
             continue;
          }
+         CopyLoop copy;
+         if(!recognizeCopyLoop(L, SE, DT, DL, copy) || rewrittenObjects.count(copy.srcBase) ||
+            rewrittenObjects.count(copy.dstBase))
+         {
+            continue;
+         }
+         const Value* src = copy.srcBase;
+         const Value* dst = copy.dstBase;
          const auto bytes = copy.bytes;
          const auto elements = copy.copiedElements;
+         const char* how = nullptr;
          if(tryForwarding(copy, F, DT, AA, DL))
          {
-            copy.bytes = bytes;
-            copy.copiedElements = elements;
-            report(F, copy, "forwarding");
-            roundChanged = true;
-            break;
+            how = "forwarding";
          }
-         if(tryStackMove(copy, F, DT, PDT, AA, DL))
+         else if(tryStackMove(copy, F, DT, PDT, AA, DL))
+         {
+            how = "stack move";
+         }
+         if(how != nullptr)
          {
             copy.bytes = bytes;
             copy.copiedElements = elements;
-            report(F, copy, "stack move");
+            report(F, copy, how);
+            rewrittenObjects.insert(src);
+            rewrittenObjects.insert(dst);
+            rewrittenLoops.push_back(L);
             roundChanged = true;
-            break;
          }
       }
       if(!roundChanged)
