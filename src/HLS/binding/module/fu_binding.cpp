@@ -69,6 +69,7 @@
 #include <boost/algorithm/string/replace.hpp>
 
 #include <algorithm>
+#include <array>
 #include <filesystem>
 #include <fstream>
 #include <limits>
@@ -2669,6 +2670,9 @@ namespace
       const auto tech = HLS->HLS_D->get_technology_manager();
       const std::string cell = "memory_bus_tag_adapter";
       const auto library = tech->get_library(cell);
+      static const std::array<std::string, 6> port_names = {
+          MOUT_OE_PORT_NAME, MOUT_WE_PORT_NAME, MOUT_TAG_PORT_NAME, M_TAG_PORT_NAME, M_DATA_RDY_PORT_NAME,
+          M_BACK_PRESSURE_PORT_NAME};
       for(unsigned int id = 0; id < masters.size(); ++id)
       {
          const auto& master = masters[id];
@@ -2678,8 +2682,7 @@ namespace
          adapter->SetParameter("OWNER_BITS", STR(owner_bits));
          const auto oe = master->find_member(MOUT_OE_PORT_NAME, port_vector_o_K, master);
          const auto channels = GetPointerS<port_o>(oe)->get_ports_size();
-         for(const std::string name : {MOUT_OE_PORT_NAME, MOUT_WE_PORT_NAME, MOUT_TAG_PORT_NAME, M_TAG_PORT_NAME,
-                                       M_DATA_RDY_PORT_NAME, M_BACK_PRESSURE_PORT_NAME})
+         for(const auto& name : port_names)
          {
             const auto port = master->find_member(name, port_vector_o_K, master);
             const auto local = adapter->find_member("local_" + name, port_vector_o_K, adapter);
