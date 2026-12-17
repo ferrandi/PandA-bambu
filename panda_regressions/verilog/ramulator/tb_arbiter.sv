@@ -21,28 +21,35 @@ end
 wire [1:0] memory_ready, request_bp, response_bp;
 wire [1:0] inactive_response_bp;
 wire [127:0] memory_data;
-wire [11:0] bus_request_tag, bus_response_tag;
+wire [11:0] bus_request_tag, sibling_request_tag, bus_response_tag;
+wire [11:0] memory_request_tag = bus_request_tag | sibling_request_tag;
+wire [1:0] sibling_bus_oe, sibling_response_bp;
+wire [3:0] sibling_ready, sibling_tag;
+wire [255:0] sibling_data;
 wire [5:0] memory_tag;
 wire [1:0] local_ready, local_bp, bus_oe, bus_we;
 reg inject = 0;
 reg [11:0] injected_tag = 0;
 reg [1:0] injected_we = 0;
-// A controller (00) and two forks (01 and 10) share the bus. This fork uses
-// three bits of a four-bit payload, including the low context bit.
-memory_bus_tag_adapter #(.OWNER_BITS(2), .OWNER_ID(1),
- .PORTSIZE_Mout_oe_ram(2), .PORTSIZE_Mout_we_ram(2), .PORTSIZE_Mout_tag(2),
- .PORTSIZE_M_tag(2), .PORTSIZE_M_DataRdy(2), .PORTSIZE_M_back_pressure(2),
- .PORTSIZE_local_Mout_oe_ram(2), .PORTSIZE_local_Mout_we_ram(2), .PORTSIZE_local_Mout_tag(2),
- .PORTSIZE_local_M_tag(2), .PORTSIZE_local_M_DataRdy(2), .PORTSIZE_local_M_back_pressure(2),
- .BITSIZE_local_Mout_tag(3), .BITSIZE_local_M_tag(3), .BITSIZE_Mout_tag(6), .BITSIZE_M_tag(6)) adapter(
- .local_Mout_oe_ram(oe), .local_Mout_we_ram(injected_we), .local_Mout_tag(request_tag),
- .Mout_oe_ram(bus_oe), .Mout_we_ram(bus_we), .Mout_tag(bus_request_tag),
- .M_tag(inject ? injected_tag : bus_response_tag),
- .M_DataRdy(inject ? 2'b11 : memory_ready & {2{!hold_responses}}),
- .local_M_DataRdy(local_ready), .local_M_tag(memory_tag),
- .local_M_back_pressure(local_bp), .M_back_pressure(response_bp));
 wire [3:0] ready, tag;
 wire [255:0] data;
+wire [11:0] response_tag = inject ? injected_tag : bus_response_tag;
+wire [1:0] response_ready = inject ? 2'b11 : memory_ready & {2{!hold_responses}};
+
+// Both pipelined forks receive the same responses through separate adapters.
+// Owner 00 is reserved for the controller. Each fork uses three of four payload bits.
+tb_arbiter_fork #(.OWNER_ID(1)) first_fork(
+ .clock(clock), .reset(reset), .oe(oe), .we(injected_we), .request_tag(request_tag),
+ .bus_oe(bus_oe), .bus_we(bus_we), .bus_request_tag(bus_request_tag),
+ .response_tag(response_tag), .response_ready(response_ready), .memory_data(memory_data),
+ .memory_tag(memory_tag), .local_ready(local_ready), .local_bp(local_bp), .response_bp(response_bp),
+ .ready(ready), .tag(tag), .data(data));
+tb_arbiter_fork #(.OWNER_ID(2)) sibling_fork(
+ .clock(clock), .reset(reset), .oe(2'b00), .we(2'b00), .request_tag(request_tag),
+ .bus_oe(sibling_bus_oe), .bus_we(), .bus_request_tag(sibling_request_tag),
+ .response_tag(response_tag), .response_ready(response_ready), .memory_data(memory_data),
+ .memory_tag(), .local_ready(), .local_bp(), .response_bp(sibling_response_bp),
+ .ready(sibling_ready), .tag(sibling_tag), .data(sibling_data));
 
 // Two masters share a one-bit owner field. Echo the OR-merged request tags
 // to both adapters, with the fork asking to stall both response channels.
@@ -100,10 +107,152 @@ TestbenchMEMRamulatorIntegrated #(.index(0), .QUEUE_SIZE(DEPTH),
  .BITSIZE_M_tag(12), .BITSIZE_M_DataRdy(2), .BITSIZE_M_Rdata_ram(128),
  .BITSIZE_M_back_pressure(2), .BITSIZE_Mout_back_pressure(2)) memory(
  .clock(clock), .reset(reset), .setup_port(setup_port), .done_port(done_port),
- .Mout_oe_ram(bus_oe), .Mout_we_ram(2'b0), .Mout_addr_ram(addr), .Mout_Wdata_ram(128'b0),
- .Mout_data_ram_size({7'd64,7'd64}), .Mout_tag(bus_request_tag), .Mout_back_pressure(request_bp),
+ .Mout_oe_ram(bus_oe | sibling_bus_oe), .Mout_we_ram(2'b0), .Mout_addr_ram(addr), .Mout_Wdata_ram(128'b0),
+ .Mout_data_ram_size({7'd64,7'd64}), .Mout_tag(memory_request_tag), .Mout_back_pressure(request_bp),
  .M_DataRdy(memory_ready), .M_Rdata_ram(memory_data), .M_tag(bus_response_tag),
- .M_back_pressure(hold_responses ? 2'b11 : response_bp | inactive_response_bp));
+ .M_back_pressure(hold_responses ? 2'b11 : response_bp | sibling_response_bp | inactive_response_bp));
+// Inactive fork-call arbiters share the bus response inputs and merge their
+// backpressure outputs. Their stale selectors must not stall another fork.
+Arbiter_connection_interface #(.ARBITER_TYPE(1), .INNER_TAG(0), .IS_PIPELINED(0),
+ .SELECTOR_SIZE(2), .PORTSIZE_Mout_oe_ram(4), .PORTSIZE_Mout_we_ram(4),
+ .PORTSIZE_Mout_addr_ram(4), .PORTSIZE_Mout_Wdata_ram(4), .PORTSIZE_Mout_data_ram_size(4),
+ .PORTSIZE_M_DataRdy(2), .BITSIZE_M_Rdata_ram(64), .PORTSIZE_M_Rdata_ram(2),
+ .BITSIZE_M_tag(3), .PORTSIZE_M_tag(2), .PORTSIZE_Mout_oe_ram_out(2),
+ .PORTSIZE_Mout_we_ram_out(2), .PORTSIZE_Mout_addr_ram_out(2),
+ .PORTSIZE_Mout_Wdata_ram_out(2), .PORTSIZE_Mout_data_ram_size_out(2),
+ .PORTSIZE_M_DataRdy_out(4), .BITSIZE_M_Rdata_ram_out(64), .PORTSIZE_M_Rdata_ram_out(4),
+ .PORTSIZE_M_back_pressure(2), .PORTSIZE_Mout_back_pressure(4),
+ .PORTSIZE_Mout_back_pressure_out(2)) inactive_dut(
+ .clock(clock), .reset(reset), .Mout_oe_ram(4'b0), .Mout_we_ram(4'b0),
+ .Mout_addr_ram(4'b0), .Mout_Wdata_ram(4'b0), .Mout_data_ram_size(4'b0),
+ .Mout_tag(1'b0), .Mout_back_pressure_out(2'b0),
+ .M_DataRdy(memory_ready & {2{!hold_responses}}), .M_tag(memory_tag), .M_Rdata_ram(memory_data),
+ .M_back_pressure(inactive_response_bp));
+always @(posedge clock)
+begin : check
+ integer port_index, t, delivered;
+ if(!reset && !hold_responses)
+ begin
+  if(inactive_response_bp !== 0) $fatal(1,"Inactive arbiter stalled another fork's response");
+  if(sibling_response_bp !== 0) $fatal(1,"Sibling stalled another fork");
+  if(sibling_ready !== 0) $fatal(1,"Local response leaked into sibling");
+  delivered = 0;
+  if(response_bp != 0)
+  begin
+   if(response_bp !== (collisions%2==0 ? 2'b10 : 2'b01)) $fatal(1,"Round-robin fairness");
+   collisions = collisions + 1;
+  end
+  for(port_index=0; port_index<4; port_index=port_index+1)
+  begin
+   if(ready[port_index])
+   begin
+    t = port_index*2 + tag[port_index];
+    if(!pending[t]) $fatal(1,"Unexpected/duplicate response tag=%0d",t);
+    if(data[port_index*64+:64] !== expected[t]) $fatal(1,"Corrupted response tag=%0d",t);
+    pending[t] = 0;
+    completed = completed + 1;
+    delivered = delivered + 1;
+   end
+  end
+  if(delivered==2) parallel_responses = parallel_responses + 1;
+ end
+end
+initial
+begin : run
+ integer round_index, channel, t, index;
+ if((m_next(1) & 255) != 2) $fatal(1,"MDPI setup");
+ for(t=0;t<8;t=t+1) pending[t]=0;
+ repeat(3) @(negedge clock);
+ reset=0; setup_port=1;
+ repeat(2) @(negedge clock);
+ setup_port=0;
+ // Two controller completions with identical tags must neither advance the
+ // round-robin arbiter nor appear as a completion of requester zero.
+ inject=1;
+ injected_we=2'b10;
+ #1;
+ if(bus_request_tag !== {6'b01_0000,6'b00_0000} || bus_we !== 2'b10) $fatal(1,"Write/idle tag");
+ if(ready !== 0 || local_bp !== 0 || response_bp !== 0 || sibling_ready !== 0 || sibling_response_bp !== 0)
+   $fatal(1,"Controller response leaked into fork");
+ @(negedge clock);
+ injected_we=0;
+ injected_tag={6'b10_0110,6'b01_0110};
+ #1;
+ if(local_ready !== 2'b01 || ready !== 4'b1000 || local_bp !== 0) $fatal(1,"Sibling response collision");
+ if(sibling_ready !== 4'b1000 || sibling_tag[3] !== 0 || sibling_response_bp !== 0)
+   $fatal(1,"Sibling lost its context on channel 1");
+ injected_tag={6'b01_0111,6'b10_0111};
+ #1;
+ if(local_ready !== 2'b10 || ready !== 4'b1000 || tag[3] !== 1 || local_bp !== 0) $fatal(1,"Lost context");
+ // The same local tag must complete independently at both forks on either channel.
+ if(sibling_ready !== 4'b1000 || sibling_tag[3] !== 1 || sibling_response_bp !== 0)
+   $fatal(1,"Sibling lost its context on channel 0");
+ injected_tag={6'b10_0110,6'b10_0111};
+ #1;
+ if(ready !== 0 || response_bp !== 0 || sibling_ready !== 4'b1000 || sibling_response_bp !== 2'b10)
+   $fatal(1,"Sibling collision was not isolated");
+ inject=0;
+ for(round_index=0;round_index<8;round_index=round_index+1)
+ begin
+  hold_responses=1;
+  for(channel=0;channel<2;channel=channel+1)
+  begin
+   t = channel==0 ? 6 : (round_index%2==0 ? 7 : 3);
+   request_tag_next[channel*3+:3] = t;
+   index = round_index*32 + channel*16;
+   addr_next[channel*64+:64] = 64'h40000000 + index*4;
+   expected[t] = {((index+1) ^ 32'h13579bdf), (index ^ 32'h13579bdf)};
+   pending[t]=1;
+  end
+  oe_next=2'b11;
+  @(negedge clock);
+  @(posedge clock);
+  if(memory_request_tag !== {2'b01,1'b0,request_tag[5:3],2'b01,1'b0,request_tag[2:0]})
+    $fatal(1,"Incorrect owner prefix or padding");
+  if(request_bp!=0) $fatal(1,"Unexpected request stall");
+  oe_next=0;
+  @(negedge clock);
+  wait(memory_ready==2'b11);
+  @(negedge clock); hold_responses=0;
+  wait(completed==(round_index+1)*2);
+  @(negedge clock);
+  #1;
+ end
+ if(collisions!=4 || parallel_responses!=4) $fatal(1,"Missing collision/parallel coverage");
+ done_port=1;
+ $display("PASS real Ramulator response arbitration: collisions=%0d parallel=%0d",collisions,parallel_responses);
+ $finish;
+end
+initial begin #100000; $fatal(1,"Response arbiter timeout"); end
+endmodule
+
+// Drive requests at the fork's bus boundary and exercise its complete response path.
+module tb_arbiter_fork #(parameter OWNER_ID = 1)(
+ input wire clock, reset,
+ input wire [1:0] oe, we,
+ input wire [5:0] request_tag,
+ output wire [1:0] bus_oe, bus_we,
+ output wire [11:0] bus_request_tag,
+ input wire [11:0] response_tag,
+ input wire [1:0] response_ready,
+ input wire [127:0] memory_data,
+ output wire [5:0] memory_tag,
+ output wire [1:0] local_ready, local_bp, response_bp,
+ output wire [3:0] ready, tag,
+ output wire [255:0] data);
+memory_bus_tag_adapter #(.OWNER_BITS(2), .OWNER_ID(OWNER_ID),
+ .PORTSIZE_Mout_oe_ram(2), .PORTSIZE_Mout_we_ram(2), .PORTSIZE_Mout_tag(2),
+ .PORTSIZE_M_tag(2), .PORTSIZE_M_DataRdy(2), .PORTSIZE_M_back_pressure(2),
+ .PORTSIZE_local_Mout_oe_ram(2), .PORTSIZE_local_Mout_we_ram(2), .PORTSIZE_local_Mout_tag(2),
+ .PORTSIZE_local_M_tag(2), .PORTSIZE_local_M_DataRdy(2), .PORTSIZE_local_M_back_pressure(2),
+ .BITSIZE_local_Mout_tag(3), .BITSIZE_local_M_tag(3), .BITSIZE_Mout_tag(6), .BITSIZE_M_tag(6)) adapter(
+ .local_Mout_oe_ram(oe), .local_Mout_we_ram(we), .local_Mout_tag(request_tag),
+ .Mout_oe_ram(bus_oe), .Mout_we_ram(bus_we), .Mout_tag(bus_request_tag),
+ .M_tag(response_tag),
+ .M_DataRdy(response_ready),
+ .local_M_DataRdy(local_ready), .local_M_tag(memory_tag),
+ .local_M_back_pressure(local_bp), .M_back_pressure(response_bp));
+
 Arbiter_connection_interface #(.ARBITER_TYPE(1),
     .INNER_TAG(1),
     .SELECTOR_SIZE(2),
@@ -155,105 +304,4 @@ Arbiter_connection_interface #(.ARBITER_TYPE(1),
  .Mout_data_ram_size(28'b0),.Mout_tag(4'b0),.Mout_back_pressure_out(2'b0),
  .M_DataRdy(local_ready),.M_tag(memory_tag),.M_Rdata_ram(memory_data),
  .M_back_pressure(local_bp), .M_DataRdy_out(ready),.M_tag_out(tag),.M_Rdata_ram_out(data));
-// Inactive fork-call arbiters share the bus response inputs and merge their
-// backpressure outputs. Their stale selectors must not stall another fork.
-Arbiter_connection_interface #(.ARBITER_TYPE(1), .INNER_TAG(0), .IS_PIPELINED(0),
- .SELECTOR_SIZE(2), .PORTSIZE_Mout_oe_ram(4), .PORTSIZE_Mout_we_ram(4),
- .PORTSIZE_Mout_addr_ram(4), .PORTSIZE_Mout_Wdata_ram(4), .PORTSIZE_Mout_data_ram_size(4),
- .PORTSIZE_M_DataRdy(2), .BITSIZE_M_Rdata_ram(64), .PORTSIZE_M_Rdata_ram(2),
- .BITSIZE_M_tag(3), .PORTSIZE_M_tag(2), .PORTSIZE_Mout_oe_ram_out(2),
- .PORTSIZE_Mout_we_ram_out(2), .PORTSIZE_Mout_addr_ram_out(2),
- .PORTSIZE_Mout_Wdata_ram_out(2), .PORTSIZE_Mout_data_ram_size_out(2),
- .PORTSIZE_M_DataRdy_out(4), .BITSIZE_M_Rdata_ram_out(64), .PORTSIZE_M_Rdata_ram_out(4),
- .PORTSIZE_M_back_pressure(2), .PORTSIZE_Mout_back_pressure(4),
- .PORTSIZE_Mout_back_pressure_out(2)) inactive_dut(
- .clock(clock), .reset(reset), .Mout_oe_ram(4'b0), .Mout_we_ram(4'b0),
- .Mout_addr_ram(4'b0), .Mout_Wdata_ram(4'b0), .Mout_data_ram_size(4'b0),
- .Mout_tag(1'b0), .Mout_back_pressure_out(2'b0),
- .M_DataRdy(memory_ready & {2{!hold_responses}}), .M_tag(memory_tag), .M_Rdata_ram(memory_data),
- .M_back_pressure(inactive_response_bp));
-always @(posedge clock)
-begin : check
- integer port_index, t, delivered;
- if(!reset && !hold_responses)
- begin
-  if(inactive_response_bp !== 0) $fatal(1,"Inactive arbiter stalled another fork's response");
-  delivered = 0;
-  if(response_bp != 0)
-  begin
-   if(response_bp !== (collisions%2==0 ? 2'b10 : 2'b01)) $fatal(1,"Round-robin fairness");
-   collisions = collisions + 1;
-  end
-  for(port_index=0; port_index<4; port_index=port_index+1)
-  begin
-   if(ready[port_index])
-   begin
-    t = port_index*2 + tag[port_index];
-    if(!pending[t]) $fatal(1,"Unexpected/duplicate response tag=%0d",t);
-    if(data[port_index*64+:64] !== expected[t]) $fatal(1,"Corrupted response tag=%0d",t);
-    pending[t] = 0;
-    completed = completed + 1;
-    delivered = delivered + 1;
-   end
-  end
-  if(delivered==2) parallel_responses = parallel_responses + 1;
- end
-end
-initial
-begin : run
- integer round_index, channel, t, index;
- if((m_next(1) & 255) != 2) $fatal(1,"MDPI setup");
- for(t=0;t<8;t=t+1) pending[t]=0;
- repeat(3) @(negedge clock);
- reset=0; setup_port=1;
- repeat(2) @(negedge clock);
- setup_port=0;
- // Two controller completions with identical tags must neither advance the
- // round-robin arbiter nor appear as a completion of requester zero.
- inject=1;
- injected_we=2'b10;
- #1;
- if(bus_request_tag !== {6'b01_0000,6'b00_0000} || bus_we !== 2'b10) $fatal(1,"Write/idle tag");
- if(ready !== 0 || local_bp !== 0 || response_bp !== 0) $fatal(1,"Controller response leaked into fork");
- @(negedge clock);
- injected_we=0;
- injected_tag={6'b10_0110,6'b01_0110};
- #1;
- if(local_ready !== 2'b01 || ready !== 4'b1000 || local_bp !== 0) $fatal(1,"Sibling response collision");
- injected_tag={6'b01_0111,6'b10_0111};
- #1;
- if(local_ready !== 2'b10 || ready !== 4'b1000 || tag[3] !== 1 || local_bp !== 0) $fatal(1,"Lost context");
- inject=0;
- for(round_index=0;round_index<8;round_index=round_index+1)
- begin
-  hold_responses=1;
-  for(channel=0;channel<2;channel=channel+1)
-  begin
-   t = channel==0 ? 6 : (round_index%2==0 ? 7 : 3);
-   request_tag_next[channel*3+:3] = t;
-   index = round_index*32 + channel*16;
-   addr_next[channel*64+:64] = 64'h40000000 + index*4;
-   expected[t] = {((index+1) ^ 32'h13579bdf), (index ^ 32'h13579bdf)};
-   pending[t]=1;
-  end
-  oe_next=2'b11;
-  @(negedge clock);
-  @(posedge clock);
-  if(bus_request_tag !== {2'b01,1'b0,request_tag[5:3],2'b01,1'b0,request_tag[2:0]})
-    $fatal(1,"Incorrect owner prefix or padding");
-  if(request_bp!=0) $fatal(1,"Unexpected request stall");
-  oe_next=0;
-  @(negedge clock);
-  wait(memory_ready==2'b11);
-  @(negedge clock); hold_responses=0;
-  wait(completed==(round_index+1)*2);
-  @(negedge clock);
-  #1;
- end
- if(collisions!=4 || parallel_responses!=4) $fatal(1,"Missing collision/parallel coverage");
- done_port=1;
- $display("PASS real Ramulator response arbitration: collisions=%0d parallel=%0d",collisions,parallel_responses);
- $finish;
-end
-initial begin #100000; $fatal(1,"Response arbiter timeout"); end
 endmodule
