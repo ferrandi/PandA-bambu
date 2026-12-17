@@ -35,6 +35,7 @@
 #include <clang/AST/ASTConsumer.h>
 #include <clang/AST/ASTContext.h>
 #include <clang/AST/DeclCXX.h>
+#include <clang/AST/DeclFriend.h>
 #include <clang/AST/GlobalDecl.h>
 #include <clang/AST/Mangle.h>
 #include <clang/AST/RecordLayout.h>
@@ -67,6 +68,7 @@
 #include <regex>
 #include <set>
 #include <string>
+#include <tuple>
 #include <vector>
 
 #define REWRITE_REGEX
@@ -290,6 +292,11 @@ struct pragma_line_t
    // attribute map is intentionally keyed by name and therefore only keeps
    // the last spelling of a duplicate; O/D need occurrence-level validation.
    std::vector<std::pair<key_loc_t, std::string>> axi_profile_attrs;
+   // Function whose body was being parsed when the pragma was read, if any. The bodies of the member functions defined
+   // in a class are parsed after the class: the pragmas inside them have no owner.
+   const FunctionDecl* owner = nullptr;
+   // Canonical declaration of the function the pragma is written for, once known: see HLSASTConsumer::PragmaTarget
+   const FunctionDecl* target = nullptr;
 
    pragma_line_t(Preprocessor* _PP, const SourceLocation& _pragmaLoc, const std::string& _id,
                  const SourceLocation& _loc)
@@ -307,8 +314,20 @@ enum ParseAction
 
 #define DEBUG_TYPE "hls-pragmas"
 
+using reported_diag_t = std::tuple<unsigned, int, std::string>;
+
+/// When set, a diagnostic with the same location, level and message as one already reported is dropped. The pragmas of
+/// a function template are analyzed again for each instantiation, and would otherwise report the same problem once per
+/// instantiation.
+static std::set<reported_diag_t>* ReportedDiagnostics = nullptr;
+
 static void Report(DiagnosticsEngine& D, const SourceLocation& loc, DiagnosticsEngine::Level level, StringRef msg)
 {
+   if(ReportedDiagnostics &&
+      !ReportedDiagnostics->emplace(loc.getRawEncoding(), static_cast<int>(level), msg.str()).second)
+   {
+      return;
+   }
    D.Report(loc, D.getCustomDiagID(level, "%0")).AddString(msg);
 }
 
@@ -399,6 +418,7 @@ class HLSPragmaHandler : public PragmaHandler
  private:
    const HLSPragmaParserSet& _parsers;
    std::list<pragma_line_t>& _pragmas;
+   CompilerInstance& _CI;
 
    inline void Report(Preprocessor& PP, const SourceLocation& loc, DiagnosticsEngine::Level level, StringRef msg) const
    {
@@ -406,8 +426,9 @@ class HLSPragmaHandler : public PragmaHandler
    }
 
  public:
-   HLSPragmaHandler(StringRef name, const HLSPragmaParserSet& parsers, std::list<pragma_line_t>& pragmas)
-       : PragmaHandler(name), _parsers(parsers), _pragmas(pragmas)
+   HLSPragmaHandler(StringRef name, const HLSPragmaParserSet& parsers, std::list<pragma_line_t>& pragmas,
+                    CompilerInstance& CI)
+       : PragmaHandler(name), _parsers(parsers), _pragmas(pragmas), _CI(CI)
    {
    }
 
@@ -433,6 +454,10 @@ class HLSPragmaHandler : public PragmaHandler
             return;
          }
          pragma_line_t p(&PP, pragmaLoc, pragma_class, Tok.getLocation());
+         if(_CI.hasSema())
+         {
+            p.owner = _CI.getSema().getCurFunctionDecl();
+         }
          for(PP.Lex(Tok); Tok.isNot(tok::eod);)
          {
             if(Tok.isOneOf(tok::identifier, tok::raw_identifier, tok::kw_register))
@@ -565,6 +590,15 @@ class HLSPragmaAnalyzer
    }
 
    /**
+    * @brief Return true if the pragma needs the body of the function: a declaration without a body leaves it pending
+    * for the definition of the same function.
+    */
+   virtual bool requiresDefinition() const
+   {
+      return false;
+   }
+
+   /**
     * @brief Called for each function declaration after all associated pragmas have been analyzed
     *
     * @param FD Function declaration
@@ -574,11 +608,118 @@ class HLSPragmaAnalyzer
    }
 };
 
+/// True when the attributes of a loop already carry an unroll request: '#pragma clang loop unroll(...)',
+/// '#pragma unroll'/'#pragma nounroll' or '#pragma HLS unroll', with or without a factor.
+static bool HasUnrollHint(ArrayRef<const Attr*> attrs)
+{
+   for(const auto* attr : attrs)
+   {
+      if(const auto* hint = dyn_cast<LoopHintAttr>(attr))
+      {
+         if(hint->getOption() == LoopHintAttr::Unroll || hint->getOption() == LoopHintAttr::UnrollCount)
+         {
+            return true;
+         }
+      }
+   }
+   return false;
+}
+
+static bool IsLoop(const Stmt* S)
+{
+   return isa<ForStmt>(S) || isa<WhileStmt>(S) || isa<DoStmt>(S) || isa<CXXForRangeStmt>(S);
+}
+
+static LoopHintAttr* CreateFullUnrollHint(ASTContext& ctx)
+{
+#if PANDA_LLVM_CLANG_MAJOR >= 10
+   return LoopHintAttr::CreateImplicit(ctx, LoopHintAttr::Unroll, LoopHintAttr::Full, nullptr);
+#else
+   return LoopHintAttr::CreateImplicit(ctx, LoopHintAttr::Pragma_clang_loop, LoopHintAttr::Unroll, LoopHintAttr::Full,
+                                       nullptr);
+#endif
+}
+
+/// Gives every loop below the statement held in slot, nested loops included, the hint that
+/// '#pragma clang loop unroll(full)' produces, unless the loop already carries an unroll request: that one is the
+/// user's choice and is kept. The loop is wrapped in an AttributedStmt that replaces it in its parent, so CodeGen
+/// emits llvm.loop.unroll.full and the LLVM unroller replicates the loop when its trip count is a compile-time
+/// constant. Lambdas and blocks are separate functions and are not entered.
+static void RequestFullUnroll(ASTContext& ctx, Stmt*& slot)
+{
+   auto* S = slot;
+   if(!S || isa<LambdaExpr>(S) || isa<BlockExpr>(S))
+   {
+      return;
+   }
+   auto* AS = dyn_cast<AttributedStmt>(S);
+   auto* loop = AS ? AS->getSubStmt() : S;
+   if(!IsLoop(loop))
+   {
+      for(auto& child : S->children())
+      {
+         RequestFullUnroll(ctx, child);
+      }
+      return;
+   }
+   // The nested loops first: the loop statement itself stays in place, only its parent slot changes.
+   for(auto& child : loop->children())
+   {
+      RequestFullUnroll(ctx, child);
+   }
+   if(AS)
+   {
+      if(!HasUnrollHint(AS->getAttrs()))
+      {
+         SmallVector<const Attr*, 4> attrs(AS->getAttrs().begin(), AS->getAttrs().end());
+         attrs.push_back(CreateFullUnrollHint(ctx));
+         slot = AttributedStmt::Create(ctx, AS->getAttrLoc(), attrs, loop);
+      }
+      return;
+   }
+   const Attr* attrs[] = {CreateFullUnrollHint(ctx)};
+   slot = AttributedStmt::Create(ctx,
+#if PANDA_LLVM_CLANG_MAJOR >= 7
+                                 S->getBeginLoc(),
+#else
+                                 S->getLocStart(),
+#endif
+                                 attrs, S);
+}
+
 class PipelineHLSPragmaHandler : public HLSPragmaAnalyzer, public HLSPragmaParser
 {
+   int _parseAction;
+
+   /// A function pipelined as a whole is scheduled as one acyclic body that starts a new invocation every II cycles,
+   /// so its loops are fully unrolled.
+   void unrollLoops(FunctionDecl* FD) const
+   {
+      if(!(_parseAction & ParseAction_Optimize))
+      {
+         return;
+      }
+      if(auto* body = FD->getBody())
+      {
+         RequestFullUnroll(FD->getASTContext(), body);
+      }
+   }
+
+   static bool isPipelineOff(const attr_map_t& attrs)
+   {
+      const auto it = attrs.find(key_loc_t("pipeline_style", SourceLocation()));
+      return it != attrs.end() && it->second == "off";
+   }
+
    bool isFunctionScope(const FunctionDecl* FD, const clang::SourceLocation& pragmaLoc) const
    {
-      for(const auto& stmt : FD->getBody()->children())
+      // A definition whose body is not parsed yet (late template parsing) cannot be checked.
+      const auto* body = FD->getBody();
+      if(!body)
+      {
+         return false;
+      }
+      for(const auto& stmt : body->children())
       {
          const auto endLoc =
 #if PANDA_LLVM_CLANG_MAJOR >= 7
@@ -600,8 +741,9 @@ class PipelineHLSPragmaHandler : public HLSPragmaAnalyzer, public HLSPragmaParse
    }
 
  public:
-   PipelineHLSPragmaHandler(ASTContext& ctx, PrintingPolicy& pp, std::map<std::string, func_attr_t>& func_attributes)
-       : HLSPragmaAnalyzer(ctx, pp, func_attributes), HLSPragmaParser()
+   PipelineHLSPragmaHandler(ASTContext& ctx, PrintingPolicy& pp, int ParseAction,
+                            std::map<std::string, func_attr_t>& func_attributes)
+       : HLSPragmaAnalyzer(ctx, pp, func_attributes), HLSPragmaParser(), _parseAction(ParseAction)
    {
    }
    ~PipelineHLSPragmaHandler() = default;
@@ -613,9 +755,13 @@ class PipelineHLSPragmaHandler : public HLSPragmaAnalyzer, public HLSPragmaParse
          ReportError(p.pragmaLoc, "Loop pipelining pragma not supported.");
          return;
       }
-      auto& func_attr = GetFuncAttr(FD).attrs;
+      // On a function template the pragma is only checked, and its loops are given the unroll requests that the
+      // instantiations inherit: the consumer analyzes the pragma again for each instantiation, which records it.
+      attr_map_t pattern_attrs;
+      auto& func_attr = FD->isDependentContext() ? pattern_attrs : GetFuncAttr(FD).attrs;
       for(const auto& attr : p.attrs)
       {
+         auto value = attr.second;
          if(iequals(attr.first.id, "style"))
          {
             if(!(iequals(attr.second, "stp") || iequals(attr.second, "flp") || iequals(attr.second, "frp")))
@@ -625,10 +771,16 @@ class PipelineHLSPragmaHandler : public HLSPragmaAnalyzer, public HLSPragmaParse
          }
          else if(iequals(attr.first.id, "II"))
          {
-            if(std::stoi(attr.second) <= 0)
+            // The initiation interval is read back as an unsigned: reject what does not fit instead of letting it
+            // saturate or wrap.
+            std::uint32_t ii = 0;
+            if(panda::utility::parse_bounded_ascii_decimal(attr.second, 1U, std::numeric_limits<std::uint32_t>::max(),
+                                                           ii) != panda::utility::bounded_decimal_result::valid)
             {
-               ReportError(attr.first.loc, "Pipelining initiation interval must be a positive integer value");
+               ReportError(attr.first.loc, "Pipelining initiation interval must be an integer in [1,4294967295]");
+               continue;
             }
+            value = std::to_string(ii);
          }
          else if(iequals(attr.first.id, "off"))
          {
@@ -644,7 +796,7 @@ class PipelineHLSPragmaHandler : public HLSPragmaAnalyzer, public HLSPragmaParse
             ReportError(attr.first.loc, "Unexpected attribute");
             continue;
          }
-         auto it_new = func_attr.emplace(key_loc_t("pipeline_" + to_lower(attr.first.id), attr.first.loc), attr.second);
+         auto it_new = func_attr.emplace(key_loc_t("pipeline_" + to_lower(attr.first.id), attr.first.loc), value);
          if(!it_new.second)
          {
             ReportDuplicate(attr.first.loc, it_new.first->first.loc,
@@ -653,6 +805,20 @@ class PipelineHLSPragmaHandler : public HLSPragmaAnalyzer, public HLSPragmaParse
       }
       func_attr.emplace(key_loc_t("pipeline_ii", p.loc), "1");
       func_attr.emplace(key_loc_t("pipeline_style", p.loc), "frp");
+      if(!isPipelineOff(func_attr))
+      {
+         unrollLoops(FD);
+      }
+   }
+
+   bool allowDependentFunctionDecl() const override
+   {
+      return true;
+   }
+
+   bool requiresDefinition() const override
+   {
+      return true;
    }
 
    static const char* PragmaKeyword;
@@ -661,6 +827,22 @@ const char* PipelineHLSPragmaHandler::PragmaKeyword = "pipeline";
 
 class InlineHLSPragmaHandler : public HLSPragmaAnalyzer, public HLSPragmaParser
 {
+   /// The pragma of a function template is analyzed on the template and again on each instantiation, which may already
+   /// carry the attribute instantiated from the template.
+   static void addAlwaysInline(FunctionDecl* FD)
+   {
+      if(FD->hasAttr<AlwaysInlineAttr>())
+      {
+         return;
+      }
+#if PANDA_LLVM_CLANG_MAJOR >= 10
+      FD->addAttr(AlwaysInlineAttr::CreateImplicit(FD->getASTContext()));
+#else
+      FD->addAttr(
+          AlwaysInlineAttr::CreateImplicit(FD->getASTContext(), AlwaysInlineAttr::Spelling::Keyword_forceinline));
+#endif
+   }
+
  public:
    InlineHLSPragmaHandler(ASTContext& ctx, PrintingPolicy& pp, std::map<std::string, func_attr_t>& func_attributes)
        : HLSPragmaAnalyzer(ctx, pp, func_attributes), HLSPragmaParser()
@@ -680,17 +862,15 @@ class InlineHLSPragmaHandler : public HLSPragmaAnalyzer, public HLSPragmaParser
          const auto& attr = *p.attrs.begin();
          if(iequals(attr.first.id, "recursive"))
          {
-#if PANDA_LLVM_CLANG_MAJOR >= 10
-            FD->addAttr(AlwaysInlineAttr::CreateImplicit(FD->getASTContext()));
-#else
-            FD->addAttr(
-                AlwaysInlineAttr::CreateImplicit(FD->getASTContext(), AlwaysInlineAttr::Spelling::Keyword_forceinline));
-#endif
+            addAlwaysInline(FD);
             FD->dropAttr<NoInlineAttr>();
          }
          else if(iequals(attr.first.id, "off"))
          {
-            FD->addAttr(NoInlineAttr::CreateImplicit(FD->getASTContext()));
+            if(!FD->hasAttr<NoInlineAttr>())
+            {
+               FD->addAttr(NoInlineAttr::CreateImplicit(FD->getASTContext()));
+            }
             FD->dropAttr<AlwaysInlineAttr>();
          }
          else
@@ -705,12 +885,7 @@ class InlineHLSPragmaHandler : public HLSPragmaAnalyzer, public HLSPragmaParser
       }
       else
       {
-#if PANDA_LLVM_CLANG_MAJOR >= 10
-         FD->addAttr(AlwaysInlineAttr::CreateImplicit(FD->getASTContext()));
-#else
-         FD->addAttr(
-             AlwaysInlineAttr::CreateImplicit(FD->getASTContext(), AlwaysInlineAttr::Spelling::Keyword_forceinline));
-#endif
+         addAlwaysInline(FD);
          if(!FD->isDependentContext())
          {
             GetFuncAttr(FD).attrs.emplace(key_loc_t("inline", p.loc), "self");
@@ -2357,6 +2532,21 @@ class HLSASTConsumer : public ASTConsumer
    std::list<pragma_line_t> _pragmas;
    std::set<const FunctionDecl*> _validatedTopFunctions;
 
+   /// Pragma lines written in a function template (or in a member function of a class template), owned by the
+   /// template: they are analyzed again for every instantiation.
+   struct template_pragmas_t
+   {
+      std::list<pragma_line_t> lines;
+      /// Number of leading lines already analyzed on the dependent template pattern
+      std::list<pragma_line_t>::size_type analyzedOnPattern = 0;
+   };
+   /// Pragma lines of each function template, by canonical declaration of the template pattern
+   std::map<const FunctionDecl*, template_pragmas_t> _templatePragmas;
+   /// Instantiations, by canonical declaration, that the pragma lines of their template were already analyzed for
+   std::set<const FunctionDecl*> _analyzedInstantiations;
+   /// Diagnostics reported while analyzing pragma lines: see ReportedDiagnostics
+   std::set<reported_diag_t> _reportedDiagnostics;
+
    std::map<std::string, func_attr_t> _func_attributes;
 
    HLSPragmaHandler::HLSPragmaParserSet _parsers;
@@ -2382,13 +2572,165 @@ class HLSASTConsumer : public ASTConsumer
       return ::GetFuncAttr(_func_attributes, _MC, FD);
    }
 
-   bool isBefore(const SourceLocation& loc_a, const SourceLocation& loc_b) const
+   SourceLocation ExpansionBegin(const Decl* D) const
    {
-      if(_SM.getFilename(loc_a) == _SM.getFilename(loc_b))
+#if PANDA_LLVM_CLANG_MAJOR >= 7
+      return _SM.getExpansionLoc(D->getBeginLoc());
+#else
+      return _SM.getExpansionLoc(D->getLocStart());
+#endif
+   }
+
+   SourceLocation ExpansionEnd(const Decl* D) const
+   {
+#if PANDA_LLVM_CLANG_MAJOR >= 7
+      return _SM.getExpansionLoc(D->getEndLoc());
+#else
+      return _SM.getExpansionLoc(D->getLocEnd());
+#endif
+   }
+
+   /// Searches the declarations of DC parsed so far for the function the pragma at loc (an expansion location) is
+   /// written for: the function whose declaration contains loc, or else the function whose declaration begins first
+   /// after loc in the file of loc. Only the declarations are compared, never the text in between: attributes, macros,
+   /// extern "C" and the lines of an inactive preprocessor branch do not separate a pragma from its function.
+   void FindPragmaTarget(const DeclContext* DC, const SourceLocation& loc, const FunctionDecl*& target,
+                         SourceLocation& target_begin, bool& inside) const
+   {
+      for(const auto* D : DC->decls())
       {
-         return loc_a < loc_b;
+         if(inside)
+         {
+            return;
+         }
+         if(D->isImplicit())
+         {
+            continue;
+         }
+         const Decl* named = D;
+         if(const auto FrD = dyn_cast<FriendDecl>(D))
+         {
+            named = FrD->getFriendDecl();
+            if(!named)
+            {
+               continue;
+            }
+         }
+         const FunctionDecl* function = nullptr;
+         const DeclContext* scope = nullptr;
+         if(const auto FTD = dyn_cast<FunctionTemplateDecl>(named))
+         {
+            function = FTD->getTemplatedDecl();
+         }
+         else if(const auto FD = dyn_cast<FunctionDecl>(named))
+         {
+            function = FD;
+         }
+         else if(const auto CTD = dyn_cast<ClassTemplateDecl>(named))
+         {
+            scope = CTD->getTemplatedDecl();
+         }
+         else if(isa<NamespaceDecl>(named) || isa<CXXRecordDecl>(named) || isa<LinkageSpecDecl>(named))
+         {
+            scope = cast<DeclContext>(named);
+         }
+         if(!function && !scope)
+         {
+            continue;
+         }
+         // The range of a function template, or of a member function defined out of its class template, begins at the
+         // template parameter list.
+         const auto begin = ExpansionBegin(D);
+         const auto end = ExpansionEnd(D);
+         if(begin.isInvalid() || end.isInvalid() || _SM.isBeforeInTranslationUnit(end, loc) ||
+            (target && !_SM.isBeforeInTranslationUnit(begin, target_begin)))
+         {
+            continue;
+         }
+         if(!_SM.isBeforeInTranslationUnit(loc, begin))
+         {
+            // D contains the pragma.
+            if(function)
+            {
+               target = function;
+               inside = true;
+               return;
+            }
+            FindPragmaTarget(scope, loc, target, target_begin, inside);
+         }
+         else if(function)
+         {
+            if(_SM.getFileID(begin) == _SM.getFileID(loc))
+            {
+               target = function;
+               target_begin = begin;
+            }
+         }
+         else
+         {
+            FindPragmaTarget(scope, loc, target, target_begin, inside);
+         }
       }
-      return false;
+   }
+
+   /// The canonical declaration of the function the pragma p is written for: the function whose body was being parsed
+   /// when it was read, or else the function whose declaration contains it or follows it, as FindPragmaTarget finds.
+   /// The functions do not reach the analyzer in source order (the member functions defined in a class come before the
+   /// function templates of the enclosing namespace, the definition of a member function may come before the class
+   /// that declares it, an instantiation comes at the end of the translation unit), so the position of a pragma with
+   /// respect to the function being analyzed does not tell whose pragma it is. Searched only when the pragma precedes
+   /// the end of FD, which is analyzed: all that is written before it is parsed.
+   const FunctionDecl* PragmaTarget(pragma_line_t& p, const FunctionDecl* FD)
+   {
+      if(p.target)
+      {
+         return p.target;
+      }
+      const auto loc = _SM.getExpansionLoc(p.loc);
+      const auto fd_end = ExpansionEnd(FD);
+      if(loc.isInvalid() || fd_end.isInvalid() || !_SM.isBeforeInTranslationUnit(loc, fd_end))
+      {
+         return nullptr;
+      }
+      if(p.owner)
+      {
+         // A pragma read right after the closing brace of a function is not in its body.
+         const auto* body = p.owner->getBody();
+         if(body &&
+#if PANDA_LLVM_CLANG_MAJOR >= 7
+            !_SM.isBeforeInTranslationUnit(loc, _SM.getExpansionLoc(body->getBeginLoc())) &&
+            _SM.isBeforeInTranslationUnit(loc, _SM.getExpansionLoc(body->getEndLoc()))
+#else
+            !_SM.isBeforeInTranslationUnit(loc, _SM.getExpansionLoc(body->getLocStart())) &&
+            _SM.isBeforeInTranslationUnit(loc, _SM.getExpansionLoc(body->getLocEnd()))
+#endif
+         )
+         {
+            p.target = p.owner->getCanonicalDecl();
+            return p.target;
+         }
+      }
+      const FunctionDecl* target = nullptr;
+      SourceLocation target_begin;
+      bool inside = false;
+      FindPragmaTarget(FD->getASTContext().getTranslationUnitDecl(), loc, target, target_begin, inside);
+      if(target)
+      {
+         p.target = target->getCanonicalDecl();
+      }
+      return p.target;
+   }
+
+   /// True when the pragma p is written for FD, or for the template FD is an instance of.
+   bool isPragmaOf(pragma_line_t& p, const FunctionDecl* FD)
+   {
+      const auto* target = PragmaTarget(p, FD);
+      if(!target)
+      {
+         return false;
+      }
+      const auto* pattern = FD->getTemplateInstantiationPattern();
+      return target == FD->getCanonicalDecl() || (pattern && target == pattern->getCanonicalDecl());
    }
 
    bool isSelectedTopFunction(const FunctionDecl* FD) const
@@ -2471,6 +2813,51 @@ class HLSASTConsumer : public ASTConsumer
       }
    }
 
+   /// Moves to taken the pending pragma lines written for FD (see PragmaTarget). A pragma that needs a definition stays
+   /// pending when this declaration of FD has no body: a later definition of the same function takes it, wherever it
+   /// is, such as in the file that includes the header with the declaration.
+   void TakePragmas(const FunctionDecl* FD, std::list<pragma_line_t>& taken)
+   {
+      for(auto it = _pragmas.begin(); it != _pragmas.end();)
+      {
+         if(isPragmaOf(*it, FD) && !waitsForDefinition(*it, FD))
+         {
+            taken.splice(taken.end(), _pragmas, it++);
+         }
+         else
+         {
+            ++it;
+         }
+      }
+   }
+
+   void DebugPragma(const pragma_line_t& pragma_line) const
+   {
+      LLVM_DEBUG({
+         dbgs() << "  " << pragma_line.loc.printToString(_SM) << " " << pragma_line.id;
+         for(auto& attr : pragma_line.attrs)
+         {
+            dbgs() << " " << attr.first.id << (attr.second.size() ? ("=" + attr.second) : "");
+         }
+         dbgs() << "\n";
+      });
+   }
+
+   /// The pattern whose pragma lines FD takes: FD itself for a dependent template pattern, the pattern FD was
+   /// instantiated from for an instantiation, nullptr otherwise.
+   static const FunctionDecl* GetTemplatePattern(FunctionDecl* FD)
+   {
+      if(FD->isDependentContext())
+      {
+         return FD;
+      }
+      if(FD->isTemplateInstantiation())
+      {
+         return FD->getTemplateInstantiationPattern();
+      }
+      return nullptr;
+   }
+
    void AnalyzeFunctionDecl(FunctionDecl* FD)
    {
       auto fd_end = FD->getSourceRange().getEnd();
@@ -2487,33 +2874,53 @@ class HLSASTConsumer : public ASTConsumer
       {
          return;
       }
+      // An instantiation is analyzed with the pragma lines of its template, so the diagnostics they raise are reported
+      // once, not once per instantiation.
+      struct DiagnosticsFilter
+      {
+         std::set<reported_diag_t>* previous;
+         explicit DiagnosticsFilter(std::set<reported_diag_t>* reported) : previous(ReportedDiagnostics)
+         {
+            ReportedDiagnostics = reported;
+         }
+         ~DiagnosticsFilter()
+         {
+            ReportedDiagnostics = previous;
+         }
+      } diagnosticsFilter(&_reportedDiagnostics);
+      // An instantiation may reach the consumer before its pattern: a function template in a namespace is handed over
+      // when the namespace is closed, while a deduced return type or a constant evaluation instantiates it at once.
+      // The pattern takes its pragmas first.
+      if(!FD->isDependentContext() && FD->isTemplateInstantiation())
+      {
+         const auto pattern = FD->getTemplateInstantiationPattern();
+         if(pattern && pattern->isDependentContext())
+         {
+            AnalyzeFunctionDecl(pattern);
+         }
+      }
+      // The pragma lines written in a function template belong to the template: they are kept and analyzed for every
+      // instantiation.
+      const auto pattern = GetTemplatePattern(FD);
+      const auto template_pragmas = pattern ? &_templatePragmas[pattern->getCanonicalDecl()] : nullptr;
+      if(template_pragmas)
+      {
+         TakePragmas(FD, template_pragmas->lines);
+      }
       if(FD->isDependentContext())
       {
-         for(auto it = _pragmas.begin(); it != _pragmas.end();)
+         // Only some analyzers handle a pragma on the template pattern itself.
+         auto it = template_pragmas->lines.begin();
+         std::advance(it, template_pragmas->analyzedOnPattern);
+         for(; it != template_pragmas->lines.end(); ++it)
          {
-            if(isBefore(it->loc, fd_end))
+            const auto analyzer_it = _analyzers.find(it->id);
+            if(analyzer_it != _analyzers.end() && analyzer_it->second->allowDependentFunctionDecl())
             {
-               const auto analyzer_it = _analyzers.find(it->id);
-               if(analyzer_it != _analyzers.end() && analyzer_it->second->allowDependentFunctionDecl())
-               {
-                  const pragma_line_t pragma_line = *it;
-                  it = _pragmas.erase(it);
-                  AnalyzePragma(FD, pragma_line);
-               }
-               else
-               {
-                  ++it;
-               }
-            }
-            else if(_SM.getFilename(it->loc) == _SM.getFilename(fd_end))
-            {
-               break;
-            }
-            else
-            {
-               ++it;
+               AnalyzePragma(FD, *it);
             }
          }
+         template_pragmas->analyzedOnPattern = template_pragmas->lines.size();
          return;
       }
       if(!validateTopFunctionSignature(FD))
@@ -2524,36 +2931,27 @@ class HLSASTConsumer : public ASTConsumer
          dbgs() << "Parse " << std::string(FD->Decl::getDeclKindName()) << ": " << FD->getDeclName().getAsString()
                 << " - " << MangledName(FD) << "\n";
       });
-      if(FD->isTemplateInstantiation())
+      if(template_pragmas)
       {
-         const auto patternDecl = FD->getTemplateInstantiationPattern();
-         assert(patternDecl && "Expected template pattern declaration");
-         LLVM_DEBUG(dbgs() << "Import attributes from template pattern " << MangledName(patternDecl) << "\n");
-         GetFuncAttr(FD) = GetFuncAttr(patternDecl);
+         // An instantiation is analyzed once, when its definition is available.
+         if(FD->hasBody() && _analyzedInstantiations.insert(FD->getCanonicalDecl()).second)
+         {
+            LLVM_DEBUG(dbgs() << "Analyze pragmas of template pattern " << pattern->getQualifiedNameAsString() << "\n");
+            for(const auto& pragma_line : template_pragmas->lines)
+            {
+               DebugPragma(pragma_line);
+               AnalyzePragma(FD, pragma_line);
+            }
+         }
       }
-      for(auto it = _pragmas.begin(); it != _pragmas.end();)
+      else
       {
-         if(isBefore(it->loc, fd_end))
+         std::list<pragma_line_t> pragma_lines;
+         TakePragmas(FD, pragma_lines);
+         for(const auto& pragma_line : pragma_lines)
          {
-            const pragma_line_t pragma_line = *it;
-            it = _pragmas.erase(it);
-            LLVM_DEBUG({
-               dbgs() << "  " << pragma_line.loc.printToString(_SM) << " " << pragma_line.id;
-               for(auto& attr : pragma_line.attrs)
-               {
-                  dbgs() << " " << attr.first.id << (attr.second.size() ? ("=" + attr.second) : "");
-               }
-               dbgs() << "\n";
-            });
+            DebugPragma(pragma_line);
             AnalyzePragma(FD, pragma_line);
-         }
-         else if(_SM.getFilename(it->loc) == _SM.getFilename(fd_end))
-         {
-            break;
-         }
-         else
-         {
-            ++it;
          }
       }
       if(FD->hasBody())
@@ -2632,7 +3030,7 @@ class HLSASTConsumer : public ASTConsumer
 
       if(_pa & ParseAction_Analyze)
       {
-         ADD_HANDLER(PipelineHLSPragmaHandler, ctx, _PP, _func_attributes);
+         ADD_HANDLER(PipelineHLSPragmaHandler, ctx, _PP, _pa, _func_attributes);
          ADD_HANDLER(CacheHLSPragmaHandler, ctx, _PP, _func_attributes);
          ADD_HANDLER(BusHLSPragmaHandler, ctx, _PP, _func_attributes);
       }
@@ -2662,9 +3060,18 @@ class HLSASTConsumer : public ASTConsumer
 
    void addPragmaHandler(Preprocessor& PP)
    {
-      PP.AddPragmaHandler(new HLSPragmaHandler("HLS", _parsers, _pragmas));
-      PP.AddPragmaHandler(new HLSPragmaHandler("hls", _parsers, _pragmas));
-      PP.AddPragmaHandler(new HLSPragmaHandler("bambu", _parsers, _pragmas));
+      PP.AddPragmaHandler(new HLSPragmaHandler("HLS", _parsers, _pragmas, _CI));
+      PP.AddPragmaHandler(new HLSPragmaHandler("hls", _parsers, _pragmas, _CI));
+      PP.AddPragmaHandler(new HLSPragmaHandler("bambu", _parsers, _pragmas, _CI));
+   }
+
+   /// True when the pragma needs a function body and FD is only a declaration: the pragma is left for the definition of
+   /// the same function, or reported as not associated to any declaration when no definition follows.
+   bool waitsForDefinition(const pragma_line_t& p, const FunctionDecl* FD) const
+   {
+      const auto analyzer_it = _analyzers.find(p.id);
+      return analyzer_it != _analyzers.end() && analyzer_it->second->requiresDefinition() &&
+             !FD->doesThisDeclarationHaveABody();
    }
 
    bool HandleTopLevelDecl(DeclGroupRef DG) override
