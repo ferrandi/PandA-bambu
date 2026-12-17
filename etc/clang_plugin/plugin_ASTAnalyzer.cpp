@@ -785,8 +785,9 @@ static LoopHintAttr* CreateFullUnrollHint(ASTContext& ctx)
 /// '#pragma clang loop unroll(full)' produces, unless the loop already carries an unroll request: that one is the
 /// user's choice and is kept. The loop is wrapped in an AttributedStmt that replaces it in its parent, so CodeGen
 /// emits llvm.loop.unroll.full and the LLVM unroller replicates the loop when its trip count is a compile-time
-/// constant. Lambdas and blocks are separate functions and are not entered.
-static void RequestFullUnroll(ASTContext& ctx, Stmt*& slot, const FunctionDecl* FD)
+/// constant. Lambdas and blocks are separate functions and are not entered. inLoop tells a request coming from a
+/// pipelined loop (its nested loops are unrolled) from one coming from a pipelined function (all its loops are).
+static void RequestFullUnroll(ASTContext& ctx, Stmt*& slot, const FunctionDecl* FD, bool inLoop = false)
 {
    auto* S = slot;
    if(!S || isa<LambdaExpr>(S) || isa<BlockExpr>(S))
@@ -799,14 +800,14 @@ static void RequestFullUnroll(ASTContext& ctx, Stmt*& slot, const FunctionDecl* 
    {
       for(auto& child : S->children())
       {
-         RequestFullUnroll(ctx, child, FD);
+         RequestFullUnroll(ctx, child, FD, inLoop);
       }
       return;
    }
    // The nested loops first: the loop statement itself stays in place, only its parent slot changes.
    for(auto& child : loop->children())
    {
-      RequestFullUnroll(ctx, child, FD);
+      RequestFullUnroll(ctx, child, FD, inLoop);
    }
    if(AS)
    {
@@ -837,12 +838,25 @@ static void RequestFullUnroll(ASTContext& ctx, Stmt*& slot, const FunctionDecl* 
                                                                                std::string("a factor");
          // A loop is kept for sure only when the trip count is known and the factor does not reach it.
          const auto keeps = hint->getOption() != LoopHintAttr::UnrollCount || (trip >= 0 && factor > 0);
-         TransformRemark(ctx.getDiagnostics(), loc,
-                         "function-pipeline: this loop keeps its own unroll request (" + request +
-                             "), while the pipelining of '" + FD->getNameAsString() +
-                             "' unrolls all its other loops fully; the function " + (keeps ? "keeps" : "may keep") +
-                             " a loop, and a function that still has a loop is not pipelined: remove the request or "
-                             "unroll it fully");
+         if(inLoop)
+         {
+            TransformRemark(ctx.getDiagnostics(), loc,
+                            "loop-pipeline: this loop keeps its own unroll request (" + request +
+                                "), while the pipelining of the loop that contains it unrolls all its other nested "
+                                "loops fully; that loop " +
+                                (keeps ? "keeps" : "may keep") +
+                                " a nested loop, and a loop that still has a nested loop is not pipelined: remove the "
+                                "request or unroll it fully");
+         }
+         else
+         {
+            TransformRemark(ctx.getDiagnostics(), loc,
+                            "function-pipeline: this loop keeps its own unroll request (" + request +
+                                "), while the pipelining of '" + FD->getNameAsString() +
+                                "' unrolls all its other loops fully; the function " + (keeps ? "keeps" : "may keep") +
+                                " a loop, and a function that still has a loop is not pipelined: remove the request "
+                                "or unroll it fully");
+         }
       }
       if(!HasUnrollHint(AS->getAttrs()))
       {
@@ -860,6 +874,86 @@ static void RequestFullUnroll(ASTContext& ctx, Stmt*& slot, const FunctionDecl* 
                                  S->getLocStart(),
 #endif
                                  attrs, S);
+}
+
+/// True when S is the statement injected by the loop form of #pragma HLS pipeline:
+/// if(__builtin_annotation(0, "pipeline;II=N")) {} [else]
+static bool IsLoopPipelineAnnotation(const Stmt* S)
+{
+   const auto* IS = dyn_cast_or_null<IfStmt>(S);
+   const auto* call = IS && IS->getCond() ? dyn_cast<CallExpr>(IS->getCond()->IgnoreParenImpCasts()) : nullptr;
+   const auto* callee = call ? call->getDirectCallee() : nullptr;
+   if(!callee || !callee->getIdentifier() || callee->getName() != "__builtin_annotation" || call->getNumArgs() < 2)
+   {
+      return false;
+   }
+   const auto* str = dyn_cast<clang::StringLiteral>(call->getArg(1)->IgnoreParenImpCasts());
+   if(!str)
+   {
+      return false;
+   }
+   const auto text = str->getString();
+   return text == "pipeline" || text.substr(0, 9) == "pipeline;";
+}
+
+/// Body of a loop statement, null for any other statement
+static const Stmt* LoopBody(const Stmt* loop)
+{
+   if(const auto* F = dyn_cast<ForStmt>(loop))
+   {
+      return F->getBody();
+   }
+   if(const auto* W = dyn_cast<WhileStmt>(loop))
+   {
+      return W->getBody();
+   }
+   if(const auto* D = dyn_cast<DoStmt>(loop))
+   {
+      return D->getBody();
+   }
+   if(const auto* R = dyn_cast<CXXForRangeStmt>(loop))
+   {
+      return R->getBody();
+   }
+   return nullptr;
+}
+
+/// A pipelined loop is scheduled as one block that starts an iteration every II cycles, so the loops nested in it are
+/// fully unrolled: every loop below a loop whose body holds the loop form of #pragma HLS pipeline gets the hint of
+/// '#pragma clang loop unroll(full)', unless it carries an unroll request of its own (RequestFullUnroll). This is
+/// done on the AST because -fno-unroll-loops marks every loop without an unroll pragma with llvm.loop.unroll.disable,
+/// and in the IR that mark cannot be told from a user's '#pragma clang loop unroll(disable)'. A nested loop that is not
+/// unrolled (variable trip count, unroll request of its own) makes the scheduler ignore the loop pipelining request.
+static void UnrollLoopsNestedInPipelinedLoops(ASTContext& ctx, Stmt* S, const FunctionDecl* FD)
+{
+   if(!S || isa<LambdaExpr>(S) || isa<BlockExpr>(S))
+   {
+      return;
+   }
+   auto* AS = dyn_cast<AttributedStmt>(S);
+   auto* loop = AS ? AS->getSubStmt() : S;
+   if(const auto* body = IsLoop(loop) ? LoopBody(loop) : nullptr)
+   {
+      bool pipelined = IsLoopPipelineAnnotation(body);
+      if(const auto* CS = dyn_cast<CompoundStmt>(body))
+      {
+         for(const auto* child : CS->body())
+         {
+            pipelined = pipelined || IsLoopPipelineAnnotation(child);
+         }
+      }
+      if(pipelined)
+      {
+         for(auto& child : loop->children())
+         {
+            RequestFullUnroll(ctx, child, FD, true);
+         }
+      }
+   }
+   for(auto* child : loop->children())
+   {
+      UnrollLoopsNestedInPipelinedLoops(ctx, child, FD);
+   }
 }
 
 /**
@@ -4054,6 +4148,11 @@ class HLSASTConsumer : public ASTConsumer
       if(_SM.isInSystemHeader(fd_end) || FD->isImplicit() || FD->isInStdNamespace())
       {
          return;
+      }
+      // The loop form of #pragma HLS pipeline is injected only when optimizing
+      if((_parseAction & ParseAction_Optimize) && FD->hasBody())
+      {
+         UnrollLoopsNestedInPipelinedLoops(FD->getASTContext(), FD->getBody(), FD);
       }
       // An instantiation is analyzed with the pragma lines of its template, so the diagnostics they raise are reported
       // once, not once per instantiation.

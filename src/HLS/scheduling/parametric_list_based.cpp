@@ -2723,7 +2723,11 @@ DesignFlowStep_Status parametric_list_based::InternalExec()
       }
       else if(!loop->isInnermost())
       {
-         THROW_ERROR(request + " not possible: the loop contains nested loops");
+         /// the front-end asked to fully unroll the nested loops: one remains when its trip count is not a
+         /// compile-time constant or when it carries an unroll pragma of its own
+         THROW_WARNING(request +
+                       " ignored: the loop contains nested loops that could not be fully unrolled (variable trip "
+                       "count or unroll pragma of their own)");
       }
       else if(loop->numBlocks() != 1)
       {

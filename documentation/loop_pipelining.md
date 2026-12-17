@@ -32,6 +32,11 @@ int sum(const int in[32], int a, int n)
   rejected with `Unexpected token` in the loop form.
 - The pragma applies to the *innermost* loop whose body contains it; to
   pipeline the inner loop of a nest, put it in the inner loop's body.
+- The loops nested in a pipelined loop, at any depth, are fully unrolled when
+  their trip count is a compile-time constant and they carry no unroll pragma
+  of their own; a loop pipeline pragma inside such a loop has no effect. A
+  nested loop that remains makes Bambu ignore the request with a warning (see
+  below), and the pragmas of that nested loop are honored.
 - It may be anywhere directly in the braced body of the loop (usually its first
   line), or right before the single statement of an unbraced body. Inside a
   function, any other position is an error: the body of an `if`, `else` or
@@ -72,7 +77,6 @@ file and line of the pragma.
 | `#pragma HLS pipeline must be at function scope or directly inside a loop body` | the pragma is in the body of an `if`/`else`/`switch` (braced or not, inside a loop or not), in a plain `{ }` block, in a lambda, or in a loop of a member function defined inside its class (see Limitations) | move it directly into the loop body, or to the function body for function pipelining |
 | `Multiple #pragma HLS pipeline for the same loop` | two `pipeline` pragmas in the body of the same loop | keep one |
 | `Loop pipelining initiation interval must be a decimal integer` | `II=` followed by a non-decimal number (e.g. `2.5`, `0x2`, `2u`) | write II in decimal |
-| `Loop pipelining … requested by the user for loop (BBx) not possible: the loop contains nested loops` | pragma on an outer loop | put it in the innermost loop |
 | `… not possible: the loop is irreducible` | the loop has more than one entry (e.g. a `goto` into its body) | restructure it as a loop with a single entry |
 | `… not possible: the loop body has N basic blocks` | the body keeps control flow Bambu cannot if-convert (e.g. `break`, conditional calls to non-inlined functions) | simplify the body or let the callee be inlined |
 | `Loop pipelining with II=N requested by the user for loop (BBx) not possible: minII=M` | N is below the minimum II imposed by resources, multi-cycle operations or loop-carried dependencies | use `II>=M` |
@@ -85,6 +89,14 @@ for that loop:
 
 - `… ignored: loop pipelining is not supported with --discrepancy`
 - `… ignored: the loop is not in LP-BB-list` (`--bambu-parameter=LP-BB-list=…`)
+
+The pragma is also ignored with a warning when a nested loop could not be fully
+unrolled, because its trip count is not a compile-time constant or because it
+carries an unroll pragma of its own (e.g. `#pragma clang loop unroll(disable)`):
+
+- `… ignored: the loop contains nested loops that could not be fully unrolled (variable trip count or unroll pragma of their own)`
+
+Make the trip count constant, or put the pragma in the innermost loop.
 
 When pipelining cannot beat the non-pipelined schedule (`minII >= maxII`), the
 loop keeps that schedule and a warning says the pragma is useless:
@@ -141,7 +153,13 @@ The pragma goes through three stages:
 1. **Front-end** (`PipelineHLSPragmaHandler` in
    `etc/clang_plugin/plugin_ASTAnalyzer.cpp`): decides whether the pragma is a
    loop or a function pragma and, for a loop, injects tokens that leave an
-   annotation in the IR.
+   annotation in the IR. Once the function is parsed, every loop nested in a
+   pipelined loop gets the hint of `#pragma clang loop unroll(full)` unless it
+   has an unroll request of its own, as for function pipelining; the LLVM
+   unroller then replicates the nested loops whose trip count is constant. This
+   is done on the AST because `-fno-unroll-loops`, which Bambu passes, marks
+   every other loop with `llvm.loop.unroll.disable`, and in the IR that mark
+   cannot be told from a user's `#pragma clang loop unroll(disable)`.
 2. **LLVM** (`etc/clang_plugin/plugin_loopPipelineBambu.cpp`, at the start of
    the optimization pipeline): binds each annotation to the innermost loop
    containing it as `bambu.pipeline` / `bambu.pipeline.ii` loop metadata and
@@ -258,5 +276,5 @@ groups one aspect, and each case is selected with `-DLP_<variant>`:
 | `loop_pipeline_syntax.cpp` | pragma syntax and II value | `tb_loop_pipeline_sum.cpp` |
 | `loop_pipeline_unbraced.cpp` | unbraced `for`, `while`, `do`, range-based `for`, dangling `else` | `tb_loop_pipeline_sum.cpp` |
 | `loop_pipeline_position.cpp` | function vs loop pragma, rejected positions | `tb_loop_pipeline_sum.cpp` |
-| `loop_pipeline_binding.cpp` | innermost loop, two loops, outer loop, duplicate pragmas | `tb_loop_pipeline_binding.cpp` |
+| `loop_pipeline_binding.cpp` | innermost loop, two loops, outer loop with nested loops unrolled or not, duplicate pragmas | `tb_loop_pipeline_binding.cpp` |
 | `loop_pipeline_scheduling.cpp` | scheduler errors, the useless-request and LP-BB-list warnings | `tb_loop_pipeline_sum.cpp`, inline values for `lp_short` |

@@ -8,7 +8,8 @@ extern "C" int lp_nested(const int in[N], int n, int m)
    for(int i = 0; i < n; ++i)
    {
 #if defined(LP_OUTER)
-   /* the outer loop of a nest cannot be pipelined */
+      /* the inner loop has a variable trip count: it cannot be fully unrolled, so the outer request is ignored with a
+       * warning and the inner loop keeps its own pragma */
 #pragma HLS pipeline
 #endif
       for(int j = 0; j < m; ++j)
@@ -17,6 +18,25 @@ extern "C" int lp_nested(const int in[N], int n, int m)
          acc += in[i * m + j] ^ j;
       }
       acc = acc * 3;
+   }
+   return acc;
+}
+
+/* The loops nested in a pipelined loop are fully unrolled; one with an unroll pragma of its own keeps it: the outer
+ * request is then ignored with a warning, and the inner loop, innermost and single-block, is pipelined on its own */
+extern "C" int lp_nest_const(const int in[N], int n)
+{
+   int acc = 0;
+   for(int i = 0; i < n; ++i)
+   {
+#pragma HLS pipeline
+#if defined(LP_INNER_ROLLED)
+#pragma clang loop unroll(disable)
+#endif
+      for(int j = 0; j < 4; ++j)
+      {
+         acc += in[i * 4 + j] * (j + 1);
+      }
    }
    return acc;
 }

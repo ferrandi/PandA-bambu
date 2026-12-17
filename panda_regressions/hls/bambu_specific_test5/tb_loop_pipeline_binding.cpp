@@ -3,6 +3,7 @@
 #define N 32
 
 extern "C" int lp_nested(const int in[N], int n, int m);
+extern "C" int lp_nest_const(const int in[N], int n);
 extern "C" int lp_two_loops(const int in[N], int n);
 
 static int check(const char* name, int got, int expected)
@@ -33,6 +34,15 @@ int main()
          gold *= 3;
       }
       errors += check("lp_nested", lp_nested(in, n, m), gold);
+   }
+
+   for(int n : {1, 8})
+   {
+      int gold = 0;
+      for(int i = 0; i < n; ++i)
+         for(int j = 0; j < 4; ++j)
+            gold += in[i * 4 + j] * (j + 1);
+      errors += check("lp_nest_const", lp_nest_const(in, n), gold);
    }
 
    for(int n : {1, 17})
