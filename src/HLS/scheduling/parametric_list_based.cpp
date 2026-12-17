@@ -2159,8 +2159,30 @@ bool parametric_list_based::exec(
                                   " csl=" + STR(cs_last_vertex) + " lvnc=" + STR(last_vertex_n_cycles));
                if(cs_first_vertex + LP_II < cs_last_vertex + last_vertex_n_cycles)
                {
+                  /// the value of iteration i is ready too late for iteration i+1: the first cycle where first_vertex
+                  /// of iteration i+1 can use it
+                  const auto ready_cs = cs_last_vertex + last_vertex_n_cycles - LP_II;
+                  /// ask the next scheduling attempt not to start first_vertex before start; the start of a vertex
+                  /// only grows and is bounded by the latency of an iteration, so the attempts end
+                  const auto postpone = [&](unsigned start) {
+                     if(start > initialCycle + max_iteration_latency ||
+                        (tabu_table.count(first_vertex) && tabu_table.at(first_vertex) >= start))
+                     {
+                        return false;
+                     }
+                     INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
+                                    "tabu added " + first_info.vertex_name + " " + STR(start));
+                     tabu_table[first_vertex] = start;
+                     return true;
+                  };
                   if((first_info.node_type & (TYPE_PHI | TYPE_VPHI)) == 0)
                   {
+                     /// a value carried through memory, e.g. the load of iteration i+1 after the store of iteration i:
+                     /// postponing the load inside its own iteration keeps every dependence of the iteration
+                     if(last_vertex != first_vertex && postpone(ready_cs))
+                     {
+                        return false;
+                     }
                      INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
                                     "operation pair " + first_info.vertex_name + " <- " + last_info.vertex_name +
                                         " not satisfying the loop pipelining constraints-1");
@@ -2229,16 +2251,18 @@ bool parametric_list_based::exec(
                   else if(origlatest_cs + LP_II >= cs_last_vertex + last_vertex_n_cycles)
                   {
                      latest_cs = (cs_ratio + 1) * LP_II + initialCycle;
-                     if(tabu_table.count(first_vertex))
+                     if(!postpone(latest_cs))
                      {
                         tabu_table.clear();
                      }
-                     else
-                     {
-                        INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
-                                       "tabu added " + first_info.vertex_name + " " + STR(latest_cs));
-                        tabu_table[first_vertex] = latest_cs;
-                     }
+                     return false;
+                  }
+                  else if(postpone((first_info.node_type & TYPE_PHI) ?
+                                       /// a PHI starts on a stage boundary, see FSMInfo::GetStepPhiIn/Out; the FSM
+                                       /// ignores a virtual PHI, which only orders the memory operations
+                                       initialCycle + ((ready_cs - initialCycle + LP_II - 1) / LP_II) * LP_II :
+                                       ready_cs))
+                  {
                      return false;
                   }
                   else
@@ -2255,6 +2279,28 @@ bool parametric_list_based::exec(
             }
          }
       } while(restart_fb_check);
+      /// FSMInfo::GetStepPhiIn/Out take the value of a PHI beyond the first stage from the pipeline copy of the
+      /// stage where its producer ends: a PHI that starts after the last cycle of its producer would read the copy
+      /// of another iteration
+      for(const auto& [last_vertex, first_vertex] : toBeScheduled)
+      {
+         if(first_vertex == OpGraph::null_vertex() || last_vertex == OpGraph::null_vertex() ||
+            (flow_graph.CGetNodeInfo(first_vertex).node_type & TYPE_PHI) == 0)
+         {
+            continue;
+         }
+         const auto cs_first_vertex = schedule.get_cstep(first_vertex).second;
+         const auto cs_last_vertex = schedule.get_cstep(last_vertex).second;
+         const auto last_vertex_n_cycles = 1 + schedule.get_cstep_end(last_vertex).second - cs_last_vertex;
+         if(cs_first_vertex >= initialCycle + LP_II && cs_first_vertex >= cs_last_vertex + last_vertex_n_cycles)
+         {
+            INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
+                           "PHI " + flow_graph.CGetNodeInfo(first_vertex).vertex_name +
+                               " starts after the end of its producer");
+            tabu_table.clear();
+            return false;
+         }
+      }
    }
 
    const auto steps = current_cycle;
