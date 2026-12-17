@@ -7,13 +7,18 @@ extern "C" int lp_nested(const int in[N], int n, int m)
    int acc = 0;
    for(int i = 0; i < n; ++i)
    {
-#if defined(LP_OUTER)
+#if defined(LP_OUTER) || defined(LP_INNER_BARE)
       /* the inner loop has a variable trip count: it cannot be fully unrolled, so the outer request is an error */
 #pragma HLS pipeline
 #endif
       for(int j = 0; j < m; ++j)
       {
+#if defined(LP_INNER_BARE)
+         /* the same request as the outer loop: the error cannot tell it from a loop split by the compiler */
+#pragma HLS pipeline
+#else
 #pragma HLS pipeline II=2
+#endif
          acc += in[i * m + j] ^ j;
       }
       acc = acc * 3;

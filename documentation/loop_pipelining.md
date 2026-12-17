@@ -31,10 +31,11 @@ int sum(const int in[32], int a, int n)
   pragma. Any other token, `style`, `off` and a second `II` included, is
   rejected with `Unexpected token` in the loop form.
 - The pragma applies to the *innermost* loop whose body contains it; to
-  pipeline the inner loop of a nest, put it in the inner loop's body. When
-  that loop is alone in the body of its outer loop (a perfect nest), the
-  compiler may merge the two loops into one; the request then applies to the
-  merged loop, which runs one iteration for each iteration of the inner loop.
+  pipeline the inner loop of a nest, put it in the inner loop's body. With
+  clang 16 and later, when that loop is alone in the body of an outer loop
+  without a pragma of its own (a perfect nest), the compiler may merge the two
+  loops into one; the request then applies to the merged loop, which runs one
+  iteration for each iteration of the inner loop.
 - The loops nested in a pipelined loop, at any depth, are fully unrolled when
   their trip count is a compile-time constant and they carry no unroll pragma
   of their own; a loop pipeline pragma inside such a loop has no effect. A
@@ -80,7 +81,7 @@ file and line of the pragma.
 | `Multiple #pragma HLS pipeline for the same loop` | two `pipeline` pragmas in the body of the same loop | keep one |
 | `Loop pipelining initiation interval must be a decimal integer` | `II=` followed by a non-decimal number (e.g. `2.5`, `0x2`, `2u`) | write II in decimal |
 | `Loop pipelining … requested by the user for loop (BBx) not possible: the loop contains nested loops that could not be fully unrolled (variable trip count or unroll pragma of their own)` | a loop nested in the pipelined loop has a trip count that is not a compile-time constant, or an unroll pragma of its own (e.g. `#pragma clang loop unroll(disable)`) | make the trip count constant, remove the unroll pragma, or put the pragma in the innermost loop |
-| `… not possible: the compiler turned the loop into a loop nest because an iteration can end on more than one path …` | the source loop has no nested loop, but an iteration can end on more than one path (for example a counter updated in both branches of an `if`), so the compiler split the loop into a nest | update the counters so that every iteration ends on the same path, for example with `?:` instead of `if`/`else` |
+| `… not possible: the nested loop (BBy) has the same request. Either the compiler turned the loop into a loop nest …; or the same pragma is in a nested loop that could not be fully unrolled …` | a loop nested in the pipelined loop carries the same request. Either the source loop has no nested loop, but an iteration can end on more than one path (for example a counter updated in both branches of an `if`), so the compiler split the loop into a nest and the request went to both loops; or the same pragma is also in a nested loop whose trip count is not a compile-time constant. The IR cannot tell the two apart | for a split loop, update the counters so that every iteration ends on the same path, for example with `?:` instead of `if`/`else`; otherwise as in the row above |
 | `… not possible: the loop is irreducible` | the loop has more than one entry (e.g. a `goto` into its body) | restructure it as a loop with a single entry |
 | `… not possible: the loop body has N basic blocks` | the body keeps control flow Bambu cannot if-convert (e.g. `break`, conditional calls to non-inlined functions) | simplify the body or let the callee be inlined |
 | `Loop pipelining with II=N requested by the user for loop (BBx) not possible: minII=M` | N is below the minimum II imposed by resources, multi-cycle operations or loop-carried dependencies | use `II>=M` |
@@ -164,8 +165,9 @@ The pragma goes through three stages:
 3. **Bambu**: `dumpBambuIr` writes the metadata as `pipeline_II` on the blocks
    of the loop, and the scheduler (`parametric_list_based`) honours it. When
    the compiler splits a loop into a nest, both loops carry the same metadata:
-   the scheduler takes a nested loop with the request of the outer one as the
-   sign of that split and names it in the error.
+   the scheduler reports a nested loop with the request of the outer one on
+   the outer loop and names both possible causes, the split and the same
+   pragma written in a nested loop: the two give the same IR.
 
 The design decisions of the front-end stage:
 
@@ -276,5 +278,5 @@ groups one aspect, and each case is selected with `-DLP_<variant>`:
 | `loop_pipeline_syntax.cpp` | pragma syntax and II value | `tb_loop_pipeline_sum.cpp` |
 | `loop_pipeline_unbraced.cpp` | unbraced `for`, `while`, `do`, range-based `for`, dangling `else` | `tb_loop_pipeline_sum.cpp` |
 | `loop_pipeline_position.cpp` | function vs loop pragma, rejected positions | `tb_loop_pipeline_sum.cpp` |
-| `loop_pipeline_binding.cpp` | innermost loop, two loops, outer loop with nested loops unrolled or not, perfect nest merged into one loop, loop split into a nest by the compiler, duplicate pragmas | `tb_loop_pipeline_binding.cpp` |
+| `loop_pipeline_binding.cpp` | innermost loop, two loops, outer loop with nested loops unrolled or not, the same request on an outer and a nested loop, perfect nest merged into one loop, loop split into a nest by the compiler, duplicate pragmas | `tb_loop_pipeline_binding.cpp` |
 | `loop_pipeline_scheduling.cpp` | scheduler errors, the useless-request and LP-BB-list warnings | `tb_loop_pipeline_sum.cpp`, inline values for `lp_short` |

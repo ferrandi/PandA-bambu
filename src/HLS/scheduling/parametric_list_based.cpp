@@ -2710,6 +2710,20 @@ DesignFlowStep_Status parametric_list_based::InternalExec()
       {
          continue;
       }
+      /// the same request on the loop that contains this one is reported there, since that loop is not innermost
+      /// (the header of the root loop is the entry block, which never carries a request)
+      const auto same_request = [&](const LoopConstRef& other) {
+         if(!other || !other->isReducible())
+         {
+            return false;
+         }
+         const auto& conf = bbg.CGetNodeInfo(other->getHeader()).block->pipeline_conf;
+         return conf.mode == block->pipeline_conf.mode && conf.ii == block->pipeline_conf.ii;
+      };
+      if(same_request(loop->getParent()))
+      {
+         continue;
+      }
       const auto request =
           "Loop pipelining" +
           (block->pipeline_conf.mode == bloc::PipelineMode::Fixed ? " with II=" + STR(block->pipeline_conf.ii) : "") +
@@ -2724,23 +2738,19 @@ DesignFlowStep_Status parametric_list_based::InternalExec()
       }
       else if(!loop->isInnermost())
       {
-         /// a nested loop that carries this loop's own request was not in the source: the compiler split the loop
-         /// into a nest because an iteration can end on more than one path, and the request went to both loops
-         const auto split_by_compiler =
-             std::any_of(loop->getSubLoops().begin(), loop->getSubLoops().end(), [&](const LoopConstRef& sub) {
-                if(!sub->isReducible())
-                {
-                   return false;
-                }
-                const auto& conf = bbg.CGetNodeInfo(sub->getHeader()).block->pipeline_conf;
-                return conf.mode == block->pipeline_conf.mode && conf.ii == block->pipeline_conf.ii;
-             });
-         if(split_by_compiler)
+         /// a nested loop with this loop's own request: either the compiler split the loop into a nest, because an
+         /// iteration can end on more than one path, and the request went to both loops, or the same pragma is in a
+         /// nested loop that could not be fully unrolled; the IR cannot tell the two apart
+         const auto same_sub = std::find_if(loop->getSubLoops().begin(), loop->getSubLoops().end(), same_request);
+         if(same_sub != loop->getSubLoops().end())
          {
-            THROW_ERROR(request +
-                        " not possible: the compiler turned the loop into a loop nest because an iteration can end on "
-                        "more than one path (for example a counter updated in both branches of an if); rewrite the "
-                        "loop so that every iteration ends on the same path, for example with ?: instead of if/else");
+            THROW_ERROR(request + " not possible: the nested loop (BB" +
+                        STR(bbg.CGetNodeInfo((*same_sub)->getHeader()).block->number) +
+                        ") has the same request. Either the compiler turned the loop into a loop nest because an "
+                        "iteration can end on more than one path (for example a counter updated in both branches of "
+                        "an if): rewrite the loop so that every iteration ends on the same path, for example with ?: "
+                        "instead of if/else; or the same pragma is in a nested loop that could not be fully unrolled "
+                        "(variable trip count or unroll pragma of its own)");
          }
          /// the front-end asked to fully unroll the nested loops: one remains when its trip count is not a
          /// compile-time constant or when it carries an unroll pragma of its own
