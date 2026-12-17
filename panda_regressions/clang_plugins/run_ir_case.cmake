@@ -8,7 +8,8 @@
 # OPT_ARGS, optional, holds opt arguments for the case and for the verifier run, such as -opaque-pointers=0 to read
 # typed pointers with LLVM 16 as bambu does.
 #
-# <name>.xml, when it exists, is copied to WORK/architecture.xml before the run. Directives, as comments in <name>.ll:
+# <name>.xml, when it exists, is copied to WORK/architecture.xml before the run (for each case of a file of several
+# cases). Directives, as comments in <name>.ll:
 #   ; PASSES: <opt pipeline>   default: dfConstArg,verify
 #   ; ARGS: <extra opt arguments>
 #   ; EXPECT: <text>          the output IR contains <text>
@@ -63,6 +64,9 @@ if(NOT _first EQUAL -1 AND NOT IR_CASE_SECTION)
       math(EXPR _case_count "${_case_count} + 1")
       file(MAKE_DIRECTORY "${WORK}/${_case}")
       file(WRITE "${WORK}/${_case}/${_case}.ll" "${_preamble}${_section}")
+      if(EXISTS "${_dir}/${_name}.xml")
+         configure_file("${_dir}/${_name}.xml" "${WORK}/${_case}/${_case}.xml" COPYONLY)
+      endif()
       execute_process(
          COMMAND "${CMAKE_COMMAND}" "-DOPT=${OPT}" "-DPLUGIN=${PLUGIN}" "-DOPT_ARGS=${OPT_ARGS}"
                  "-DCASE=${WORK}/${_case}/${_case}.ll"

@@ -435,6 +435,21 @@ static pugi::xml_node getParamNode(const ArrPartCtx& arrPartCtx, const Argument*
    return nodeParam;
 }
 
+uint64_t getParamElemSizeInBytes(const ArrPartCtx& arrPartCtx, const Argument* arg)
+{
+   const std::string fnName = arg->getParent()->getName().str();
+   const auto paramIndex = std::to_string(getOrigIndex(*arg->getParent(), arg->getArgNo()));
+   auto nodeFn = arrPartCtx.doc->child("module").find_child_by_attribute("function", "symbol", fnName.c_str());
+   auto nodeParam = nodeFn.child("parameters").find_child_by_attribute("parameter", "index", paramIndex.c_str());
+   const auto elemCount = nodeParam.attribute("elem_count").as_ullong();
+   const auto size = nodeParam.attribute("size_in_bytes").as_ullong();
+   if(nodeParam.empty() || elemCount == 0 || size % elemCount != 0)
+   {
+      return 0;
+   }
+   return size / elemCount;
+}
+
 static PartitionScheme& getOrCreateScheme(ArrPartCtx& arrPartCtx, Value* v)
 {
    if(auto* arg = dyn_cast<Argument>(v))

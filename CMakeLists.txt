@@ -700,6 +700,35 @@ foreach(_ver RANGE 4 30)
    endif()
 endforeach()
 
+# CSROA array partitioning on small IR cases, with the same runner. Opaque pointers: LLVM >= 16, but the
+# *_typed_only.ll cases, typed pointers: LLVM 13 to 16, LLVM 16 with -opaque-pointers=0 as bambu runs it.
+file(GLOB _array_partition_cases CONFIGURE_DEPENDS
+     "${CMAKE_SOURCE_DIR}/panda_regressions/clang_plugins/array_partition/*.ll")
+foreach(_ver RANGE 13 30)
+   if(BUILD_TESTING AND TARGET clang_plugin_${_ver}_opt_customsroa AND PANDA_CLANG${_ver}_LLVMOPT)
+      foreach(_case IN LISTS _array_partition_cases)
+         get_filename_component(_case_name "${_case}" NAME_WE)
+         set(_opt_args "")
+         if(_case_name MATCHES "_typed_only$")
+            if(_ver GREATER 16)
+               continue()
+            elseif(_ver EQUAL 16)
+               set(_opt_args "-opaque-pointers=0")
+            endif()
+         elseif(_ver LESS 16)
+            continue()
+         endif()
+         add_test(NAME array_partition_${_case_name}_clang${_ver}
+            COMMAND "${CMAKE_COMMAND}" "-DOPT=${PANDA_CLANG${_ver}_LLVMOPT}" "-DOPT_ARGS=${_opt_args}"
+                    "-DPLUGIN=$<TARGET_FILE:clang_plugin_${_ver}_opt_customsroa>" "-DCASE=${_case}"
+                    "-DWORK=${CMAKE_BINARY_DIR}/array_partition_tests/clang${_ver}/${_case_name}"
+                    -P "${CMAKE_SOURCE_DIR}/panda_regressions/clang_plugins/run_ir_case.cmake")
+         set_tests_properties(array_partition_${_case_name}_clang${_ver} PROPERTIES
+            LABELS "frontend;array_partition;clang-${_ver}" TIMEOUT 60)
+      endforeach()
+   endif()
+endforeach()
+
 # The remarks of -panda-transform-remarks (bambu passes it at verbosity 4 or higher) about the transformations of the
 # customSROA plugin that were tried and not applied, with the same runner (EXPECT-STDERR directives). Opaque pointers:
 # LLVM >= 16, but the *_typed_only.ll cases, typed pointers: LLVM 13 to 16, LLVM 16 with -opaque-pointers=0 as bambu

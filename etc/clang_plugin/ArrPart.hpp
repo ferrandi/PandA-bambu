@@ -344,6 +344,8 @@ struct ArrPartCtx
    std::vector<std::string> elemSpecializations;
    /// Specialization key (callee, parameters, shape and scheme of the objects) -> fnTable key.
    std::map<std::string, std::string> elemSpecializationByKey;
+   /// Set when an access was reported as an error that the partitioning cannot handle: it must not run.
+   bool rejected = false;
 };
 
 /// A parameter of an element specialization, as architecture.xml has to describe it.
@@ -391,6 +393,9 @@ Function* findTopFunction(Module& M, const std::string& topFunctionNameArgPass);
 /// the attribute is missing or is not a number.
 size_t getOrigIndex(const Function& F, unsigned argNo);
 Value* getUnderlyingObjectCompat(Value* v, const DataLayout& DL);
+/// The size in bytes of an element of the array parameter bound to arg, from its architecture.xml entry
+/// (size_in_bytes / elem_count), or 0 when it is not recorded there.
+uint64_t getParamElemSizeInBytes(const ArrPartCtx& arrPartCtx, const Argument* arg);
 /// Whether `base` (an Argument or AllocaInst of the function described by fnPartInfo, or a GlobalVariable) is a
 /// partitioned memory, after diffuseArrPartConfigs. fnPartInfo is nullptr for a function with no fnTable entry:
 /// it can still reach a partitioned global directly.
