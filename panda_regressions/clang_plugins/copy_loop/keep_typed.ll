@@ -1,4 +1,7 @@
 ; Author: Fabrizio Ferrandi <fabrizio.ferrandi@polimi.it>
+; CopyLoopForwardingPass: the copy loops it must leave as they are, with typed pointers.
+
+; CASE: keep_callee_parameter_alignment_typed
 ; keep_callee_parameter_alignment with typed pointers: the source (offset 2 in an object aligned to 8) only guarantees
 ; 2, while the callee declares its parameter aligned to 8. The copy stays.
 ; PASSES: function(copyLoopForwarding),verify

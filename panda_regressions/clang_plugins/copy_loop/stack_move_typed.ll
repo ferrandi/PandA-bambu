@@ -1,4 +1,8 @@
 ; Author: Fabrizio Ferrandi <fabrizio.ferrandi@polimi.it>
+; CopyLoopForwardingPass: the copies into a temporary that it moves to the source (stack move), with typed
+; pointers.
+
+; CASE: stack_move_channel_read_typed
 ; stack_move_channel_read with typed pointers: the temporary written by the channel read is copied to a local variable
 ; and dead afterwards, and the variable is read where the read may not have happened. The read writes the variable.
 ; PASSES: function(copyLoopForwarding),verify

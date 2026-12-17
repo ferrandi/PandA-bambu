@@ -242,7 +242,9 @@ unsigned long long Bit_Value::pointer_resizing(const ir_nodeRef& tn) const
                      "Base variable is " + (var ? var->ToString() : "not there"));
       if(Rmem && var && function_behavior->is_variable_mem(var->index))
       {
-         const auto max_addr = Rmem->get_base_address(var->index, function_id) + ir_helper::TypeSize(var) / 8;
+         // An object smaller than a byte, such as a global that LLVM shrinks to i1, still takes one.
+         const auto max_addr =
+             Rmem->get_base_address(var->index, function_id) + (ir_helper::TypeSize(var) + 7) / 8;
          INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level, "Maximum address is " + STR(max_addr - 1));
          for(address_bitsize = 1; max_addr > (1ull << address_bitsize); ++address_bitsize)
          {
