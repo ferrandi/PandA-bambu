@@ -63,6 +63,7 @@
 #include "utility.hpp"
 #include "xml_document.hpp"
 
+#include <algorithm>
 #include <utility>
 
 PrioritySorter::PrioritySorter(refcount<priority_data<int>> _priority, const OpGraph& _op_graph)
@@ -2681,12 +2682,96 @@ DesignFlowStep_Status parametric_list_based::InternalExec()
          }
       }
    }
+   /// a loop the user asked to pipeline (#pragma HLS pipeline in its body) must not be silently left out of LPBB
+   for(const auto& loop : FB->getLoops()->getList())
+   {
+      if(loop->isReducible() && LPBB.count(loop->getHeader()))
+      {
+         continue;
+      }
+      /// an irreducible loop has no header: the request is on its blocks
+      blocRef block;
+      if(loop->isReducible())
+      {
+         block = bbg.CGetNodeInfo(loop->getHeader()).block;
+      }
+      else
+      {
+         for(const auto v : loop->getBlocks())
+         {
+            if(bbg.CGetNodeInfo(v).block->pipeline_conf.mode != bloc::PipelineMode::None)
+            {
+               block = bbg.CGetNodeInfo(v).block;
+               break;
+            }
+         }
+      }
+      if(!block || block->pipeline_conf.mode == bloc::PipelineMode::None)
+      {
+         continue;
+      }
+      /// the same request on the loop that contains this one is reported there, since that loop is not innermost
+      /// (the header of the root loop is the entry block, which never carries a request)
+      const auto same_request = [&](const LoopConstRef& other) {
+         if(!other || !other->isReducible())
+         {
+            return false;
+         }
+         const auto& conf = bbg.CGetNodeInfo(other->getHeader()).block->pipeline_conf;
+         return conf.mode == block->pipeline_conf.mode && conf.ii == block->pipeline_conf.ii;
+      };
+      if(same_request(loop->getParent()))
+      {
+         continue;
+      }
+      const auto request =
+          "Loop pipelining" +
+          (block->pipeline_conf.mode == bloc::PipelineMode::Fixed ? " with II=" + STR(block->pipeline_conf.ii) : "") +
+          " requested by the user for loop (BB" + STR(block->number) + ")";
+      if(HLS->Param->isOption(OPT_discrepancy) && HLS->Param->getOption<bool>(OPT_discrepancy))
+      {
+         THROW_ERROR(request + " not possible: loop pipelining is not supported with --discrepancy");
+      }
+      else if(!loop->isReducible())
+      {
+         THROW_ERROR(request + " not possible: the loop is irreducible");
+      }
+      else if(!loop->isInnermost())
+      {
+         /// a nested loop with this loop's own request: either the compiler split the loop into a nest, because an
+         /// iteration can end on more than one path, and the request went to both loops, or the same pragma is in a
+         /// nested loop that could not be fully unrolled; the IR cannot tell the two apart
+         const auto same_sub = std::find_if(loop->getSubLoops().begin(), loop->getSubLoops().end(), same_request);
+         if(same_sub != loop->getSubLoops().end())
+         {
+            THROW_ERROR(request + " not possible: the nested loop (BB" +
+                        STR(bbg.CGetNodeInfo((*same_sub)->getHeader()).block->number) +
+                        ") has the same request. Either the compiler turned the loop into a loop nest because an "
+                        "iteration can end on more than one path (for example a counter updated in both branches of "
+                        "an if): rewrite the loop so that every iteration ends on the same path, for example with ?: "
+                        "instead of if/else; or the same pragma is in a nested loop that could not be fully unrolled "
+                        "(variable trip count or unroll pragma of its own)");
+         }
+         /// the front-end asked to fully unroll the nested loops: one remains when its trip count is not a
+         /// compile-time constant or when it carries an unroll pragma of its own
+         THROW_ERROR(request +
+                     " not possible: the loop contains nested loops that could not be fully unrolled (variable trip "
+                     "count or unroll pragma of their own)");
+      }
+      else if(loop->numBlocks() != 1)
+      {
+         THROW_ERROR(request + " not possible: the loop body has " + STR(loop->numBlocks()) + " basic blocks");
+      }
+      else
+      {
+         THROW_WARNING(request + " ignored: the loop is not in LP-BB-list");
+      }
+   }
    if(FB->is_function_pipelined() && vertices.size() != 3)
    {
       FB->disable_function_pipelining();
-      INDENT_OUT_MEX(OUTPUT_LEVEL_MINIMUM, output_level,
-                     "Disabled function pipelining\n    Function pipelining is not possible when one or more loops are "
-                     "present or code predication is not possible");
+      THROW_WARNING("Disabled function pipelining: it is not possible when one or more loops are present or code "
+                    "predication is not possible");
    }
    if(FB->is_function_pipelined())
    {
@@ -2708,6 +2793,8 @@ DesignFlowStep_Status parametric_list_based::InternalExec()
       auto isLPBB = LPBB.find(vi) != LPBB.end();
       OpVertexSet operations(&FB->GetOpGraphsCollection());
       const auto& BBI = bbg.CGetNodeInfo(vi);
+      const bloc::PipelineMode LPMode = BBI.block->pipeline_conf.mode;
+      const unsigned userII = BBI.block->pipeline_conf.ii;
       auto bb_operations = BBI.statements_list;
       for(auto& bb_operation : bb_operations)
       {
@@ -2748,6 +2835,12 @@ DesignFlowStep_Status parametric_list_based::InternalExec()
          std::vector<std::pair<OpGraph::vertex_descriptor, OpGraph::vertex_descriptor>> toBeScheduled;
          auto doLP = false;
          doLP = compute_minmaxII(bb_operations, operations, ctrl_steps, BBI.block->number, minII, maxII, toBeScheduled);
+         /// false when minII >= maxII: pipelining cannot beat the plain schedule, which is kept
+         if(!doLP && LPMode != bloc::PipelineMode::None && !FB->is_function_pipelined())
+         {
+            THROW_WARNING("Useless loop pipelining requested by the user for loop (BB" + STR(BBI.block->number) +
+                          "): minII=" + STR(minII) + " >= maxII=" + STR(maxII) + ", the loop is not pipelined");
+         }
          if(FB->is_function_pipelined())
          {
             if(!doLP && FB->get_initiation_time() != maxII)
@@ -2774,8 +2867,9 @@ DesignFlowStep_Status parametric_list_based::InternalExec()
          {
             doLP = false;
             CustomUnorderedMap<OpGraph::vertex_descriptor, unsigned> tabu_table;
-            for(unsigned II = minII; II < maxII; ++II)
-            {
+            /// schedule with exactly this II, retrying while the tabu table changes; on failure no operation is left
+            /// scheduled
+            const auto try_II = [&](unsigned II) {
                PRINT_DBG_MEX(DEBUG_LEVEL_VERBOSE, debug_level, "  .trying II=" + STR(II));
                bool res_sched = false;
                do
@@ -2786,19 +2880,45 @@ DesignFlowStep_Status parametric_list_based::InternalExec()
                      clean_sched();
                   }
                } while(!res_sched && !tabu_table.empty());
-               if(res_sched)
-               {
-                  doLP = true;
-                  INDENT_OUT_MEX(
-                      OUTPUT_LEVEL_MINIMUM, output_level,
-                      "---  II=" + STR(II) + " solution found" +
-                          (FB->is_function_pipelined() ? "" : (" for loop (BB" + STR(BBI.block->number) + ")")));
-                  HLS->Rsch->AddLoopPipelinedInfor(BBI.block->number, II);
-                  break;
-               }
-               else
+               if(!res_sched)
                {
                   clean_sched();
+                  return false;
+               }
+               INDENT_OUT_MEX(
+                   OUTPUT_LEVEL_MINIMUM, output_level,
+                   "---  II=" + STR(II) + " solution found" +
+                       (FB->is_function_pipelined() ? "" : (" for loop (BB" + STR(BBI.block->number) + ")")));
+               HLS->Rsch->AddLoopPipelinedInfor(BBI.block->number, II);
+               return true;
+            };
+            if(LPMode == bloc::PipelineMode::Fixed)
+            {
+               if(userII < minII)
+               {
+                  THROW_ERROR("Loop pipelining with II=" + STR(userII) + " requested by the user for loop (BB" +
+                              STR(BBI.block->number) + ") not possible: minII=" + STR(minII));
+               }
+               if(userII >= maxII)
+               {
+                  /// the non-pipelined schedule starts an iteration every maxII cycles: II >= maxII gives hardware
+                  /// that is no faster than without the pragma
+                  THROW_ERROR("Loop pipelining with II=" + STR(userII) + " requested by the user for loop (BB" +
+                              STR(BBI.block->number) +
+                              ") is not faster than the non-pipelined schedule (maxII=" + STR(maxII) + ")");
+               }
+               doLP = try_II(userII);
+               if(!doLP)
+               {
+                  THROW_ERROR("Loop pipelining with II=" + STR(userII) + " requested by the user for loop (BB" +
+                              STR(BBI.block->number) + ") not possible");
+               }
+            }
+            else
+            {
+               for(unsigned II = minII; II < maxII && !doLP; ++II)
+               {
+                  doLP = try_II(II);
                }
             }
             if(!doLP)
@@ -2806,6 +2926,10 @@ DesignFlowStep_Status parametric_list_based::InternalExec()
                if(FB->is_function_pipelined())
                {
                   THROW_ERROR("Function pipelining not possible with II=" + STR(minII));
+               }
+               if(LPMode == bloc::PipelineMode::Auto)
+               {
+                  THROW_ERROR("Loop pipelining not possible for loop (BB" + STR(BBI.block->number) + ")");
                }
                INDENT_OUT_MEX(OUTPUT_LEVEL_MINIMUM, output_level,
                               "---  Loop pipelining not possible for loop (BB" + STR(BBI.block->number) + ")");
@@ -2817,6 +2941,8 @@ DesignFlowStep_Status parametric_list_based::InternalExec()
             clean_sched();
             exec<false>(operations, ctrl_steps, 0, emptyVector, 0, tabu_table_dummy);
             FB->disable_function_pipelining();
+            THROW_WARNING("Disabled function pipelining: minII=" + STR(minII) + " >= maxII=" + STR(maxII) +
+                          ", pipelining cannot beat the plain schedule");
          }
       }
       else

@@ -1275,6 +1275,7 @@ unsigned int ir_manipulation::InlineFunctionCall(const ir_nodeRef& call_tn, cons
    THROW_ASSERT(!sl->list_of_bloc.count(splitBBI), "");
    const auto splitBB = sl->list_of_bloc[splitBBI] = blocRef(new bloc(splitBBI));
    splitBB->loop_id = block->loop_id;
+   splitBB->pipeline_conf = block->pipeline_conf;
    splitBB->SetSSAUsesComputed();
    THROW_ASSERT(!block->schedule, "Inlining should not be allowed after scheduling");
 

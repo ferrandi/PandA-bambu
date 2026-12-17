@@ -100,6 +100,8 @@
 #include <llvm/Transforms/Scalar/LICM.h>
 #include <llvm/Transforms/Scalar/LoopDeletion.h>
 #if PANDA_LLVM_CLANG_MAJOR >= 16
+#include <llvm/Analysis/LoopNestAnalysis.h>
+#include <llvm/IR/ValueHandle.h>
 #include <llvm/Transforms/Scalar/LoopFlatten.h>
 #include <llvm/Transforms/Scalar/LoopFuse.h>
 #endif
@@ -133,6 +135,103 @@
 #include <sstream>
 #include <string>
 #include <vector>
+
+#if PANDA_LLVM_CLANG_MAJOR >= 16
+namespace
+{
+   /// True when the loop ID carries a pipeline request (bambu.pipeline, bound by the loop-pipeline plugin)
+   bool HasPipelineRequest(const llvm::MDNode* LoopID)
+   {
+      if(!LoopID)
+      {
+         return false;
+      }
+      for(unsigned i = 1; i < LoopID->getNumOperands(); ++i)
+      {
+         const auto* Entry = llvm::dyn_cast<llvm::MDNode>(LoopID->getOperand(i));
+         const auto* Name =
+             Entry && Entry->getNumOperands() ? llvm::dyn_cast<llvm::MDString>(Entry->getOperand(0)) : nullptr;
+         if(Name && Name->getString() == "bambu.pipeline")
+         {
+            return true;
+         }
+      }
+      return false;
+   }
+
+   /// LoopFlattenPass merges a perfect loop nest into its outer loop and drops the metadata of the inner loop, so a
+   /// pipeline request on the inner loop would be lost without a message. This wrapper moves the request to the
+   /// flattened loop: that loop runs one iteration for each iteration of the inner loop, so the requested II keeps its
+   /// meaning.
+   class PipelineKeepingLoopFlattenPass : public llvm::PassInfoMixin<PipelineKeepingLoopFlattenPass>
+   {
+      llvm::LoopFlattenPass Flatten;
+
+    public:
+      llvm::PreservedAnalyses run(llvm::LoopNest& LN, llvm::LoopAnalysisManager& LAM,
+                                  llvm::LoopStandardAnalysisResults& AR, llvm::LPMUpdater& U)
+      {
+         struct Request
+         {
+            llvm::WeakVH OuterHeader;
+            llvm::WeakVH InnerHeader;
+            /// the bambu.pipeline entries of the inner loop ID
+            llvm::SmallVector<llvm::Metadata*, 2> Entries;
+         };
+         /// the pipeline requests on the only loop nested in a loop with no request: those LoopFlattenPass can drop
+         llvm::SmallVector<Request, 4> Requests;
+         for(llvm::Loop* L : LN.getLoops())
+         {
+            if(L->getSubLoops().size() == 1 && !HasPipelineRequest(L->getLoopID()) &&
+               HasPipelineRequest(L->getSubLoops().front()->getLoopID()))
+            {
+               Request R{llvm::WeakVH(L->getHeader()), llvm::WeakVH(L->getSubLoops().front()->getHeader()), {}};
+               const auto* InnerID = L->getSubLoops().front()->getLoopID();
+               for(unsigned i = 1; i < InnerID->getNumOperands(); ++i)
+               {
+                  const auto* Entry = llvm::dyn_cast<llvm::MDNode>(InnerID->getOperand(i));
+                  const auto* Name =
+                      Entry && Entry->getNumOperands() ? llvm::dyn_cast<llvm::MDString>(Entry->getOperand(0)) : nullptr;
+                  if(Name && (Name->getString() == "bambu.pipeline" || Name->getString() == "bambu.pipeline.ii"))
+                  {
+                     R.Entries.push_back(InnerID->getOperand(i));
+                  }
+               }
+               Requests.push_back(R);
+            }
+         }
+         auto PA = Flatten.run(LN, LAM, AR, U);
+         for(const auto& R : Requests)
+         {
+            auto* InnerHeader = llvm::dyn_cast_or_null<llvm::BasicBlock>(static_cast<llvm::Value*>(R.InnerHeader));
+            auto* OuterHeader = llvm::dyn_cast_or_null<llvm::BasicBlock>(static_cast<llvm::Value*>(R.OuterHeader));
+            auto* Ref = InnerHeader ? InnerHeader : OuterHeader;
+            auto* L = Ref ? AR.LI.getLoopFor(Ref) : nullptr;
+            /// the inner loop is still there, or the flattened loop is not the innermost one or has a request already
+            if(!L || (InnerHeader && L->getHeader() == InnerHeader) || !L->isInnermost() ||
+               HasPipelineRequest(L->getLoopID()))
+            {
+               continue;
+            }
+            llvm::SmallVector<llvm::Metadata*, 8> MDs;
+            MDs.push_back(nullptr); // self-reference placeholder, filled below
+            if(auto* OldID = L->getLoopID())
+            {
+               for(unsigned i = 1; i < OldID->getNumOperands(); ++i)
+               {
+                  MDs.push_back(OldID->getOperand(i));
+               }
+            }
+            MDs.append(R.Entries.begin(), R.Entries.end());
+            auto* NewID = llvm::MDNode::getDistinct(L->getHeader()->getContext(), MDs);
+            NewID->replaceOperandWith(0, NewID);
+            L->setLoopID(NewID);
+         }
+         return PA;
+      }
+   };
+} // namespace
+#endif
 
 #ifdef CPP_LANGUAGE
 #define CLANG_VERSION_SYMBOL_DUMP_SSA dumpBambuIrSSACpp
@@ -901,7 +1000,7 @@ llvm::PassPluginLibraryInfo getdumpSSAPluginInfo()
                 // intrinsics that cannot be serialized to the PandA IR.
                 if(!llvm::TaskGraphInput)
                 {
-                   LPM2.addPass(llvm::LoopFlattenPass());
+                   LPM2.addPass(PipelineKeepingLoopFlattenPass());
                 }
 #endif
                 LPM2.addPass(llvm::IndVarSimplifyPass());
