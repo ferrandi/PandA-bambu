@@ -1,0 +1,63 @@
+#include <iostream>
+
+extern "C" int lp_fb_register(int a, int n);
+extern "C" int lp_fb_memory(int n, unsigned c, unsigned d);
+extern "C" int lp_fb_forward(int n);
+
+static int check(const char* name, int got, int expected)
+{
+   if(got != expected)
+   {
+      std::cerr << name << " = " << got << ", expected " << expected << '\n';
+      return 1;
+   }
+   return 0;
+}
+
+int main()
+{
+   int errors = 0;
+   for(int a : {5, -7})
+   {
+      const int n = 40;
+      int prev = 1, acc = 0, x = a;
+      for(int i = 0; i < n; ++i)
+      {
+         acc += prev ^ i;
+         x = x + 3;
+         prev = x * x * 7 + 3;
+      }
+      errors += check("lp_fb_register", lp_fb_register(a, n), acc);
+   }
+   /* c == d: every load reads the slot stored by the previous iteration; c != d: it does not */
+   for(unsigned c : {1u, 3u})
+   {
+      const int n = 40;
+      const unsigned d = 1;
+      unsigned short buf[8] = {0};
+      int s = 0;
+      unsigned p = 0;
+      for(int i = 0; i < n; ++i)
+      {
+         s += buf[p];
+         buf[(p + c) & 7] = (unsigned short)(i * i * 7 + (i >> 2) + 3);
+         p = (p + d) & 7;
+      }
+      errors += check("lp_fb_memory", lp_fb_memory(n, c, d), s + buf[5]);
+   }
+   {
+      const int n = 40;
+      int buf[10] = {0};
+      int s = 0;
+      unsigned p = 0;
+      for(int i = 0; i < n; ++i)
+      {
+         s += buf[p];
+         const unsigned q = p == 9 ? 0 : p + 1;
+         buf[q] = i * i * 7 + 3;
+         p = q;
+      }
+      errors += check("lp_fb_forward", lp_fb_forward(n), s + buf[5]);
+   }
+   return errors;
+}
