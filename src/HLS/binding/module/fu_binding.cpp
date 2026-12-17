@@ -2711,14 +2711,32 @@ namespace
             }
 
             // Global response inputs (notably MEMORY_CTRLN.M_DataRdy) were wired before bus merging.
+            const auto master_port = GetPointerS<port_o>(port);
             const auto external = circuit->find_member(name, port_vector_o_K, circuit);
-            if(external && GetPointerS<port_o>(port)->is_connected(external))
+            if(external && master_port->is_connected(external))
             {
-               GetPointerS<port_o>(port)->remove_connection(external);
+               master_port->remove_connection(external);
                GetPointerS<port_o>(external)->remove_connection(port);
             }
-            GetPointerS<port_o>(bus)->set_is_master(GetPointerS<port_o>(port)->get_is_master());
-            GetPointerS<port_o>(port)->set_is_memory(false);
+            // Only the adapter may drive response inputs on the caller's side.
+            // The fork's internal connections to its own datapath must remain intact.
+            if(master_port->get_port_direction() == port_o::IN)
+            {
+               const auto check_disconnected = [](const structural_objectRef& input) {
+                  if(const auto driver = GetPointerS<port_o>(input)->find_bounded_object())
+                  {
+                     THROW_ERROR("Cannot insert memory_bus_tag_adapter: " + input->get_path() +
+                                 " is still connected to " + driver->get_path());
+                  }
+               };
+               check_disconnected(port);
+               for(unsigned int c = 0; c < master_port->get_ports_size(); ++c)
+               {
+                  check_disconnected(master_port->get_port(c));
+               }
+            }
+            GetPointerS<port_o>(bus)->set_is_master(master_port->get_is_master());
+            master_port->set_is_memory(false);
             fu_binding::add_smart_connection(port, local, unique_id++, circuit, SM);
          }
          modules.push_back(adapter);
