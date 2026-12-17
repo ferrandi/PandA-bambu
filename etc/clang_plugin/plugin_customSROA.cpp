@@ -54,12 +54,16 @@
 #endif
 // #undef NDEBUG
 #include "ArrPart.hpp"
+#include "CopyLoopForwardingPass.hpp"
 #include "DFConstArgPass.hpp"
-#include "ScalarizeArrayOfFifo.hpp"
 #include "GEPChainFoldPass.hpp"
 #include "PointerIVToIndexPass.hpp"
 #include "PointerResolutionPass.hpp"
+#include "ScalarizeArrayOfFifo.hpp"
 #include "ScalarizeSingletonBanks.hpp"
+#include "StaticFieldSplitPass.hpp"
+#include "StaticStatePromotionPass.hpp"
+#include "TransformRemarks.hpp"
 #include "llvm/Transforms/Scalar/EarlyCSE.h"
 #include "llvm/Transforms/Scalar/SCCP.h"
 #include <algorithm>
@@ -99,10 +103,14 @@
 #include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/Analysis/CallGraph.h"
+#include "llvm/IR/DiagnosticInfo.h"
 #include "llvm/IR/Function.h"
 #include "llvm/IR/IRBuilder.h"
 #include "llvm/IR/Instructions.h"
 #include "llvm/IR/Verifier.h"
+#include "llvm/Support/Signals.h"
+#include <cstdio>
+#include <cstdlib>
 #include <limits>
 #include <llvm/Analysis/AssumptionCache.h>
 #include <llvm/Analysis/LoopInfo.h>
@@ -212,6 +220,12 @@ namespace
                                       cl::value_desc("directory path"), cl::Required);
 
    cl::opt<bool> debug_lock("panda-lock-csroa", cl::init(false), cl::desc("Obtain default from a run"));
+
+   /// Largest copy, in elements, made by a compiler-generated copy/move constructor or assignment that is unrolled
+   /// when CopyLoopForwardingPass cannot remove it. Set by bambu from the parameter implicit-copy-unroll-max-elements.
+   cl::opt<unsigned> implicitCopyUnrollMax("panda-implicit-copy-unroll-max", cl::init(64),
+                                           cl::desc("Unroll the copy loops of the implicit copy/move members that "
+                                                    "copy at most this many elements (0: never)"));
 
    /// Set by bambu when this file is compiled on its own and linked with the others afterwards.
    cl::opt<bool> partialModule_CSROA("panda-csroa-partial-module", cl::init(false),
@@ -882,14 +896,58 @@ namespace
 
    /// Single diagnostic site for everything the rewriting cannot express, replacing the ten
    /// scattered REPORT_WITH_PRINT calls the per-shape handlers used to carry.
+   ///
+   /// It is an error on the source line of the access, not a crash: the code is to change. opt exits on it. clang goes
+   /// on after an error, which the partitioning cannot, and inside its in-process compiler a fatal error or an exit
+   /// through LLVM prints a crash report: the plugin exits itself, once the files to remove on an interrupt are gone.
+   /// clang then does not print its count of errors.
    void reportUnsupportedAccess(Value* base, User* offender, const char* what)
    {
-      llvm::errs() << "[CSROA] " << what << "\n[CSROA]   partitioned object: ";
-      base->print(llvm::errs());
-      llvm::errs() << "\n[CSROA]   offending user: ";
-      offender->print(llvm::errs());
-      llvm::errs() << "\n";
-      REPORT_FATAL_ERROR_WITH_REPORT("Unsupported use of an array-partitioned object");
+      LLVM_DEBUG({
+         dbgs() << "[CSROA] " << what << "\n[CSROA]   partitioned object: ";
+         base->print(dbgs());
+         dbgs() << "\n[CSROA]   offending user: ";
+         offender->print(dbgs());
+         dbgs() << "\n";
+      });
+      // The access, or the first instruction using the constant expression that makes it, through nested ones.
+      const Instruction* at = dyn_cast<Instruction>(offender);
+      if(at == nullptr)
+      {
+         at = transform_remarks::firstInstruction(*offender);
+      }
+      const Function* F = at != nullptr ? at->getFunction() : nullptr;
+      if(F == nullptr)
+      {
+         if(const auto* arg = dyn_cast<Argument>(base))
+         {
+            F = arg->getParent();
+         }
+         else if(const auto* inst = dyn_cast<Instruction>(base))
+         {
+            F = inst->getFunction();
+         }
+      }
+      const std::string message = std::string("Unsupported use of an array-partitioned object: ") + what + " (" +
+                                  transform_remarks::objectName(*base) + ")";
+      LLVMContext& context = base->getContext();
+      // opt exits inside diagnose: the files to remove on an interrupt, its output among them, go first.
+      llvm::errs().flush();
+      llvm::outs().flush();
+      std::fflush(nullptr);
+      llvm::sys::RunInterruptHandlers();
+      if(F != nullptr)
+      {
+         context.diagnose(DiagnosticInfoUnsupported(*F, message, at != nullptr ? at->getDebugLoc() : DebugLoc()));
+      }
+      else
+      {
+         context.emitError(message);
+      }
+      llvm::errs().flush();
+      llvm::outs().flush();
+      std::fflush(nullptr);
+      std::_Exit(1);
    }
 
    /// The source element type of the GEP addressing a bank. An argument points at an array
@@ -1200,9 +1258,109 @@ namespace
          }
          if(!banks)
          {
+            if(transform_remarks::enabled() && partInfo.getNumPartitions() > 1)
+            {
+               remarkUnnarrowed(rootGep, partInfo, why, indices);
+            }
             return nullptr;
          }
          return &narrowed.insert({rootGep, std::move(*banks)}).first->second;
+      }
+
+      static const Value* partitionedMemory(const AllocaPartInfo& info)
+      {
+         return info.inst;
+      }
+      static const Value* partitionedMemory(const ArgPartInfo& info)
+      {
+         return info.arg;
+      }
+      static const Value* partitionedMemory(const GlobalPartInfo& info)
+      {
+         return info.var;
+      }
+
+      /// True when V is computed only from constants and from values carried around a loop (a phi that its own
+      /// incoming values depend on), as a loop counter is, and from at least one of them: unrolling the loops fully
+      /// may then make V a constant. A parameter, a load, a call or any other operation ends the answer with false,
+      /// as does a chain too long to walk. Only the use-def chains are walked, so the analyses are left as they are.
+      static bool computedOnlyFromLoopCounters(Value* V)
+      {
+         const auto computedFrom = [](Value* from, const Value* target) {
+            SmallVector<Value*, 16> worklist{from};
+            SmallPtrSet<Value*, 32> visited;
+            while(!worklist.empty() && visited.size() < 64)
+            {
+               auto* cur = worklist.pop_back_val();
+               if(cur == target)
+               {
+                  return true;
+               }
+               auto* I = dyn_cast<Instruction>(cur);
+               if(!I || isa<LoadInst>(I) || isa<CallInst>(I) || isa<InvokeInst>(I) || !visited.insert(I).second)
+               {
+                  continue;
+               }
+               worklist.append(I->op_begin(), I->op_end());
+            }
+            return false;
+         };
+         SmallVector<Value*, 16> worklist{V};
+         SmallPtrSet<Value*, 32> visited;
+         auto loop_carried = false;
+         while(!worklist.empty())
+         {
+            auto* cur = worklist.pop_back_val();
+            if(isa<Constant>(cur) && !isa<GlobalValue>(cur))
+            {
+               continue;
+            }
+            auto* I = dyn_cast<Instruction>(cur);
+            if(!I || !(isa<BinaryOperator>(I) || isa<CastInst>(I) || isa<CmpInst>(I) || isa<SelectInst>(I) ||
+                       isa<PHINode>(I)))
+            {
+               return false;
+            }
+            if(!visited.insert(I).second)
+            {
+               continue;
+            }
+            if(visited.size() > 64)
+            {
+               return false;
+            }
+            if(auto* phi = dyn_cast<PHINode>(I))
+            {
+               loop_carried = loop_carried || llvm::any_of(phi->incoming_values(), [&](Value* incoming) {
+                                 return computedFrom(incoming, phi);
+                              });
+            }
+            worklist.append(I->op_begin(), I->op_end());
+         }
+         return loop_carried;
+      }
+
+      /// The bank analysis only tells that the index may select any bank: the access may be a read or a write.
+      template <typename PartInfoT>
+      static void remarkUnnarrowed(GEPOperator* rootGep, const PartInfoT& partInfo, const BankAnalysisFailure& why,
+                                   const std::vector<Value*>& indices)
+      {
+         const auto I = dyn_cast<GetElementPtrInst>(rootGep);
+         // Every index that is not a constant must depend only on loop counters: one that also depends on a parameter or
+         // on a load keeps it after the loops are unrolled.
+         const auto loop_index =
+             llvm::any_of(indices, [](Value* index) { return !isa<Constant>(index); }) &&
+             llvm::all_of(indices, [](Value* index) {
+                return isa<Constant>(index) || computedOnlyFromLoopCounters(index);
+             });
+         transform_remarks::emit(
+             "array-partition", I ? I->getFunction() : nullptr, I,
+             "the index of an access to " + transform_remarks::objectName(*partitionedMemory(partInfo)) +
+                 " can select any of its " + std::to_string(partInfo.getNumPartitions()) +
+                 " banks at run time, so the access is built for all of them" + (why.empty() ? "" : ": " + why) +
+                 (loop_index ? "; the index depends only on loop counters and constants: unrolling those loops "
+                               "fully may make it a constant" :
+                               ""));
       }
    };
 
@@ -1276,6 +1434,12 @@ namespace
       if(allConstantIndices(indices))
       {
          singleBank = constantBankOf(indices, partInfo);
+         // An index past its dimension may select a bank that is not there: an error, not a crash in its lookup.
+         if(partInfo.partitionMap.find(*singleBank) == partInfo.partitionMap.end())
+         {
+            reportUnsupportedAccess(rootGep->getPointerOperand(), rootGep,
+                                    "a constant index of an access to a partitioned object is out of its bounds");
+         }
       }
       else
       {
@@ -2183,6 +2347,12 @@ namespace
          }
       }
 
+      User* operandUser = chain.links.empty() ? static_cast<User*>(chain.rootGep) : chain.links.back();
+      if(singleBank && operandUser != nullptr && partInfo.partitionMap.find(*singleBank) == partInfo.partitionMap.end())
+      {
+         reportUnsupportedAccess(chain.base, operandUser,
+                                 "a constant index of an access to a partitioned object is out of its bounds");
+      }
       if(singleBank)
       {
          std::vector<Value*> indicesBank = computeIndexCellInMemory(b, indices, partInfo, partTy);
@@ -3860,6 +4030,11 @@ namespace llvm
             runPointerIVToIndex(*F, LI, arrPartCtx);
             runGEPChainFold(*F, arrPartCtx);
          }
+         // An access was reported as an error: the compilation fails, and the partitioning must not run on it.
+         if(arrPartCtx.rejected)
+         {
+            return true;
+         }
 
          deleteAllUsersOfArrPartFunction(M);
          applyArrayPartition(M, arrPartCtx);
@@ -3950,6 +4125,9 @@ llvm::PassPluginLibraryInfo getCustomSROAInfo()
                  FPM_Early.addPass(llvm::SimplifyCFGPass());
                  FPM_Early.addPass(llvm::EarlyCSEPass());
                  MPM.addPass(llvm::createModuleToFunctionPassAdaptor(std::move(FPM_Early)));
+                 // Before inlining, while the copy and move members generated by the compiler are still functions:
+                 // mark their copy loops (see the forwarding below).
+                 MPM.addPass(llvm::ImplicitCopyLoopMarkPass(pandaTempPath));
 
                  // Constant globals passed as parameters (hls4ml weights/biases) must be folded into the
                  // callee, otherwise they reach CSROA as bare non-partitioned pointers. IPSCCP does it for the
@@ -4005,6 +4183,13 @@ llvm::PassPluginLibraryInfo getCustomSROAInfo()
                  LPM_Unroll.addPass(llvm::LoopDeletionPass());
                  FPM_Simpl.addPass(llvm::createFunctionToLoopPassAdaptor(std::move(LPM_Unroll)));
                  FPM_Simpl.addPass(llvm::SCCPPass());
+                 // The callees are inlined at this point, so the temporaries of the aggregate copies are visible:
+                 // remove the element-wise copy loops that forward or move a value, delete the loops left empty,
+                 // and request the full unrolling of the small copies of the implicit copy/move members left.
+                 FPM_Simpl.addPass(llvm::CopyLoopForwardingPass(implicitCopyUnrollMax));
+                 LoopPassManager LPM_CopyDel;
+                 LPM_CopyDel.addPass(llvm::LoopDeletionPass());
+                 FPM_Simpl.addPass(llvm::createFunctionToLoopPassAdaptor(std::move(LPM_CopyDel)));
                  // Only the loops carrying a pragma (llvm.loop.unroll.* metadata): unrolling replicates
                  // hardware, so it is the user's call, not the cost threshold's.
                  FPM_Simpl.addPass(LoopUnrollPass(LoopUnrollOptions(/*OptLevel=*/2,
@@ -4037,9 +4222,18 @@ llvm::PassPluginLibraryInfo getCustomSROAInfo()
                  MIWP.getPM().addPass(llvm::createCGSCCToFunctionPassAdaptor(std::move(FPM_Simpl)));
                  MPM.addPass(std::move(MIWP));
                  // MPM.addPass(llvm::PrintModulePass());
+                 // The copy loops left once every callee is inlined and simplified: only the remarks of a run that
+                 // changes nothing, which explain why they are still there.
+                 if(llvm::transform_remarks::enabled())
+                 {
+                    MPM.addPass(llvm::createModuleToFunctionPassAdaptor(
+                        llvm::CopyLoopForwardingPass(implicitCopyUnrollMax, /*remarksOnly=*/true)));
+                 }
 
-                 // Fold again what inlining exposed at module scope.
-                 MPM.addPass(llvm::DFConstArgPass(topFunctionName_CSROA, pandaTempPath, partialModule_CSROA));
+                 // Fold again what inlining exposed at module scope. Its remarks are the ones of this run: the
+                 // first one may still miss what inlining makes visible.
+                 MPM.addPass(llvm::DFConstArgPass(topFunctionName_CSROA, pandaTempPath, partialModule_CSROA,
+                                                  /*remarks=*/true));
                  MPM.addPass(llvm::IPSCCPPass());
                  MPM.addPass(llvm::GlobalOptPass());
                  MPM.addPass(llvm::DeadArgumentEliminationPass());
@@ -4106,6 +4300,27 @@ llvm::PassPluginLibraryInfo getCustomSROAInfo()
                  MPM.addPass(llvm::ScalarizeSingletonBanksPass());
                  MPM.addPass(llvm::createModuleToFunctionPassAdaptor(llvm::PromotePass()));
                  MPM.addPass(llvm::VerifierPass());
+
+                 // An internal global of structs is one memory whatever field an access reaches: the head index of
+                 // a circular buffer shares the memory, and the ports, of its data. Give each field its own global,
+                 // and each element of a scalar field accessed with constant indices its own scalar, so that the
+                 // promotion below can carry such a field in a register.
+                 MPM.addPass(llvm::StaticFieldSplitPass());
+                 MPM.addPass(llvm::VerifierPass());
+
+                 // The statics of the inlined kernels are a memory recurrence across the iterations of the loop that
+                 // now holds them: the position counters of a line buffer, and the banks of its window once CSROA
+                 // has partitioned it. Carry them in registers across the outermost loop of each nest that allows
+                 // it (here the kernel loops are unrolled and the callees that referenced the statics are gone), so
+                 // that nothing is stored between the loops over the rows and the pixels and the nest can be
+                 // flattened.
+                 {
+                    FunctionPassManager FPM_Static;
+                    FPM_Static.addPass(llvm::LoopSimplifyPass());
+                    FPM_Static.addPass(llvm::StaticStatePromotionPass(partialModule_CSROA, topFunctionName_CSROA));
+                    MPM.addPass(llvm::createModuleToFunctionPassAdaptor(std::move(FPM_Static)));
+                    MPM.addPass(llvm::VerifierPass());
+                 }
 #if PANDA_LLVM_CLANG_MAJOR >= 16
                  MPM.addPass(llvm::ScalarizeFifoArrayPass(topFunctionName_CSROA));
                  MPM.addPass(llvm::VerifierPass());
@@ -4127,10 +4342,44 @@ llvm::PassPluginLibraryInfo getCustomSROAInfo()
                     MPM.addPass(llvm::ScalarizeSingletonBanksPass());
                     return true;
                  }
-                 // DFConstArgPass alone, for the IR cases in etc/clang_plugin/test_DFConstArgPass.
+                 // Alone, for the IR cases in panda_regressions/clang_plugins/field_split.
+                 if(Name == "staticFieldSplit")
+                 {
+                    MPM.addPass(llvm::StaticFieldSplitPass());
+                    return true;
+                 }
+                 // DFConstArgPass alone, for the IR cases in panda_regressions/clang_plugins/dfconstarg.
                  if(Name == "dfConstArg")
                  {
-                    MPM.addPass(llvm::DFConstArgPass(topFunctionName_CSROA, pandaTempPath, partialModule_CSROA));
+                    MPM.addPass(llvm::DFConstArgPass(topFunctionName_CSROA, pandaTempPath, partialModule_CSROA,
+                                                     /*remarks=*/true));
+                    return true;
+                 }
+                 // The copy loop passes alone, for the IR cases in panda_regressions/clang_plugins/copy_loop.
+                 if(Name == "implicitCopyLoopMark")
+                 {
+                    MPM.addPass(llvm::ImplicitCopyLoopMarkPass(pandaTempPath));
+                    return true;
+                 }
+                 return false;
+              });
+              PB.registerPipelineParsingCallback([&](llvm::StringRef Name, llvm::FunctionPassManager& FPM,
+                                                     llvm::ArrayRef<llvm::PassBuilder::PipelineElement>) {
+                 if(Name == "copyLoopForwarding")
+                 {
+                    FPM.addPass(llvm::CopyLoopForwardingPass(implicitCopyUnrollMax));
+                    return true;
+                 }
+                 // The remarks of the copy loops alone, as bambu runs them after the inliner.
+                 if(Name == "copyLoopForwardingRemarks")
+                 {
+                    FPM.addPass(llvm::CopyLoopForwardingPass(implicitCopyUnrollMax, /*remarksOnly=*/true));
+                    return true;
+                 }
+                 // Alone, for the IR cases in panda_regressions/clang_plugins/static_state.
+                 if(Name == "staticStatePromotion")
+                 {
+                    FPM.addPass(llvm::StaticStatePromotionPass(partialModule_CSROA, topFunctionName_CSROA));
                     return true;
                  }
                  return false;

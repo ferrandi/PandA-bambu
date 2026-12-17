@@ -218,9 +218,11 @@ void BBVertexWriter::operator()(std::ostream& out, BBGraph::vertex_descriptor v)
       }
       if(bb_node_info.block)
       {
-         out << ", label=\"BB" << bb_node_info.block->number << " - CLANGLI: " << bb_node_info.block->loop_id
+         auto bloc = bb_node_info.block;
+         out << ", label=\"BB" << bloc->number << " - CLANGLI: " << bloc->loop_id
              << " - Cer: " << bb_node_info.cer;
          out << " - Loop " << bb_node_info.loop_id;
+         out << " - Pipeline_II " << bloc->get_pipeline_to_string();
 #if HAVE_HOST_PROFILING_BUILT
          out << " - Executions: " << function_behavior->CGetProfilingInformation()->GetBBExecutions(v);
 #endif

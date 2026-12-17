@@ -494,6 +494,7 @@ void multi_way_if::FixCfg(const blocRef& pred_bb, const blocRef& succ_bb)
    new_block->list_of_pred.push_back(pred_bb->number);
    new_block->list_of_succ.push_back(succ_bb->number);
    new_block->loop_id = succ_bb->loop_id;
+   new_block->pipeline_conf = succ_bb->pipeline_conf;
    new_block->SetSSAUsesComputed();
    new_block->schedule = pred_bb->schedule;
 

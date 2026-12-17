@@ -570,6 +570,7 @@ void PhiOpt::ApplyDiffNothing(const unsigned int bb_index)
       sl->list_of_bloc[new_basic_block_index] = new_block;
 
       new_block->loop_id = curr_block->loop_id;
+      new_block->pipeline_conf = curr_block->pipeline_conf;
       new_block->SetSSAUsesComputed();
       new_block->schedule = pred_block->schedule;
 

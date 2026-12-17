@@ -192,3 +192,4 @@ gcc_regression_simple/pr25737.c
 gcc_regression_simple/pr31448-2.c
 gcc_regression_simple/pr31448.c
 gcc_regression_simple/pr43987.c
+discrepancy/global_i1_address.c

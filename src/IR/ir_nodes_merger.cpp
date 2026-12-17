@@ -937,6 +937,7 @@ void ir_node_index_factory::operator()(const bloc* obj, unsigned int& mask)
 {
    ir_node_mask::operator()(obj, mask);
    curr_bloc->loop_id = source_bloc->loop_id;
+   curr_bloc->pipeline_conf = source_bloc->pipeline_conf;
    curr_bloc->list_of_pred = source_bloc->list_of_pred;
    curr_bloc->list_of_succ = source_bloc->list_of_succ;
    for(const auto& phi : source_bloc->CGetPhiList())

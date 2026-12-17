@@ -58,6 +58,7 @@
 #include "config_COMPILER_ASTANALYZER_PLUGIN.hpp"
 #include "config_COMPILER_CHANNELCTOR_PLUGIN.hpp"
 #include "config_COMPILER_CUSTOMSROA_PLUGIN.hpp"
+#include "config_COMPILER_LOOP_PIPELINE_PLUGIN.hpp"
 #include "config_COMPILER_DCE_PLUGIN.hpp"
 #include "config_COMPILER_DEDUPLICATE_LOAD_INST_PLUGIN.hpp"
 #include "config_COMPILER_EMPTY_PLUGIN.hpp"
@@ -193,8 +194,9 @@ enum CompilerMode : int64_t
    CM_OPT_EXPANDMEMOPS = 1LL << 9,        // Enable memory operation optimizer plugin
    CM_OPT_DUMPBAMBUIR = 1LL << 10,        // Enable IR dump plugin
    CM_OPT_CHANNELCTOR = 1LL << 11,        // Enable ac_channel/hls::stream construction cleanup plugin
-   CM_OPT_OPENMP = 1LL << 12,             // Enable OpenMP plugin
-   CM_OPT_ALL = 31LL << 7,                // Enable backend HLS optimization plugins
+   CM_OPT_LOOPPIPELINE = 1LL << 12,       // Enable LoopPipeline plugin
+   CM_OPT_OPENMP = 1LL << 13,             // Enable OpenMP plugin
+   CM_OPT_ALL = 63LL << 7,                // Enable backend HLS optimization plugins
    CM_LTO_FLAG = 1LL << 16,               // Enable LTO optimization flags
    CM_PARTIAL_MODULE = 1LL << 17,         // The file is linked with other files after its compilation
    CM_COMPILER_STD = 1LL << 24,           // Use default compiler
@@ -509,6 +511,9 @@ void CompilerWrapper::CompileFile(std::string& input_filename, const std::string
    std::string real_filename = input_filename;
    std::string load_prefix = "";
    std::string command;
+   // The remarks of the compiler plugins about the transformations they tried and could not apply, printed with the
+   // rest of the compiler output, which is shown from OUTPUT_LEVEL_VERBOSE on.
+   const auto transform_remarks = output_level >= OUTPUT_LEVEL_VERY_PEDANTIC;
    const auto load_and_run_plugin = [&](const std::string& plugin_name) {
       if(cm & CM_COMPILER_STD)
       {
@@ -650,6 +655,10 @@ void CompilerWrapper::CompileFile(std::string& input_filename, const std::string
       {
          command += SCRIPT_NEWLINE "-Xclang -plugin-arg-" COMPILER_ASTANALYZER_PLUGIN " -Xclang -action";
          command += SCRIPT_NEWLINE "-Xclang -plugin-arg-" COMPILER_ASTANALYZER_PLUGIN " -Xclang optimize";
+         if(transform_remarks)
+         {
+            command += SCRIPT_NEWLINE "-Xclang -plugin-arg-" COMPILER_ASTANALYZER_PLUGIN " -Xclang -transform-remarks";
+         }
       }
    }
 
@@ -692,6 +701,11 @@ void CompilerWrapper::CompileFile(std::string& input_filename, const std::string
       }
       load_and_run_plugin(COMPILER_TOPFNAME_PLUGIN);
    }
+   if(cm & CM_OPT_LOOPPIPELINE)
+   {
+      append_arg("-panda-outputdir-loopPipeline=" + output_temporary_directory);
+      load_and_run_plugin(COMPILER_LOOP_PIPELINE_PLUGIN);
+   }
    // customSROA inlines: it must run after topfname has marked top/dataflow functions NoInline
    if((cm & CM_OPT_CUSTOMSROA) && compiler_target != CompilerWrapper_CompilerTarget::CT_I386_CLANG4)
    {
@@ -704,9 +718,23 @@ void CompilerWrapper::CompileFile(std::string& input_filename, const std::string
       {
          append_arg("-panda-lock-csroa");
       }
+      if(Param->IsParameter("implicit-copy-unroll-max-elements"))
+      {
+         append_arg("-panda-implicit-copy-unroll-max=" +
+                    STR(Param->GetParameter<unsigned int>("implicit-copy-unroll-max-elements")));
+      }
       if(cm & CM_PARTIAL_MODULE)
       {
          append_arg("-panda-csroa-partial-module");
+      }
+      // LLVM IR given as input: nothing says that its indices stay in their arrays, as C and C++ require.
+      if((cm & CM_COMPILER_OPT) && isCurrentOrNewer(compiler_target, CompilerWrapper_CompilerTarget::CT_I386_CLANG13))
+      {
+         append_arg("-panda-static-field-split-ir-bounds");
+      }
+      if(transform_remarks)
+      {
+         append_arg("-panda-transform-remarks");
       }
       load_and_run_plugin(COMPILER_CUSTOMSROA_PLUGIN);
    }
@@ -805,7 +833,7 @@ void CompilerWrapper::CompileFile(std::string& input_filename, const std::string
       PRINT_OUT_MEX(OUTPUT_LEVEL_NONE, 0, "Error in compilation");
       if(std::filesystem::exists(std::filesystem::path(compiler_output_filename)))
       {
-         CopyStdout(compiler_output_filename);
+         CopyCommandOutput(Param, compiler_output_filename);
          THROW_ERROR_CODE(COMPILING_EC,
                           "Front-end compiler returns an error during compilation " + std::to_string(errno));
          THROW_ERROR("Front-end compiler returns an error during compilation " + std::to_string(errno));
@@ -819,7 +847,22 @@ void CompilerWrapper::CompileFile(std::string& input_filename, const std::string
    {
       if(output_level >= OUTPUT_LEVEL_VERBOSE)
       {
-         CopyStdout(compiler_output_filename);
+         // At OUTPUT_LEVEL_PEDANTIC and above PandaSystem may have shown it already, while the compiler ran.
+         CopyCommandOutput(Param, compiler_output_filename);
+      }
+      else
+      {
+         // The undefined behavior the compiler plugins assume absent is reported at every verbosity: the warning of
+         // the ASTAnalyzer plugin about pointer arithmetic over a record through a converted pointer.
+         std::ifstream compiler_output(compiler_output_filename);
+         std::string line;
+         while(std::getline(compiler_output, line))
+         {
+            if(line.find(": warning: pointer arithmetic on '") != std::string::npos)
+            {
+               THROW_WARNING(line);
+            }
+         }
       }
    }
    input_filename = real_filename;
@@ -881,6 +924,9 @@ void CompilerWrapper::FillIRManager(const ir_managerRef TM, std::vector<std::str
       if(enable_LTO)
       {
          flags |= CM_LTO_FLAG;
+         /// with LTO, CM_OPT_ALL is not used: the loop pipelining pragmas are bound to their loops in each file, before
+         /// the pre-link optimizations can move or unroll the annotations; the loop metadata survives the link
+         flags |= CM_OPT_LOOPPIPELINE;
       }
       if(multi_source)
       {
@@ -1651,7 +1697,7 @@ void CompilerWrapper::QueryCompilerConfig(const std::string& compiler_option) co
       THROW_ERROR_USAGE(
           "Failed to query compiler configuration. Check compiler installation and command-line options.");
    }
-   CopyStdout(output_file_name);
+   CopyCommandOutput(Param, output_file_name);
 }
 
 std::string CompilerWrapper::GetCompilerParameters(const std::string& extra_compiler_options,
@@ -1721,7 +1767,7 @@ void CompilerWrapper::CreateExecutable(const std::vector<std::filesystem::path>&
 
    if(IsError(PandaSystem(Param, command, false, compiler_output_filename)))
    {
-      CopyStdout(compiler_output_filename);
+      CopyCommandOutput(Param, compiler_output_filename);
       THROW_ERROR_CODE(COMPILING_EC, "Front-end compiler returns an error during compilation " + std::to_string(errno) +
                                          " - Command is " + command);
    }
@@ -1729,7 +1775,7 @@ void CompilerWrapper::CreateExecutable(const std::vector<std::filesystem::path>&
    {
       if(output_level >= OUTPUT_LEVEL_VERBOSE)
       {
-         CopyStdout(compiler_output_filename);
+         CopyCommandOutput(Param, compiler_output_filename);
       }
    }
    INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level, "<--");

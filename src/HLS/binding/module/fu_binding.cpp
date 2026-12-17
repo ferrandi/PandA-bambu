@@ -3892,6 +3892,28 @@ void fu_binding::write_init(const ir_managerConstRef IRM, ir_nodeRef var_node, i
 {
    std::string trimmed_value;
    const auto init_node = _init_node;
+   if(init_node->get_kind() == gep_node_K)
+   {
+      // A constant address moved by a constant number of bytes, as in the table of addresses LLVM builds from a
+      // switch that selects a row of one of the banks of a partitioned array.
+      const auto gep = GetPointerS<const gep_node>(init_node);
+      if(gep->op1->get_kind() != constant_int_val_node_K)
+      {
+         THROW_ERROR("elements not yet supported: " + init_node->get_kind_text() + init_node->ToString());
+      }
+      std::vector<std::string> base_init;
+      write_init(IRM, gep->op0, gep->op0, base_init, mem, element_align);
+      THROW_ASSERT(base_init.size() == 1, "The base of a constant address should be one word: " + gep->ToString());
+      const auto precision = ir_helper::SizeAlloc(_init_node);
+      const auto offset = static_cast<unsigned long long>(ir_helper::GetConstValue(gep->op1));
+      const auto value = std::stoull(base_init.front(), nullptr, 2) + offset;
+      for(unsigned long long ind = 0; ind < precision; ind++)
+      {
+         trimmed_value.push_back(((1LLU << (precision - ind - 1)) & value) ? '1' : '0');
+      }
+      init_file.push_back(trimmed_value);
+      return;
+   }
    switch(init_node->get_kind())
    {
       case constant_fp_val_node_K:

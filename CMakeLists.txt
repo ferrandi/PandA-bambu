@@ -544,8 +544,47 @@ if(BUILD_TESTING AND TARGET clang_plugin_19_opt_openmp AND PANDA_CLANG19_EXE AND
    set_tests_properties(openmp_parallel_passes PROPERTIES LABELS "frontend;openmp" TIMEOUT 180)
 endif()
 
+# A function-scope '#pragma HLS pipeline' makes the ASTAnalyzer plugin request the full unrolling of the loops of the
+# function: checked on the IR CodeGen emits, before any LLVM pass, with every LLVM version.
+foreach(_ver RANGE 4 30)
+   if(BUILD_TESTING AND TARGET clang_plugin_${_ver}_ast AND PANDA_CLANG${_ver}_EXE)
+      add_test(NAME function_pipeline_unroll_clang${_ver}
+         COMMAND "${Python3_EXECUTABLE}"
+                 "${CMAKE_SOURCE_DIR}/panda_regressions/clang_plugins/function_pipeline/test_function_pipeline_unroll.py"
+                 --clang "${PANDA_CLANG${_ver}_EXE}" --plugin "$<TARGET_FILE:clang_plugin_${_ver}_ast>")
+      set_tests_properties(function_pipeline_unroll_clang${_ver} PROPERTIES
+         LABELS "frontend;function_pipeline;clang-${_ver}" TIMEOUT 60)
+   endif()
+endforeach()
+
+# The function-level pragmas of a function template (dataflow, pipeline, interface, cache, bus, inline) reach every
+# instantiation: checked on architecture.xml with every LLVM version.
+foreach(_ver RANGE 4 30)
+   if(BUILD_TESTING AND TARGET clang_plugin_${_ver}_ast AND PANDA_CLANG${_ver}_EXE)
+      add_test(NAME template_function_pragmas_clang${_ver}
+         COMMAND "${Python3_EXECUTABLE}"
+                 "${CMAKE_SOURCE_DIR}/panda_regressions/clang_plugins/template_pragmas/test_template_function_pragmas.py"
+                 --clang "${PANDA_CLANG${_ver}_EXE}" --plugin "$<TARGET_FILE:clang_plugin_${_ver}_ast>")
+      set_tests_properties(template_function_pragmas_clang${_ver} PROPERTIES
+         LABELS "frontend;template_pragmas;clang-${_ver}" TIMEOUT 60)
+   endif()
+endforeach()
+
+# The ASTAnalyzer plugin warns about pointer arithmetic over a record through a converted pointer (((int *)&s)[i]),
+# undefined behavior that the CSROA plugin assumes absent: checked on C and C++ with every LLVM version.
+foreach(_ver RANGE 4 30)
+   if(BUILD_TESTING AND TARGET clang_plugin_${_ver}_ast AND PANDA_CLANG${_ver}_EXE)
+      add_test(NAME record_walk_warning_clang${_ver}
+         COMMAND "${Python3_EXECUTABLE}"
+                 "${CMAKE_SOURCE_DIR}/panda_regressions/clang_plugins/record_walk/test_record_walk_warning.py"
+                 --clang "${PANDA_CLANG${_ver}_EXE}" --plugin "$<TARGET_FILE:clang_plugin_${_ver}_ast>")
+      set_tests_properties(record_walk_warning_clang${_ver} PROPERTIES
+         LABELS "frontend;record_walk;clang-${_ver}" TIMEOUT 60)
+   endif()
+endforeach()
+
 # DFConstArgPass run alone on small IR cases, one test per case and LLVM version (the pass needs LLVM >= 13).
-file(GLOB _dfconstarg_cases CONFIGURE_DEPENDS "${CMAKE_SOURCE_DIR}/etc/clang_plugin/test_DFConstArgPass/*.ll")
+file(GLOB _dfconstarg_cases CONFIGURE_DEPENDS "${CMAKE_SOURCE_DIR}/panda_regressions/clang_plugins/dfconstarg/*.ll")
 foreach(_ver RANGE 13 30)
    if(BUILD_TESTING AND TARGET clang_plugin_${_ver}_opt_customsroa AND PANDA_CLANG${_ver}_LLVMOPT)
       foreach(_case IN LISTS _dfconstarg_cases)
@@ -554,9 +593,169 @@ foreach(_ver RANGE 13 30)
             COMMAND "${CMAKE_COMMAND}" "-DOPT=${PANDA_CLANG${_ver}_LLVMOPT}"
                     "-DPLUGIN=$<TARGET_FILE:clang_plugin_${_ver}_opt_customsroa>" "-DCASE=${_case}"
                     "-DWORK=${CMAKE_BINARY_DIR}/dfconstarg_tests/clang${_ver}/${_case_name}"
-                    -P "${CMAKE_SOURCE_DIR}/etc/clang_plugin/test_DFConstArgPass/run_case.cmake")
+                    -P "${CMAKE_SOURCE_DIR}/panda_regressions/clang_plugins/run_ir_case.cmake")
          set_tests_properties(dfconstarg_${_case_name}_clang${_ver} PROPERTIES
             LABELS "frontend;dfconstarg;clang-${_ver}" TIMEOUT 60)
+      endforeach()
+   endif()
+endforeach()
+
+# CopyLoopForwardingPass and ImplicitCopyLoopMarkPass on small IR cases, with the runner of the DFConstArgPass cases
+# (PASSES directive in each case). The *_typed.ll cases use typed pointers, as bambu asks of clang up to 16 (LLVM 13
+# to 16 read them, LLVM 16 with -opaque-pointers=0 as bambu runs it); the others use opaque pointers (LLVM >= 16).
+file(GLOB _copy_loop_cases CONFIGURE_DEPENDS "${CMAKE_SOURCE_DIR}/panda_regressions/clang_plugins/copy_loop/*.ll")
+foreach(_ver RANGE 13 30)
+   if(BUILD_TESTING AND TARGET clang_plugin_${_ver}_opt_customsroa AND PANDA_CLANG${_ver}_LLVMOPT)
+      foreach(_case IN LISTS _copy_loop_cases)
+         get_filename_component(_case_name "${_case}" NAME_WE)
+         set(_opt_args "")
+         if(_case_name MATCHES "_typed$")
+            if(_ver GREATER 16)
+               continue()
+            elseif(_ver EQUAL 16)
+               set(_opt_args "-opaque-pointers=0")
+            endif()
+         elseif(_ver LESS 16)
+            continue()
+         endif()
+         add_test(NAME copy_loop_${_case_name}_clang${_ver}
+            COMMAND "${CMAKE_COMMAND}" "-DOPT=${PANDA_CLANG${_ver}_LLVMOPT}" "-DOPT_ARGS=${_opt_args}"
+                    "-DPLUGIN=$<TARGET_FILE:clang_plugin_${_ver}_opt_customsroa>" "-DCASE=${_case}"
+                    "-DWORK=${CMAKE_BINARY_DIR}/copy_loop_tests/clang${_ver}/${_case_name}"
+                    -P "${CMAKE_SOURCE_DIR}/panda_regressions/clang_plugins/run_ir_case.cmake")
+         set_tests_properties(copy_loop_${_case_name}_clang${_ver} PROPERTIES
+            LABELS "frontend;copy_loop;clang-${_ver}" TIMEOUT 60)
+      endforeach()
+   endif()
+endforeach()
+
+# StaticStatePromotionPass on small IR cases, with the same runner. The *_typed.ll cases use typed pointers, as bambu
+# asks of clang up to 16 (LLVM 13 to 16 read them, LLVM 16 with -opaque-pointers=0 as bambu runs it); the others use
+# opaque pointers (LLVM >= 16).
+file(GLOB _static_state_cases CONFIGURE_DEPENDS "${CMAKE_SOURCE_DIR}/panda_regressions/clang_plugins/static_state/*.ll")
+foreach(_ver RANGE 13 30)
+   if(BUILD_TESTING AND TARGET clang_plugin_${_ver}_opt_customsroa AND PANDA_CLANG${_ver}_LLVMOPT)
+      foreach(_case IN LISTS _static_state_cases)
+         get_filename_component(_case_name "${_case}" NAME_WE)
+         set(_opt_args "")
+         if(_case_name MATCHES "_typed$")
+            if(_ver GREATER 16)
+               continue()
+            elseif(_ver EQUAL 16)
+               set(_opt_args "-opaque-pointers=0")
+            endif()
+         elseif(_ver LESS 16)
+            continue()
+         endif()
+         add_test(NAME static_state_${_case_name}_clang${_ver}
+            COMMAND "${CMAKE_COMMAND}" "-DOPT=${PANDA_CLANG${_ver}_LLVMOPT}" "-DOPT_ARGS=${_opt_args}"
+                    "-DPLUGIN=$<TARGET_FILE:clang_plugin_${_ver}_opt_customsroa>" "-DCASE=${_case}"
+                    "-DWORK=${CMAKE_BINARY_DIR}/static_state_tests/clang${_ver}/${_case_name}"
+                    -P "${CMAKE_SOURCE_DIR}/panda_regressions/clang_plugins/run_ir_case.cmake")
+         set_tests_properties(static_state_${_case_name}_clang${_ver} PROPERTIES
+            LABELS "frontend;static_state;clang-${_ver}" TIMEOUT 60)
+      endforeach()
+   endif()
+endforeach()
+
+# StaticFieldSplitPass on small IR cases, with the same runner. The *_typed.ll cases use typed pointers, as bambu
+# asks of clang up to 16 (LLVM 13 to 16 read them, LLVM 16 with -opaque-pointers=0 as bambu runs it); the others use
+# opaque pointers (LLVM >= 16). The *_typed_only.ll cases check what only typed pointers tell apart.
+file(GLOB _field_split_cases CONFIGURE_DEPENDS "${CMAKE_SOURCE_DIR}/panda_regressions/clang_plugins/field_split/*.ll")
+foreach(_ver RANGE 13 30)
+   if(BUILD_TESTING AND TARGET clang_plugin_${_ver}_opt_customsroa AND PANDA_CLANG${_ver}_LLVMOPT)
+      foreach(_case IN LISTS _field_split_cases)
+         get_filename_component(_case_name "${_case}" NAME_WE)
+         set(_opt_args "")
+         if(_case_name MATCHES "_typed(_only)?$")
+            if(_ver GREATER 16)
+               continue()
+            elseif(_ver EQUAL 16)
+               set(_opt_args "-opaque-pointers=0")
+            endif()
+         elseif(_ver LESS 16)
+            continue()
+         endif()
+         add_test(NAME field_split_${_case_name}_clang${_ver}
+            COMMAND "${CMAKE_COMMAND}" "-DOPT=${PANDA_CLANG${_ver}_LLVMOPT}" "-DOPT_ARGS=${_opt_args}"
+                    "-DPLUGIN=$<TARGET_FILE:clang_plugin_${_ver}_opt_customsroa>" "-DCASE=${_case}"
+                    "-DWORK=${CMAKE_BINARY_DIR}/field_split_tests/clang${_ver}/${_case_name}"
+                    -P "${CMAKE_SOURCE_DIR}/panda_regressions/clang_plugins/run_ir_case.cmake")
+         set_tests_properties(field_split_${_case_name}_clang${_ver} PROPERTIES
+            LABELS "frontend;field_split;clang-${_ver}" TIMEOUT 60)
+      endforeach()
+   endif()
+endforeach()
+
+# The remark of the ASTAnalyzer plugin (-transform-remarks, passed by bambu at verbosity 4 or higher) on a loop of a
+# pipelined function that keeps its own unroll request: checked with every LLVM version, and absent without the option.
+foreach(_ver RANGE 4 30)
+   if(BUILD_TESTING AND TARGET clang_plugin_${_ver}_ast AND PANDA_CLANG${_ver}_EXE)
+      add_test(NAME transform_remarks_pipeline_unroll_clang${_ver}
+         COMMAND "${Python3_EXECUTABLE}"
+                 "${CMAKE_SOURCE_DIR}/panda_regressions/clang_plugins/transform_remarks/test_pipeline_unroll_remark.py"
+                 --clang "${PANDA_CLANG${_ver}_EXE}" --plugin "$<TARGET_FILE:clang_plugin_${_ver}_ast>")
+      set_tests_properties(transform_remarks_pipeline_unroll_clang${_ver} PROPERTIES
+         LABELS "frontend;transform_remarks;clang-${_ver}" TIMEOUT 60)
+   endif()
+endforeach()
+
+# CSROA array partitioning on small IR cases, with the same runner. Opaque pointers: LLVM >= 16, but the
+# *_typed_only.ll cases, typed pointers: LLVM 13 to 16, LLVM 16 with -opaque-pointers=0 as bambu runs it.
+file(GLOB _array_partition_cases CONFIGURE_DEPENDS
+     "${CMAKE_SOURCE_DIR}/panda_regressions/clang_plugins/array_partition/*.ll")
+foreach(_ver RANGE 13 30)
+   if(BUILD_TESTING AND TARGET clang_plugin_${_ver}_opt_customsroa AND PANDA_CLANG${_ver}_LLVMOPT)
+      foreach(_case IN LISTS _array_partition_cases)
+         get_filename_component(_case_name "${_case}" NAME_WE)
+         set(_opt_args "")
+         if(_case_name MATCHES "_typed_only$")
+            if(_ver GREATER 16)
+               continue()
+            elseif(_ver EQUAL 16)
+               set(_opt_args "-opaque-pointers=0")
+            endif()
+         elseif(_ver LESS 16)
+            continue()
+         endif()
+         add_test(NAME array_partition_${_case_name}_clang${_ver}
+            COMMAND "${CMAKE_COMMAND}" "-DOPT=${PANDA_CLANG${_ver}_LLVMOPT}" "-DOPT_ARGS=${_opt_args}"
+                    "-DPLUGIN=$<TARGET_FILE:clang_plugin_${_ver}_opt_customsroa>" "-DCASE=${_case}"
+                    "-DWORK=${CMAKE_BINARY_DIR}/array_partition_tests/clang${_ver}/${_case_name}"
+                    -P "${CMAKE_SOURCE_DIR}/panda_regressions/clang_plugins/run_ir_case.cmake")
+         set_tests_properties(array_partition_${_case_name}_clang${_ver} PROPERTIES
+            LABELS "frontend;array_partition;clang-${_ver}" TIMEOUT 60)
+      endforeach()
+   endif()
+endforeach()
+
+# The remarks of -panda-transform-remarks (bambu passes it at verbosity 4 or higher) about the transformations of the
+# customSROA plugin that were tried and not applied, with the same runner (EXPECT-STDERR directives). Opaque pointers:
+# LLVM >= 16, but the *_typed_only.ll cases, typed pointers: LLVM 13 to 16, LLVM 16 with -opaque-pointers=0 as bambu
+# runs it.
+file(GLOB _transform_remarks_cases CONFIGURE_DEPENDS
+     "${CMAKE_SOURCE_DIR}/panda_regressions/clang_plugins/transform_remarks/*.ll")
+foreach(_ver RANGE 13 30)
+   if(BUILD_TESTING AND TARGET clang_plugin_${_ver}_opt_customsroa AND PANDA_CLANG${_ver}_LLVMOPT)
+      foreach(_case IN LISTS _transform_remarks_cases)
+         get_filename_component(_case_name "${_case}" NAME_WE)
+         set(_opt_args "")
+         if(_case_name MATCHES "_typed_only$")
+            if(_ver GREATER 16)
+               continue()
+            elseif(_ver EQUAL 16)
+               set(_opt_args "-opaque-pointers=0")
+            endif()
+         elseif(_ver LESS 16)
+            continue()
+         endif()
+         add_test(NAME transform_remarks_${_case_name}_clang${_ver}
+            COMMAND "${CMAKE_COMMAND}" "-DOPT=${PANDA_CLANG${_ver}_LLVMOPT}" "-DOPT_ARGS=${_opt_args}"
+                    "-DPLUGIN=$<TARGET_FILE:clang_plugin_${_ver}_opt_customsroa>" "-DCASE=${_case}"
+                    "-DWORK=${CMAKE_BINARY_DIR}/transform_remarks_tests/clang${_ver}/${_case_name}"
+                    -P "${CMAKE_SOURCE_DIR}/panda_regressions/clang_plugins/run_ir_case.cmake")
+         set_tests_properties(transform_remarks_${_case_name}_clang${_ver} PROPERTIES
+            LABELS "frontend;transform_remarks;clang-${_ver}" TIMEOUT 60)
       endforeach()
    endif()
 endforeach()
@@ -595,5 +794,14 @@ if(BUILD_TESTING AND TARGET bambu)
       COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/panda_regressions/hls/frontend_std/test_frontend_std.py"
               --bambu "${CMAKE_INSTALL_PREFIX}/${CMAKE_INSTALL_BINDIR}/bambu")
    set_tests_properties(frontend_std PROPERTIES LABELS "frontend" TIMEOUT 1800
+      SKIP_RETURN_CODE 77)
+
+   # What bambu prints by verbosity about the transformations it could not apply: the remarks of the compiler plugins
+   # and of the scheduler at -v4, each once; the compiler output once at -v3, without remarks; nothing at the default.
+   # It runs the installed bambu too, and skips without it.
+   add_test(NAME transform_remarks_bambu
+      COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/panda_regressions/hls/transform_remarks/test_bambu_remarks.py"
+              --bambu "${CMAKE_INSTALL_PREFIX}/${CMAKE_INSTALL_BINDIR}/bambu")
+   set_tests_properties(transform_remarks_bambu PROPERTIES LABELS "frontend;transform_remarks" TIMEOUT 1800
       SKIP_RETURN_CODE 77)
 endif()

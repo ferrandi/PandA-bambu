@@ -33,6 +33,7 @@
 #include "plugin_includes.hpp"
 
 #include <llvm/ADT/STLExtras.h>
+#include <llvm/ADT/SmallVector.h>
 #include <llvm/ADT/StringExtras.h>
 #include <llvm/Analysis/AliasAnalysis.h>
 #include <llvm/Analysis/AssumptionCache.h>
@@ -46,9 +47,12 @@
 #include <llvm/CodeGen/Passes.h>
 #include <llvm/IR/Attributes.h>
 #include <llvm/IR/Dominators.h>
+#include <llvm/IR/InstIterator.h>
+#include <llvm/IR/IntrinsicInst.h>
 #include <llvm/IR/LegacyPassManager.h>
 #include <llvm/IR/Module.h>
 #include <llvm/IR/PassManager.h>
+#include <llvm/IR/ValueHandle.h>
 #include <llvm/InitializePasses.h>
 #include <llvm/Pass.h>
 #include <llvm/PassRegistry.h>
@@ -58,6 +62,7 @@
 #include <llvm/Transforms/InstCombine/InstCombine.h>
 #include <llvm/Transforms/Scalar.h>
 #include <llvm/Transforms/Scalar/GVN.h>
+#include <llvm/Transforms/Utils/Local.h>
 #include <llvm/Transforms/Utils/LoopUtils.h>
 #include <llvm/Transforms/Utils/UnifyFunctionExitNodes.h>
 
@@ -95,6 +100,8 @@
 #include <llvm/Transforms/Scalar/LICM.h>
 #include <llvm/Transforms/Scalar/LoopDeletion.h>
 #if PANDA_LLVM_CLANG_MAJOR >= 16
+#include <llvm/Analysis/LoopNestAnalysis.h>
+#include <llvm/IR/ValueHandle.h>
 #include <llvm/Transforms/Scalar/LoopFlatten.h>
 #include <llvm/Transforms/Scalar/LoopFuse.h>
 #endif
@@ -128,6 +135,103 @@
 #include <sstream>
 #include <string>
 #include <vector>
+
+#if PANDA_LLVM_CLANG_MAJOR >= 16
+namespace
+{
+   /// True when the loop ID carries a pipeline request (bambu.pipeline, bound by the loop-pipeline plugin)
+   bool HasPipelineRequest(const llvm::MDNode* LoopID)
+   {
+      if(!LoopID)
+      {
+         return false;
+      }
+      for(unsigned i = 1; i < LoopID->getNumOperands(); ++i)
+      {
+         const auto* Entry = llvm::dyn_cast<llvm::MDNode>(LoopID->getOperand(i));
+         const auto* Name =
+             Entry && Entry->getNumOperands() ? llvm::dyn_cast<llvm::MDString>(Entry->getOperand(0)) : nullptr;
+         if(Name && Name->getString() == "bambu.pipeline")
+         {
+            return true;
+         }
+      }
+      return false;
+   }
+
+   /// LoopFlattenPass merges a perfect loop nest into its outer loop and drops the metadata of the inner loop, so a
+   /// pipeline request on the inner loop would be lost without a message. This wrapper moves the request to the
+   /// flattened loop: that loop runs one iteration for each iteration of the inner loop, so the requested II keeps its
+   /// meaning.
+   class PipelineKeepingLoopFlattenPass : public llvm::PassInfoMixin<PipelineKeepingLoopFlattenPass>
+   {
+      llvm::LoopFlattenPass Flatten;
+
+    public:
+      llvm::PreservedAnalyses run(llvm::LoopNest& LN, llvm::LoopAnalysisManager& LAM,
+                                  llvm::LoopStandardAnalysisResults& AR, llvm::LPMUpdater& U)
+      {
+         struct Request
+         {
+            llvm::WeakVH OuterHeader;
+            llvm::WeakVH InnerHeader;
+            /// the bambu.pipeline entries of the inner loop ID
+            llvm::SmallVector<llvm::Metadata*, 2> Entries;
+         };
+         /// the pipeline requests on the only loop nested in a loop with no request: those LoopFlattenPass can drop
+         llvm::SmallVector<Request, 4> Requests;
+         for(llvm::Loop* L : LN.getLoops())
+         {
+            if(L->getSubLoops().size() == 1 && !HasPipelineRequest(L->getLoopID()) &&
+               HasPipelineRequest(L->getSubLoops().front()->getLoopID()))
+            {
+               Request R{llvm::WeakVH(L->getHeader()), llvm::WeakVH(L->getSubLoops().front()->getHeader()), {}};
+               const auto* InnerID = L->getSubLoops().front()->getLoopID();
+               for(unsigned i = 1; i < InnerID->getNumOperands(); ++i)
+               {
+                  const auto* Entry = llvm::dyn_cast<llvm::MDNode>(InnerID->getOperand(i));
+                  const auto* Name =
+                      Entry && Entry->getNumOperands() ? llvm::dyn_cast<llvm::MDString>(Entry->getOperand(0)) : nullptr;
+                  if(Name && (Name->getString() == "bambu.pipeline" || Name->getString() == "bambu.pipeline.ii"))
+                  {
+                     R.Entries.push_back(InnerID->getOperand(i));
+                  }
+               }
+               Requests.push_back(R);
+            }
+         }
+         auto PA = Flatten.run(LN, LAM, AR, U);
+         for(const auto& R : Requests)
+         {
+            auto* InnerHeader = llvm::dyn_cast_or_null<llvm::BasicBlock>(static_cast<llvm::Value*>(R.InnerHeader));
+            auto* OuterHeader = llvm::dyn_cast_or_null<llvm::BasicBlock>(static_cast<llvm::Value*>(R.OuterHeader));
+            auto* Ref = InnerHeader ? InnerHeader : OuterHeader;
+            auto* L = Ref ? AR.LI.getLoopFor(Ref) : nullptr;
+            /// the inner loop is still there, or the flattened loop is not the innermost one or has a request already
+            if(!L || (InnerHeader && L->getHeader() == InnerHeader) || !L->isInnermost() ||
+               HasPipelineRequest(L->getLoopID()))
+            {
+               continue;
+            }
+            llvm::SmallVector<llvm::Metadata*, 8> MDs;
+            MDs.push_back(nullptr); // self-reference placeholder, filled below
+            if(auto* OldID = L->getLoopID())
+            {
+               for(unsigned i = 1; i < OldID->getNumOperands(); ++i)
+               {
+                  MDs.push_back(OldID->getOperand(i));
+               }
+            }
+            MDs.append(R.Entries.begin(), R.Entries.end());
+            auto* NewID = llvm::MDNode::getDistinct(L->getHeader()->getContext(), MDs);
+            NewID->replaceOperandWith(0, NewID);
+            L->setLoopID(NewID);
+         }
+         return PA;
+      }
+   };
+} // namespace
+#endif
 
 #ifdef CPP_LANGUAGE
 #define CLANG_VERSION_SYMBOL_DUMP_SSA dumpBambuIrSSACpp
@@ -578,6 +682,57 @@ namespace llvm
    char BambuParamTrackingLegacyPass::ID = 0;
 #endif
 
+#if PANDA_LLVM_CLANG_MAJOR >= 16
+   /// bambu gives the lifetime markers no meaning: dumped, they are memory nops whose only effect is to order memory
+   /// operations. Inside a loop, the end of the lifetime of a temporary (the payload of a channel write) reaches,
+   /// through the memory phi of the loop header, the markers and the accesses of the next iteration, and no
+   /// initiation interval shorter than the iteration is feasible. Removing a lifetime marker is always correct (the
+   /// object is live for longer), and the accesses of the object stay ordered among themselves, so all the markers
+   /// are removed. Without markers more local arrays become private memories: every access to them must keep a
+   /// resolved point-to set (CSE gives it to the accesses it merges).
+   struct DropLifetimeMarkersPass : public PassInfoMixin<DropLifetimeMarkersPass>
+   {
+      PreservedAnalyses run(Function& F, FunctionAnalysisManager&)
+      {
+         if(F.isDeclaration())
+         {
+            return PreservedAnalyses::all();
+         }
+         SmallVector<Instruction*, 32> markers;
+         for(auto& I : instructions(F))
+         {
+            if(const auto II = dyn_cast<IntrinsicInst>(&I);
+               II && (II->getIntrinsicID() == Intrinsic::lifetime_start ||
+                      II->getIntrinsicID() == Intrinsic::lifetime_end))
+            {
+               markers.push_back(II);
+            }
+         }
+         // With typed pointers the object of a marker is a cast of the alloca to i8*, dead once the marker is gone.
+         SmallVector<WeakTrackingVH, 32> objects;
+         for(const auto I : markers)
+         {
+            objects.push_back(cast<CallBase>(I)->getArgOperand(cast<CallBase>(I)->arg_size() - 1));
+            I->eraseFromParent();
+         }
+         for(auto& object : objects)
+         {
+            if(const auto I = dyn_cast_or_null<Instruction>(object); I && isInstructionTriviallyDead(I))
+            {
+               RecursivelyDeleteTriviallyDeadInstructions(I);
+            }
+         }
+         if(markers.empty())
+         {
+            return PreservedAnalyses::all();
+         }
+         PreservedAnalyses PA;
+         PA.preserveSet<CFGAnalyses>();
+         return PA;
+      }
+   };
+#endif
+
    struct CLANG_VERSION_SYMBOL_DUMP_SSA : public ModulePass
 #if PANDA_LLVM_CLANG_MAJOR >= 13
        ,
@@ -845,7 +1000,7 @@ llvm::PassPluginLibraryInfo getdumpSSAPluginInfo()
                 // intrinsics that cannot be serialized to the PandA IR.
                 if(!llvm::TaskGraphInput)
                 {
-                   LPM2.addPass(llvm::LoopFlattenPass());
+                   LPM2.addPass(PipelineKeepingLoopFlattenPass());
                 }
 #endif
                 LPM2.addPass(llvm::IndVarSimplifyPass());
@@ -873,6 +1028,9 @@ llvm::PassPluginLibraryInfo getdumpSSAPluginInfo()
              MPM.addPass(llvm::createModuleToFunctionPassAdaptor(std::move(FPM3)));
              MPM.addPass(llvm::UnreachableDefaultToLastCasePass());
              MPM.addPass(llvm::PointerResolutionPass(llvm::outdir_name));
+#if PANDA_LLVM_CLANG_MAJOR >= 16
+             MPM.addPass(createModuleToFunctionPassAdaptor(llvm::DropLifetimeMarkersPass()));
+#endif
              // llvm::FunctionPassManager FPM4;
              // FPM4.addPass(llvm::GVNSinkPass());
              // MPM.addPass(llvm::createModuleToFunctionPassAdaptor(std::move(FPM4)));

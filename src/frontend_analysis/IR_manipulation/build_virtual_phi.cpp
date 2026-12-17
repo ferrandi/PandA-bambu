@@ -48,6 +48,17 @@
 #include <set>
 #include <utility>
 
+/// The virtual operands of a nop statement (a lifetime marker) are not registered as uses of their ssa: ComputeSsaUses
+/// skips nop statements. Their use is removed only when it was registered.
+static void RemoveVirtualUse(const ir_nodeRef& vssa, const ir_nodeRef& stmt)
+{
+   const auto sn = GetPointerS<ssa_node>(vssa);
+   if(stmt->get_kind() != nop_stmt_K || sn->CGetUseStmts().count(stmt))
+   {
+      sn->RemoveUse(stmt);
+   }
+}
+
 BuildVirtualPhi::BuildVirtualPhi(const application_managerRef _AppM, unsigned int _function_id,
                                  const DesignFlowManager& _design_flow_manager, const ParameterConstRef _parameters)
     : FunctionFrontendFlowStep(_AppM, _function_id, BUILD_VIRTUAL_PHI, _design_flow_manager, _parameters),
@@ -157,7 +168,7 @@ DesignFlowStep_Status BuildVirtualPhi::InternalExec()
          if(vo_it != gn->vovers.end() && !check_bb_reachability_cached(cur_bb, cur_bb))
          {
             gn->vovers.erase(vo_it);
-            GetPointerS<ssa_node>(gn->vdef)->RemoveUse(stmt);
+            RemoveVirtualUse(gn->vdef, stmt);
          }
          for(const auto& vover : gn->vovers)
          {
@@ -178,7 +189,7 @@ DesignFlowStep_Status BuildVirtualPhi::InternalExec()
             }
             else if(!check_bb_reachability_cached(use_bb, cur_bb) && !check_bb_reachability_cached(cur_bb, use_bb))
             {
-               sn->RemoveUse(stmt);
+               RemoveVirtualUse(*vu_it, stmt);
                INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
                               "---Removing " + STR(*vu_it) + " from vuses of unreachable stmt: " + STR(sn));
                vu_it = gn->vuses.erase(vu_it);
@@ -564,8 +575,7 @@ DesignFlowStep_Status BuildVirtualPhi::InternalExec()
                   const auto gn = GetPointerS<node_stmt>(stmt);
                   if(gn->vovers.erase(virtual_ssa_definition.first))
                   {
-                     const auto old_vssa = GetPointerS<ssa_node>(virtual_ssa_definition.first);
-                     old_vssa->RemoveUse(stmt);
+                     RemoveVirtualUse(virtual_ssa_definition.first, stmt);
                   }
                   if(gn->AddVover(reaching_def))
                   {

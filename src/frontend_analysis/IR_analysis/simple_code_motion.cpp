@@ -180,9 +180,17 @@ void simple_code_motion::Initialize()
 FunctionFrontendFlowStep_Movable simple_code_motion::CheckMovable(const unsigned int bb_index, ir_nodeRef tn,
                                                                   bool& zero_delay)
 {
+   const auto TM = AppM->get_ir_manager();
+   const auto fd = GetPointerS<const function_val_node>(TM->GetIRNode(function_id));
+   const auto sl = GetPointerS<const statement_list_node>(fd->body);
    if(AppM->CGetFunctionBehavior(function_id)->is_function_pipelined())
    {
       INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level, "---Yes because we aim to full pipelining");
+      return FunctionFrontendFlowStep_Movable::MOVABLE;
+   }
+   if(sl->list_of_bloc.at(bb_index)->pipeline_conf.mode != bloc::PipelineMode::None)
+   {
+      INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level, "---Yes because we aim to pipeline the loop");
       return FunctionFrontendFlowStep_Movable::MOVABLE;
    }
    if(tn->get_kind() == nop_stmt_K)

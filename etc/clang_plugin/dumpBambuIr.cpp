@@ -47,6 +47,7 @@
 #include <llvm/Analysis/ConstantFolding.h>
 #include <llvm/Analysis/InstructionSimplify.h>
 #include <llvm/Analysis/LazyValueInfo.h>
+#include <llvm/Analysis/LoopInfo.h>
 #include <llvm/Analysis/LoopPass.h>
 #include <llvm/Analysis/TargetLibraryInfo.h>
 #include <llvm/Analysis/TargetTransformInfo.h>
@@ -3498,9 +3499,10 @@ namespace llvm
       /// and this serializer path walks the raw tree for calls (Loc == nullptr, the
       /// clobber walker is not consulted). The chain is kept intact; the alias analysis
       /// of the function (the same one MemorySSA was built with, on LLVM 14+) decides,
-      /// edge by edge, which seam-to-seam orderings are real. Without the argmem
-      /// memory contract on the seam declarations (set by the topfname plugin), the
-      /// query stays conservative and every edge is kept.
+      /// edge by edge, which orderings are real: with another seam call, with a store to
+      /// internal memory and with a lifetime marker (seamOrderingExcluded). Without the
+      /// argmem memory contract on the seam declarations (set by the topfname plugin),
+      /// the query stays conservative and every edge is kept.
       if(auto* ci = llvm::dyn_cast<llvm::CallInst>(inst))
       {
          if(bambu_ac_channel_primitives::classifyFunction(ci->getCalledFunction()) !=
@@ -3592,6 +3594,24 @@ namespace llvm
          serialize_child("vdef", vdef);
       }
       auto isMemDefVal = startingMA->getValueID() == llvm::Value::MemoryDefVal;
+      /// A lifetime marker only concerns its own local object: it is ordered with the accesses of that object, not
+      /// with every memory operation (a channel call at the end of the iteration would otherwise reach, through the
+      /// markers, the accesses of the object in the next iteration). From LLVM 16 on the markers are removed
+      /// before the dump (DropLifetimeMarkersPass in plugin_dumpBambuIrSSA.cpp).
+      const auto* lifetime = llvm::dyn_cast<llvm::IntrinsicInst>(inst);
+      if(lifetime && (lifetime->getIntrinsicID() == llvm::Intrinsic::lifetime_start ||
+                      lifetime->getIntrinsicID() == llvm::Intrinsic::lifetime_end))
+      {
+         const auto* object = bambu_ac_channel_primitives::lifetimeObject(lifetime);
+#if PANDA_LLVM_CLANG_MAJOR >= 12
+         const auto Loc = llvm::MemoryLocation::getBeforeOrAfter(object);
+#else
+         const auto Loc = llvm::MemoryLocation(object);
+#endif
+         serialize_ir_aliased_reaching_defs(startingMA, MSSA, visited, inst->getFunction(), isMemDefVal, &Loc, nullptr,
+                                            nullptr);
+         return;
+      }
       auto isSimpleDefUse = isa<llvm::CallInst>(inst) || isa<llvm::InvokeInst>(inst) || isa<llvm::FenceInst>(inst);
       if(isSimpleDefUse)
       {
@@ -3681,6 +3701,19 @@ namespace llvm
                   if(Loc && !MSSA.isLiveOnEntryDef(val))
                   {
                      val = MSSA.getWalker()->getClobberingMemoryAccess(val, *Loc);
+                     /// The clobbering access may be a lifetime marker already visited, the starting one included:
+                     /// through the markers of a local object, a lifetime marker in a loop reaches itself along the
+                     /// back edge. Every other access keeps its edges, the self edge of a store in a loop included.
+                     const auto* clobber = llvm::dyn_cast<llvm::MemoryUseOrDef>(val);
+                     const auto* marker =
+                         clobber ? llvm::dyn_cast_or_null<llvm::IntrinsicInst>(clobber->getMemoryInst()) : nullptr;
+                     if(marker &&
+                        (marker->getIntrinsicID() == llvm::Intrinsic::lifetime_start ||
+                         marker->getIntrinsicID() == llvm::Intrinsic::lifetime_end) &&
+                        visited.count(val))
+                     {
+                        continue;
+                     }
                   }
                   manageMemoryDefVal(val);
                }
@@ -3698,14 +3731,27 @@ namespace llvm
                                           llvm::AAResults& AA)
    {
       /// True when the edge from the origin seam call to this reaching def can be
-      /// dropped: the def must be another recognized ac_channel seam call (never the
-      /// origin itself), and the alias analysis must prove that the two calls may not
-      /// mod/ref any common memory in either direction. Everything else - load/store
-      /// defs, unknown or indirect calls, software bodies - is conservatively kept.
+      /// dropped. The def must be either another recognized ac_channel seam call (never
+      /// the origin itself) that the alias analysis proves may not mod/ref any common
+      /// memory with the origin in either direction, or a store or lifetime marker of
+      /// internal memory the origin cannot touch (callAndInternalAccessIndependent).
+      /// Everything else - stores through parameters, unknown or indirect calls,
+      /// software bodies - is conservatively kept.
       auto* od = llvm::dyn_cast<llvm::MemoryUseOrDef>(defMemAcc);
       auto* di = od ? od->getMemoryInst() : nullptr;
-      const auto* defCall = llvm::dyn_cast_or_null<llvm::CallInst>(di);
-      if(di == origin || !defCall)
+      if(di == origin || !di)
+      {
+         return false;
+      }
+      /// A plain store to internal memory the seam call cannot touch (a static or local object that is not passed to
+      /// it: the seam declarations only access their argument pointees), or the lifetime marker of such a local
+      /// object, is not ordered with it either (the walk reaches definitions only: no load).
+      if(llvm::isa<llvm::StoreInst>(di) || llvm::isa<llvm::IntrinsicInst>(di))
+      {
+         return bambu_ac_channel_primitives::callAndInternalAccessIndependent(origin, di, AA);
+      }
+      const auto* defCall = llvm::dyn_cast<llvm::CallInst>(di);
+      if(!defCall)
       {
          return false;
       }
@@ -4658,6 +4704,34 @@ namespace llvm
       stream << "\n";
    }
 
+   void DumpBambuIR::serialize_loop_metadata(Loop* L)
+   {
+      MDNode* LoopMD = L->getLoopID();
+      if(!LoopMD)
+         return;
+
+      // First operand should refer to the metadata node itself, for legacy reasons.
+      assert(LoopMD->getNumOperands() > 0 && "requires at least one operand");
+      assert(LoopMD->getOperand(0) == LoopMD && "invalid loop id");
+
+      unsigned PipelineII = 0;
+      auto it = std::find_if(LoopMD->op_begin(), LoopMD->op_end(), [](const MDOperand& MDO) -> bool {
+         MDNode* MD = dyn_cast<MDNode>(MDO);
+         if(!MD || MD->getNumOperands() < 2)
+            return false;
+         MDString* S = dyn_cast<MDString>(MD->getOperand(0));
+         return S && S->getString() == "bambu.pipeline.ii";
+      });
+
+      if(it != LoopMD->op_end())
+      {
+         MDNode* MDPipeline = cast<MDNode>(*it);
+         ConstantAsMetadata* CMD = cast<ConstantAsMetadata>(MDPipeline->getOperand(1));
+         PipelineII = cast<ConstantInt>(CMD->getValue())->getZExtValue();
+         serialize_int("pipeline_II", PipelineII);
+      }
+   }
+
    void DumpBambuIR::dequeue_and_serialize_statement(const void* t)
    {
       assert(llvm2index.find(t) != llvm2index.end());
@@ -4714,7 +4788,9 @@ namespace llvm
          }
          else
          {
-            serialize_int("loop_id", loopLabes.find(LI.getLoopFor(&BB))->second);
+            Loop* L = LI.getLoopFor(&BB);
+            serialize_int("loop_id", loopLabes.find(L)->second);
+            serialize_loop_metadata(L);
          }
          if(llvm::pred_begin(&BB) == llvm::pred_end(&BB))
          {
