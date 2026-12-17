@@ -22,6 +22,10 @@ wire [1:0] memory_ready, request_bp, response_bp;
 wire [1:0] inactive_response_bp;
 wire [127:0] memory_data;
 wire [11:0] bus_request_tag, sibling_request_tag, bus_response_tag;
+// In one round channel 1 belongs to a sibling with the same requester selector.
+// Send its owner ID through memory so both responses reach the filter together.
+reg sibling_round = 0;
+wire [1:0] sibling_oe = sibling_round ? 2'b10 : 2'b00;
 wire [11:0] memory_request_tag = bus_request_tag | sibling_request_tag;
 wire [1:0] sibling_bus_oe, sibling_response_bp;
 wire [3:0] sibling_ready, sibling_tag;
@@ -39,13 +43,13 @@ wire [1:0] response_ready = inject ? 2'b11 : memory_ready & {2{!hold_responses}}
 // Both pipelined forks receive the same responses through separate adapters.
 // Owner 00 is reserved for the controller. Each fork uses three of four payload bits.
 tb_arbiter_fork #(.OWNER_ID(1)) first_fork(
- .clock(clock), .reset(reset), .oe(oe), .we(injected_we), .request_tag(request_tag),
+ .clock(clock), .reset(reset), .oe(oe & ~sibling_oe), .we(injected_we), .request_tag(request_tag),
  .bus_oe(bus_oe), .bus_we(bus_we), .bus_request_tag(bus_request_tag),
  .response_tag(response_tag), .response_ready(response_ready), .memory_data(memory_data),
  .memory_tag(memory_tag), .local_ready(local_ready), .local_bp(local_bp), .response_bp(response_bp),
  .ready(ready), .tag(tag), .data(data));
 tb_arbiter_fork #(.OWNER_ID(2)) sibling_fork(
- .clock(clock), .reset(reset), .oe(2'b00), .we(2'b00), .request_tag(request_tag),
+ .clock(clock), .reset(reset), .oe(oe & sibling_oe), .we(2'b00), .request_tag(request_tag),
  .bus_oe(sibling_bus_oe), .bus_we(), .bus_request_tag(sibling_request_tag),
  .response_tag(response_tag), .response_ready(response_ready), .memory_data(memory_data),
  .memory_tag(), .local_ready(), .local_bp(), .response_bp(sibling_response_bp),
@@ -100,7 +104,7 @@ end
 
 reg pending [0:7];
 reg [63:0] expected [0:7];
-integer completed = 0, collisions = 0, parallel_responses = 0;
+integer completed = 0, collisions = 0, parallel_responses = 0, sibling_responses = 0;
 TestbenchMEMRamulatorIntegrated #(.index(0), .QUEUE_SIZE(DEPTH),
  .BITSIZE_Mout_oe_ram(2), .BITSIZE_Mout_we_ram(2), .BITSIZE_Mout_addr_ram(128),
  .BITSIZE_Mout_Wdata_ram(128), .BITSIZE_Mout_data_ram_size(14), .BITSIZE_Mout_tag(12),
@@ -135,8 +139,19 @@ begin : check
  begin
   if(inactive_response_bp !== 0) $fatal(1,"Inactive arbiter stalled another fork's response");
   if(sibling_response_bp !== 0) $fatal(1,"Sibling stalled another fork");
-  if(sibling_ready !== 0) $fatal(1,"Local response leaked into sibling");
+  if(!sibling_round && sibling_ready !== 0) $fatal(1,"Local response leaked into sibling");
   delivered = 0;
+  if(sibling_round && memory_ready[1])
+  begin
+   if(bus_response_tag !== {6'b10_0111,6'b01_0110} || local_ready !== 2'b01 ||
+      ready !== 4'b1000 || local_bp !== 0 || response_bp !== 0)
+     $fatal(1,"Sibling response interfered with local completion");
+   if(!pending[7] || sibling_ready !== 4'b1000 || sibling_tag[3] !== 1 || sibling_data[255:192] !== expected[7])
+     $fatal(1,"Invalid sibling completion");
+   pending[7] = 0;
+   sibling_responses = sibling_responses + 1;
+   completed = completed + 1;
+  end
   if(response_bp != 0)
   begin
    if(response_bp !== (collisions%2==0 ? 2'b10 : 2'b01)) $fatal(1,"Round-robin fairness");
@@ -192,9 +207,11 @@ begin : run
  if(ready !== 0 || response_bp !== 0 || sibling_ready !== 4'b1000 || sibling_response_bp !== 2'b10)
    $fatal(1,"Sibling collision was not isolated");
  inject=0;
- for(round_index=0;round_index<8;round_index=round_index+1)
+ for(round_index=0;round_index<9;round_index=round_index+1)
  begin
   hold_responses=1;
+  // The next real collision must still give priority to channel 1.
+  sibling_round=(round_index==2);
   for(channel=0;channel<2;channel=channel+1)
   begin
    t = channel==0 ? 6 : (round_index%2==0 ? 7 : 3);
@@ -207,7 +224,7 @@ begin : run
   oe_next=2'b11;
   @(negedge clock);
   @(posedge clock);
-  if(memory_request_tag !== {2'b01,1'b0,request_tag[5:3],2'b01,1'b0,request_tag[2:0]})
+  if(memory_request_tag !== {sibling_round ? 2'b10 : 2'b01,1'b0,request_tag[5:3],2'b01,1'b0,request_tag[2:0]})
     $fatal(1,"Incorrect owner prefix or padding");
   if(request_bp!=0) $fatal(1,"Unexpected request stall");
   oe_next=0;
@@ -218,9 +235,10 @@ begin : run
   @(negedge clock);
   #1;
  end
- if(collisions!=4 || parallel_responses!=4) $fatal(1,"Missing collision/parallel coverage");
+ if(collisions!=4 || parallel_responses!=4 || sibling_responses!=1) $fatal(1,"Missing response coverage");
  done_port=1;
- $display("PASS real Ramulator response arbitration: collisions=%0d parallel=%0d",collisions,parallel_responses);
+ $display("PASS real Ramulator response arbitration: collisions=%0d parallel=%0d sibling=%0d",
+          collisions,parallel_responses,sibling_responses);
  $finish;
 end
 initial begin #100000; $fatal(1,"Response arbiter timeout"); end
