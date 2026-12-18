@@ -26,7 +26,7 @@
 #define NDEBUG
 #endif
 #include "PointerResolutionPass.hpp"
-#include "llvm/ADT/SmallPtrSet.h"
+#include "llvm/ADT/PostOrderIterator.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/IR/CFG.h"
 #include "llvm/IR/Function.h"
@@ -224,7 +224,7 @@ namespace
       });
    }
 
-   /// One edge of SW into MergeBB, for one phi: `insts` replayed on `base` rebuild the load/store
+   /// One edge of SW (or of a conditional branch) into MergeBB, for one phi: `insts` replayed on `base` rebuild the load/store
    struct EdgeRebuild
    {
       ConstantInt* caseVal;               // nullptr = SW's default
@@ -319,23 +319,37 @@ namespace
       return true;
    }
 
-   /// The switch every edge into MergeBB comes from, directly or through a sibling block
+   /// The terminator every edge into MergeBB comes from, directly or through a sibling block
    /// (isSiblingBlock); nullptr if there is none.
-   SwitchInst* getDiamondSwitch(BasicBlock* MergeBB)
+   Instruction* getDiamondTerminator(BasicBlock* MergeBB)
    {
-      SwitchInst* SW = nullptr;
+      Instruction* term = nullptr;
       for (BasicBlock* pred : predecessors(MergeBB))
       {
          BasicBlock* origin = pred;
          if (isSiblingBlock(pred, MergeBB))
             origin = pred->getUniquePredecessor();
-         auto* curSW = origin ? dyn_cast<SwitchInst>(origin->getTerminator()) : nullptr;
-         if (!curSW || (SW && curSW != SW))
+         Instruction* curTerm = origin->getTerminator();
+         if (term && curTerm != term)
             return nullptr;
-         SW = curSW;
+         term = curTerm;
       }
 
-      return SW && SW->getParent() != MergeBB ? SW : nullptr;
+      return term && term->getParent() != MergeBB ? term : nullptr;
+   }
+
+   /// The switch every edge into MergeBB comes from; nullptr if there is none.
+   SwitchInst* getDiamondSwitch(BasicBlock* MergeBB)
+   {
+      return dyn_cast_or_null<SwitchInst>(getDiamondTerminator(MergeBB));
+   }
+
+   /// The conditional branch both edges into MergeBB come from; nullptr if there is none. With
+   /// one edge only, MergeBB may be the exit of a loop that the branch closes: not a diamond.
+   BranchInst* getDiamondBranch(BasicBlock* MergeBB)
+   {
+      auto* BR = dyn_cast_or_null<BranchInst>(getDiamondTerminator(MergeBB));
+      return BR && BR->isConditional() && cast<PHINode>(MergeBB->front()).getNumIncomingValues() == 2 ? BR : nullptr;
    }
 
    /// Walks `v` back through the pointer operands of the GEPs/bitcasts it is built with in
@@ -353,40 +367,56 @@ namespace
       return v;
    }
 
-   /// For each edge of SW entering MergeBB, what rebuilds `chain`'s load/store on the address
-   /// that edge brings: the edges that bypass MergeBB are dropped, their values never reach it,
-   /// so the last entering edge (SW's default when it enters) becomes the new default.
-   /// The base is used in the sibling but defined outside it, so it dominates SW's block, which
+   /// Appends to `edges` what rebuilds `chain`'s load/store on the address that the edge of `term`
+   /// to `succ` brings to MergeBB; nothing when that edge bypasses MergeBB, as its value never
+   /// reaches it.
+   /// The base is used in the sibling but defined outside it, so it dominates term's block, which
    /// dominates MergeBB: the rebuilt blocks need no clone of the sibling
-   SmallVector<EdgeRebuild, 4> collectEdges(SwitchInst* SW, BasicBlock* MergeBB, ArrayRef<Instruction*> chain)
+   void collectEdge(Instruction* term, BasicBlock* succ, ConstantInt* caseVal, BasicBlock* MergeBB,
+                    ArrayRef<Instruction*> chain, SmallVector<EdgeRebuild, 4>& edges)
    {
       auto* phi = cast<PHINode>(chain[0]);
+      auto* from = succ == MergeBB ? term->getParent() : succ;
+      if(phi->getBasicBlockIndex(from) < 0)
+         return;
+      EdgeRebuild e{caseVal, nullptr, {}};
+      e.base = collectSiblingChain(phi->getIncomingValueForBlock(from), succ == MergeBB ? nullptr : from, e.insts);
+      e.insts.append(chain.begin() + 1, chain.end());
+      edges.push_back(std::move(e));
+   }
+
+   /// The edges of SW entering MergeBB (collectEdge): the last one (SW's default when it enters)
+   /// becomes the new default.
+   SmallVector<EdgeRebuild, 4> collectEdges(SwitchInst* SW, BasicBlock* MergeBB, ArrayRef<Instruction*> chain)
+   {
       SmallVector<EdgeRebuild, 4> edges;
-      const auto add = [&](ConstantInt* caseVal, BasicBlock* succ) {
-         auto* from = succ == MergeBB ? SW->getParent() : succ;
-         if(phi->getBasicBlockIndex(from) < 0)
-            return;
-         EdgeRebuild e{caseVal, nullptr, {}};
-         e.base = collectSiblingChain(phi->getIncomingValueForBlock(from), succ == MergeBB ? nullptr : from, e.insts);
-         e.insts.append(chain.begin() + 1, chain.end());
-         edges.push_back(std::move(e));
-      };
       for(auto& caseIt : SW->cases())
-         add(caseIt.getCaseValue(), caseIt.getCaseSuccessor());
-      add(nullptr, SW->getDefaultDest());
+         collectEdge(SW, caseIt.getCaseSuccessor(), caseIt.getCaseValue(), MergeBB, chain, edges);
+      collectEdge(SW, SW->getDefaultDest(), nullptr, MergeBB, chain, edges);
       return edges;
    }
 
-   /// After the chains are split and erased, MergeBB has no phis left, so SW only picks
-   /// between paths that all reach MergeBB: SW becomes `br MergeBB` and MergeBB is merged
-   /// into SW's block. Skipped when an edge of SW bypasses MergeBB.
-   void foldSwitchIntoMergeBB(SwitchInst* SW, BasicBlock* MergeBB)
+   /// Collects in `chain` phi, the single-use instructions its address goes through and the
+   /// load/store they end in; false if they do not end in one in phi's block.
+   bool collectPhiChain(PHINode* phi, SmallVector<Instruction*, 4>& chain)
    {
-      // getDiamondSwitch guarantees every successor other than MergeBB is a sibling block
-      // (isSiblingBlock) with SW's block as its only predecessor: its address chain lost its
+      chain.push_back(phi);
+      auto* memInst = findSingleMemOpThroughChain(phi, chain);
+      return memInst && !(isa<StoreInst>(memInst) && isPointerUsedAsPayloadInStore(chain)) &&
+             areInstsInSameBB(phi, memInst);
+   }
+
+   /// After the chains are split and erased, MergeBB has no phis left, so `term`, the switch or
+   /// the conditional branch of the diamond, only picks between paths that all reach MergeBB: it
+   /// becomes `br MergeBB` and MergeBB is merged into its block. Skipped when an edge of `term`
+   /// bypasses MergeBB.
+   void foldIntoMergeBB(Instruction* term, BasicBlock* MergeBB)
+   {
+      // getDiamondTerminator guarantees every successor other than MergeBB is a sibling block
+      // (isSiblingBlock) with term's block as its only predecessor: its address chain lost its
       // only use with the erased phi, so the block is dead; the set dedups repeated cases
       SmallSetVector<BasicBlock*, 4> forwarders;
-      for(BasicBlock* succ : successors(SW->getParent()))
+      for(BasicBlock* succ : successors(term->getParent()))
       {
          if(succ == MergeBB)
             continue;
@@ -395,12 +425,12 @@ namespace
          forwarders.insert(succ);
       }
 
-      BranchInst::Create(MergeBB, SW);
-      SW->eraseFromParent();
+      BranchInst::Create(MergeBB, term);
+      term->eraseFromParent();
       for(BasicBlock* fwd : forwarders)
          fwd->eraseFromParent();
       const bool merged = MergeBlockIntoPredecessor(MergeBB);
-      assert(merged && "MergeBB must have SW's block as its single predecessor");
+      assert(merged && "MergeBB must have term's block as its single predecessor");
       (void)merged;
    }
 
@@ -431,9 +461,10 @@ namespace
          if (F.isDeclaration())
             continue;
 
-         for (auto& BB : F)
+         // From the last block to the first: the address of a diamond can be a pointer loaded through
+         // an earlier one, whose split replaces that load. The later diamond is split before that
+         for (BasicBlock* MergeBB : post_order(&F))
          {
-            auto* MergeBB = &BB;
             SmallVector<PHINode*, 4> MergePhis = collectPhis(MergeBB);
             // there should be at least one phi and all phis should be on pointers
             if (MergePhis.empty() || !allPhisAreOnPointers(MergePhis))
@@ -450,10 +481,7 @@ namespace
             for (PHINode* phi : MergePhis)
             {
                SmallVector<Instruction*, 4> chain;
-               chain.push_back(phi);
-               auto* finalMemInst = findSingleMemOpThroughChain(phi, chain);
-               if(!finalMemInst || (isa<StoreInst>(finalMemInst) && isPointerUsedAsPayloadInStore(chain)) ||
-                  !areInstsInSameBB(phi, finalMemInst))
+               if(!collectPhiChain(phi, chain))
                {
                   woErrs = false;
                   break;
@@ -482,7 +510,7 @@ namespace
       {
          for(ChainRebuild& cr : switchChain.chains)
             eraseInstWithRevIters(cr.chain.rbegin(), cr.chain.rend());
-         foldSwitchIntoMergeBB(switchChain.SW, switchChain.MergeBB);
+         foldIntoMergeBB(switchChain.SW, switchChain.MergeBB);
       }
 
       return changed;
@@ -508,13 +536,13 @@ namespace
       return aliasResult == AliasResult::MustAlias || aliasResult == AliasResult::PartialAlias;
    }
 
-   void splitSelectChain(SmallVector<Instruction*, 4>& chain)
+   /// Splits memInst's block at memInst and replaces memInst with one load/store for each value of
+   /// `cond`, rebuilt on that edge's address. Its old address chain is left for the caller to erase
+   void splitMemOpInTwo(Value* cond, Instruction* memInst, const EdgeRebuild& onTrue, const EdgeRebuild& onFalse)
    {
-      auto* select = cast<SelectInst>(chain[0]);
-      auto* memInst = chain.back();
       assert(isa<LoadInst>(memInst) || isa<StoreInst>(memInst));
-      LLVMContext& ctx = select->getContext();
-      Function* f = select->getParent()->getParent();
+      LLVMContext& ctx = memInst->getContext();
+      Function* f = memInst->getFunction();
       // This is done so the split is where the load/store is located
       IRBuilder<> b(memInst);
 
@@ -525,7 +553,7 @@ namespace
 
       bbBeforeMemInst->getTerminator()->eraseFromParent();
       b.SetInsertPoint(bbBeforeMemInst);
-      b.CreateCondBr(select->getCondition(), trueBB, falseBB);
+      b.CreateCondBr(cond, trueBB, falseBB);
 
       PHINode* phi = nullptr;
       if(isa<LoadInst>(memInst))
@@ -536,15 +564,23 @@ namespace
          LD->replaceAllUsesWith(phi);
       }
 
-      const auto emitSide = [&](BasicBlock* BB, Value* ptr) {
+      const auto emitSide = [&](BasicBlock* BB, const EdgeRebuild& e) {
          b.SetInsertPoint(BB);
-         Value* memOp = replayChain(ptr, ArrayRef<Instruction*>(chain).drop_front(), b);
+         Value* memOp = replayChain(e.base, e.insts, b);
          if(phi)
             phi->addIncoming(memOp, BB);
          b.CreateBr(bbFromMemInstOn);
       };
-      emitSide(trueBB, select->getTrueValue());
-      emitSide(falseBB, select->getFalseValue());
+      emitSide(trueBB, onTrue);
+      emitSide(falseBB, onFalse);
+   }
+
+   void splitSelectChain(SmallVector<Instruction*, 4>& chain)
+   {
+      auto* select = cast<SelectInst>(chain[0]);
+      const SmallVector<Instruction*, 8> insts(chain.begin() + 1, chain.end());
+      splitMemOpInTwo(select->getCondition(), chain.back(), {nullptr, select->getTrueValue(), insts},
+                      {nullptr, select->getFalseValue(), insts});
    }
 
    /// This pass is done to split this type of operation:
@@ -616,6 +652,101 @@ namespace
 
       return changed;
    }
+
+   /// The object a pointer is computed from, through GEPs and bitcasts.
+   const Value* getRootPointer(const Value* v)
+   {
+      while(isa<GEPOperator>(v) || isa<BitCastOperator>(v))
+         v = cast<Operator>(v)->getOperand(0);
+      return v;
+   }
+
+   /// True if one load/store cannot serve both addresses: they are in different objects, and at
+   /// least one may be a parameter, whose interface needs its own accesses. Bambu can share an
+   /// access between local arrays, and splitting it costs a cycle.
+   bool needsOneAccessEach(const Value* ptr1, const Value* ptr2)
+   {
+      const auto isOwnMemory = [](const Value* v) { return isa<AllocaInst>(v) || isa<GlobalVariable>(v); };
+      const Value* root1 = getRootPointer(ptr1);
+      const Value* root2 = getRootPointer(ptr2);
+      return root1 != root2 && !(isOwnMemory(root1) && isOwnMemory(root2));
+   }
+
+   struct BranchChainToMemOp
+   {
+      BranchInst* BR;
+      BasicBlock* MergeBB;
+      SmallVector<ChainRebuild, 4> chains; // one per phi of MergeBB, edges: true, false
+   };
+
+   /// The same as runOnSwitchPointers for a conditional branch:
+   ///       br i1 %c, label %A, label %B
+   ///    A: br label %M
+   ///    B: br label %M
+   ///    M: %p = phi ptr [ %a, %A ], [ %b, %B ]
+   ///       %v = load float, ptr %p
+   /// becomes
+   ///       br i1 %c, label %A, label %B
+   ///    A: %va = load float, ptr %a
+   ///       br label %M
+   ///    B: %vb = load float, ptr %b
+   ///       br label %M
+   ///    M: %v = phi float [ %va, %A ], [ %vb, %B ]
+   /// CSROA leaves it with two banks: InstCombine merges the per-bank loads back into one and
+   /// narrows the switch on the bank to one bit, then to a branch.
+   /// Skipped when no phi of MergeBB needs it (needsOneAccessEach).
+   bool runOnBranchPointers(Module& M)
+   {
+      LLVM_DEBUG(dbgs() << "Running pass for branch case\n");
+      SmallVector<BranchChainToMemOp, 4> branchChains;
+      for(auto& F : M)
+      {
+         if(F.isDeclaration())
+            continue;
+
+         // From the last block to the first, as in runOnSwitchPointers
+         for(BasicBlock* MergeBB : post_order(&F))
+         {
+            SmallVector<PHINode*, 4> phis = collectPhis(MergeBB);
+            if(phis.empty() || !allPhisAreOnPointers(phis))
+               continue;
+            auto* BR = getDiamondBranch(MergeBB);
+            if(!BR)
+               continue;
+
+            bool valid = true;
+            bool needed = false;
+            SmallVector<ChainRebuild, 4> chains;
+            for(PHINode* phi : phis)
+            {
+               SmallVector<Instruction*, 4> chain;
+               valid = collectPhiChain(phi, chain);
+               if(!valid)
+                  break;
+               SmallVector<EdgeRebuild, 4> edges;
+               for(unsigned i : {0u, 1u})
+                  collectEdge(BR, BR->getSuccessor(i), nullptr, MergeBB, chain, edges);
+               needed |= needsOneAccessEach(edges[0].base, edges[1].base);
+               chains.push_back({std::move(chain), std::move(edges)});
+            }
+            if(valid && needed)
+               branchChains.push_back({BR, MergeBB, std::move(chains)});
+         }
+      }
+
+      for(auto& bc : branchChains)
+         for(ChainRebuild& cr : bc.chains)
+            splitMemOpInTwo(bc.BR->getCondition(), cr.chain.back(), cr.edges[0], cr.edges[1]);
+
+      for(auto& bc : branchChains)
+      {
+         for(ChainRebuild& cr : bc.chains)
+            eraseInstWithRevIters(cr.chain.rbegin(), cr.chain.rend());
+         foldIntoMergeBB(bc.BR, bc.MergeBB);
+      }
+
+      return !branchChains.empty();
+   }
 } // namespace
 
 namespace llvm
@@ -628,6 +759,8 @@ namespace llvm
 
       changed |= runOnSelectPointers(M, GetAA);
       LLVM_DEBUG(dbgs() << "[PTR_RES] Ending run on select\n");
+      changed |= runOnBranchPointers(M);
+      LLVM_DEBUG(dbgs() << "[PTR_RES] Ending run on branch\n");
       changed |= runOnSwitchPointers(M);
 
       LLVM_DEBUG(printModuleOnFile(M, outdirNameCmd + "/after_pointer_resolution.ll"));
