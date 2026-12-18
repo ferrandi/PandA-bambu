@@ -2706,6 +2706,10 @@ namespace
       bool shared_arbiter = false;
       for(const auto& mod : modules)
       {
+         // Generated OpenMP masters drive the same request bus at this level. Each needs an owner ID.
+         // is_global and is_extern control how individual ports are wired. Skipping a master based on
+         // those flags could leave its requests unprefixed. Even MEMORY_CTRLN.M_DataRdy, which has
+         // both flags, must go through the adapter to receive only that controller's responses.
          const auto oe = mod->find_member(MOUT_OE_PORT_NAME, port_vector_o_K, mod);
          if(!oe || oe->get_kind() != port_vector_o_K || !GetPointerS<port_o>(oe)->get_is_memory() ||
             GetPointerS<port_o>(oe)->get_port_direction() != port_o::OUT ||
