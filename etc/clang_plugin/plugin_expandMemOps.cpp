@@ -72,15 +72,36 @@
 #include <llvm/Transforms/IPO/PassManagerBuilder.h>
 #endif
 
+#include <llvm/Analysis/LoopInfo.h>
+#include <llvm/IR/Dominators.h>
+
 #include <cxxabi.h>
+#include <pugixml.hpp>
+
+#include <cstdlib>
+#include <set>
+#include <string>
 
 #define PEEL_THRESHOLD 16
+
+/// Maximum number of fields of a structure set or copied field by field instead of with a loop
+#define FIELD_THRESHOLD 32
 
 #define DEBUG_TYPE "expand-mem-ops"
 
 #if PANDA_LLVM_CLANG_MAJOR >= 5
 #include "LowerMemIntrinsics.cpp"
 #endif
+
+static llvm::cl::opt<std::string>
+    ExpandMemOpsOutdir("panda-expandmemops-outputdir",
+                       llvm::cl::desc("Directory of the architecture.xml that tells the pipelined functions"),
+                       llvm::cl::init(""));
+
+static llvm::cl::opt<std::string>
+    ExpandMemOpsPipelined("panda-expandmemops-pipelined",
+                          llvm::cl::desc("Functions pipelined by --pipelining: name[=II],... or @ll for all"),
+                          llvm::cl::init(""));
 
 namespace llvm
 {
@@ -195,16 +216,29 @@ namespace llvm
        */
       uint64_t getAccessedElementSize(llvm::Value* Addr, uint64_t Len, const llvm::DataLayout* DL, bool& AllInt)
       {
-         if(Len == 0)
+         uint64_t Offset = 0;
+         const auto Ty = getAccessedObjectType(Addr, DL, Offset);
+         if(Len == 0 || !Ty)
          {
             return 0;
          }
+         return getUniformScalarSize(Ty, Offset, Len, DL, AllInt);
+      }
+
+      /**
+       * Type of the object addressed by Addr: the type of the alloca or of the global variable Addr points into
+       * (through constant offsets), or the type the GEP computing Addr points to, so that it does not depend on the
+       * pointer types (opaque since LLVM 15). Addr points to byte Offset of an array of objects of that type.
+       * @return the type, or nullptr when it is not known (a GEP on bytes does not tell it)
+       */
+      llvm::Type* getAccessedObjectType(llvm::Value* Addr, const llvm::DataLayout* DL, uint64_t& Offset)
+      {
 #if PANDA_LLVM_CLANG_MAJOR >= 8
-         llvm::APInt Offset(DL->getIndexTypeSizeInBits(Addr->getType()), 0);
+         llvm::APInt APOffset(DL->getIndexTypeSizeInBits(Addr->getType()), 0);
 #else
-         llvm::APInt Offset(DL->getPointerTypeSizeInBits(Addr->getType()), 0);
+         llvm::APInt APOffset(DL->getPointerTypeSizeInBits(Addr->getType()), 0);
 #endif
-         const auto Base = Addr->stripAndAccumulateInBoundsConstantOffsets(*DL, Offset);
+         const auto Base = Addr->stripAndAccumulateInBoundsConstantOffsets(*DL, APOffset);
          llvm::Type* Ty = nullptr;
          if(const auto AI = llvm::dyn_cast<llvm::AllocaInst>(Base))
          {
@@ -216,13 +250,281 @@ namespace llvm
          }
          else if(const auto GEP = llvm::dyn_cast<llvm::GEPOperator>(Base))
          {
-            Ty = GEP->getResultElementType();
+            // A byte GEP says nothing about the object
+            if(!GEP->getResultElementType()->isIntegerTy(8))
+            {
+               Ty = GEP->getResultElementType();
+            }
          }
-         if(!Ty || Offset.isNegative())
+         if(!Ty || APOffset.isNegative() || APOffset.getActiveBits() > 64)
          {
-            return 0;
+            return nullptr;
          }
-         return getUniformScalarSize(Ty, Offset.getZExtValue(), Len, DL, AllInt);
+         Offset = APOffset.getZExtValue();
+         return Ty;
+      }
+
+      /// A scalar of Size bytes at byte Offset, set or copied by one store
+      struct MemPiece
+      {
+         uint64_t Offset;
+         uint64_t Size;
+         bool operator==(const MemPiece& other) const
+         {
+            return Offset == other.Offset && Size == other.Size;
+         }
+      };
+
+      /// What the bytes set or copied by a memory intrinsic are
+      enum class AccessedLayout
+      {
+         Unknown, ///< the type of the object is not known
+         Array,   ///< several elements of an array
+         Record   ///< within one structure or one scalar: Pieces are its scalars and padding bytes
+      };
+
+      /**
+       * Appends to Pieces the scalars of the object of type Ty at byte Base that hold its bytes [Begin, Begin + Count),
+       * each padding byte as a piece of its own.
+       * @return false when they are more than FIELD_THRESHOLD, or one of them is not an integer, a floating point value
+       * or a pointer of 1, 2, 4 or 8 bytes accessed whole
+       */
+      bool appendScalarPieces(llvm::Type* Ty, uint64_t Base, uint64_t Begin, uint64_t Count, const llvm::DataLayout* DL,
+                              llvm::SmallVectorImpl<MemPiece>& Pieces)
+      {
+         if(Count == 0)
+         {
+            return true;
+         }
+         if(!Ty->isSized() || Pieces.size() >= FIELD_THRESHOLD)
+         {
+            return false;
+         }
+         if(const auto AT = llvm::dyn_cast<llvm::ArrayType>(Ty))
+         {
+            const auto ET = AT->getElementType();
+            if(!ET->isSized())
+            {
+               return false;
+            }
+            const auto ES = static_cast<uint64_t>(DL->getTypeAllocSize(ET));
+            if(ES == 0)
+            {
+               return false;
+            }
+            for(auto Pos = Begin; Pos < Begin + Count;)
+            {
+               const auto Element = Pos / ES;
+               const auto To = std::min(Begin + Count, (Element + 1) * ES);
+               if(!appendScalarPieces(ET, Base + Element * ES, Pos - Element * ES, To - Pos, DL, Pieces))
+               {
+                  return false;
+               }
+               Pos = To;
+            }
+            return true;
+         }
+         if(const auto ST = llvm::dyn_cast<llvm::StructType>(Ty))
+         {
+            const auto SL = DL->getStructLayout(ST);
+            const auto End = Begin + Count;
+            auto Pos = Begin;
+            for(unsigned i = 0; i < ST->getNumElements() && Pos < End; ++i)
+            {
+               const auto FT = ST->getElementType(i);
+               if(!FT->isSized())
+               {
+                  return false;
+               }
+               const auto FieldBegin = static_cast<uint64_t>(SL->getElementOffset(i));
+               const auto FieldEnd = FieldBegin + static_cast<uint64_t>(DL->getTypeAllocSize(FT));
+               if(FieldEnd <= Pos || FieldBegin == FieldEnd)
+               {
+                  continue;
+               }
+               for(; Pos < std::min(FieldBegin, End); ++Pos)
+               {
+                  Pieces.push_back({Base + Pos, 1});
+               }
+               const auto To = std::min(End, FieldEnd);
+               if(Pos < To && !appendScalarPieces(FT, Base + FieldBegin, Pos - FieldBegin, To - Pos, DL, Pieces))
+               {
+                  return false;
+               }
+               Pos = std::max(Pos, To);
+            }
+            for(; Pos < End; ++Pos)
+            {
+               Pieces.push_back({Base + Pos, 1});
+            }
+            return Pieces.size() <= FIELD_THRESHOLD;
+         }
+         if(Ty->isIntegerTy() || Ty->isFloatingPointTy() || Ty->isPointerTy())
+         {
+            const auto Size = static_cast<uint64_t>(DL->getTypeStoreSize(Ty));
+            if(Begin != 0 || Count != Size || Size > 8 || !llvm::isPowerOf2_64(Size) ||
+               static_cast<uint64_t>(DL->getTypeAllocSize(Ty)) != Size)
+            {
+               return false;
+            }
+            Pieces.push_back({Base, Size});
+            return Pieces.size() <= FIELD_THRESHOLD;
+         }
+         return false;
+      }
+
+      /**
+       * Tells whether the Len bytes starting at Addr are several elements of an array, or lie within one structure or
+       * one scalar; in the latter case, Pieces gets the scalars and padding bytes that make them up, at their offset
+       * from Addr, when they are not more than FIELD_THRESHOLD (otherwise it is left empty).
+       */
+      AccessedLayout getAccessedLayout(llvm::Value* Addr, uint64_t Len, const llvm::DataLayout* DL,
+                                       llvm::SmallVectorImpl<MemPiece>& Pieces)
+      {
+         Pieces.clear();
+         uint64_t Offset = 0;
+         auto Ty = getAccessedObjectType(Addr, DL, Offset);
+         if(!Ty || Len == 0)
+         {
+            return AccessedLayout::Unknown;
+         }
+         // Ty is the element type of an array: descend to the innermost structure or scalar holding all the bytes
+         while(true)
+         {
+            if(!Ty->isSized())
+            {
+               return AccessedLayout::Unknown;
+            }
+            const auto ElSize = static_cast<uint64_t>(DL->getTypeAllocSize(Ty));
+            if(ElSize == 0)
+            {
+               return AccessedLayout::Unknown;
+            }
+            Offset %= ElSize;
+            if(Offset + Len > ElSize)
+            {
+               return AccessedLayout::Array;
+            }
+            if(const auto AT = llvm::dyn_cast<llvm::ArrayType>(Ty))
+            {
+               Ty = AT->getElementType();
+               continue;
+            }
+            if(const auto ST = llvm::dyn_cast<llvm::StructType>(Ty))
+            {
+               const auto SL = DL->getStructLayout(ST);
+               const auto Idx = SL->getElementContainingOffset(Offset);
+               const auto FieldOffset = static_cast<uint64_t>(SL->getElementOffset(Idx));
+               const auto FieldType = ST->getElementType(Idx);
+               if(FieldType->isSized() &&
+                  Offset - FieldOffset + Len <= static_cast<uint64_t>(DL->getTypeAllocSize(FieldType)))
+               {
+                  Offset -= FieldOffset;
+                  Ty = FieldType;
+                  continue;
+               }
+            }
+            break;
+         }
+         if(!appendScalarPieces(Ty, 0, Offset, Len, DL, Pieces))
+         {
+            Pieces.clear();
+            return AccessedLayout::Record;
+         }
+         for(auto& P : Pieces)
+         {
+            P.Offset -= Offset;
+         }
+         return AccessedLayout::Record;
+      }
+
+      /// Whether loop L or one of the loops containing it is pipelined (#pragma HLS pipeline in a loop body)
+      static bool isInPipelinedLoop(const llvm::Loop* L)
+      {
+         for(; L; L = L->getParentLoop())
+         {
+            if(const auto ID = L->getLoopID())
+            {
+               for(unsigned i = 1; i < ID->getNumOperands(); ++i)
+               {
+                  const auto Entry = llvm::dyn_cast<llvm::MDNode>(ID->getOperand(i));
+                  const auto Name =
+                      Entry && Entry->getNumOperands() ? llvm::dyn_cast<llvm::MDString>(Entry->getOperand(0)) : nullptr;
+                  if(Name && Name->getString() == "bambu.pipeline")
+                  {
+                     return true;
+                  }
+               }
+            }
+         }
+         return false;
+      }
+
+      /// The functions pipelined as a whole: by #pragma HLS pipeline at function scope (architecture.xml) or by
+      /// --pipelining. AllPipelined is set by --pipelining=@ll.
+      void readPipelinedFunctions(std::set<std::string>& Names, bool& AllPipelined)
+      {
+         AllPipelined = false;
+         if(!ExpandMemOpsOutdir.empty())
+         {
+            pugi::xml_document doc;
+            if(doc.load_file((ExpandMemOpsOutdir + "/architecture.xml").c_str()))
+            {
+               for(const auto& f : doc.child("module").children("function"))
+               {
+                  const auto style = f.attribute("pipeline_style");
+                  if(style && std::string(style.value()) != "off")
+                  {
+                     Names.insert(f.attribute("symbol").value());
+                  }
+               }
+            }
+         }
+         const std::string List = ExpandMemOpsPipelined;
+         if(List == "@ll")
+         {
+            AllPipelined = true;
+            return;
+         }
+         if(List == "no-@ll")
+         {
+            return;
+         }
+         for(size_t Begin = 0; Begin < List.size();)
+         {
+            auto End = List.find(',', Begin);
+            End = End == std::string::npos ? List.size() : End;
+            const auto Item = List.substr(Begin, End - Begin);
+            const auto Name = Item.substr(0, Item.find('='));
+            if(!Name.empty())
+            {
+               Names.insert(Name);
+            }
+            Begin = End + 1;
+         }
+      }
+
+      /// Whether F is pipelined as a whole; its name is looked up as it is and demangled without the parameters
+      static bool isPipelinedFunction(const llvm::Function& F, const std::set<std::string>& Names, bool AllPipelined)
+      {
+         if(AllPipelined)
+         {
+            return true;
+         }
+         const auto Name = F.getName().str();
+         if(Names.count(Name))
+         {
+            return true;
+         }
+         int status = 0;
+         char* demangled = abi::__cxa_demangle(Name.c_str(), nullptr, nullptr, &status);
+         if(!demangled)
+         {
+            return false;
+         }
+         std::string Plain(demangled);
+         std::free(demangled);
+         return status == 0 && Names.count(Plain.substr(0, Plain.find('(')));
       }
 
       /// Alignment of the destination of a memory intrinsic.
@@ -286,6 +588,20 @@ namespace llvm
                LLVM_DEBUG(llvm::dbgs() << "Element size=" << SrcElSize << "\n");
                return llvm::Type::getIntNTy(Context, static_cast<unsigned>(SrcElSize * 8));
             }
+            // One side is an array of integers and the type of the other one is not known (a pointer argument, for
+            // example): the copy uses the element size of the array, if the alignment of both sides allows it.
+            uint64_t Offset = 0;
+            const auto SrcKnown = getAccessedObjectType(src_addr, DL, Offset) != nullptr;
+            const auto DstKnown = getAccessedObjectType(dst_addr, DL, Offset) != nullptr;
+            const auto ElSize = SrcKnown ? SrcElSize : DstElSize;
+            if(SrcKnown != DstKnown && (SrcKnown ? SrcAllInt : DstAllInt) && ElSize != 0 && ElSize <= 8 &&
+               llvm::isPowerOf2_64(ElSize) && ElSize <= src_align && ElSize <= dst_align)
+            {
+               Optimize = true;
+               LLVM_DEBUG(llvm::dbgs() << "memcpy can be optimized\n");
+               LLVM_DEBUG(llvm::dbgs() << "Element size=" << ElSize << "\n");
+               return llvm::Type::getIntNTy(Context, static_cast<unsigned>(ElSize * 8));
+            }
             if(src_align == dst_align && dst_align == Len && dst_align <= 8)
             {
                LLVM_DEBUG(llvm::dbgs() << "memcpy can be optimized\n");
@@ -306,9 +622,15 @@ namespace llvm
          }
       }
 
+      /**
+       * Expands a memcpy of a constant length. The bytes within one structure are copied field by field, without a
+       * loop. Arrays are copied element by element, when both sides are arrays of integers of the same size; the copy
+       * from a whole local or global object is peeled when it has few elements, otherwise it is a loop. With NoLoop
+       * (the memcpy is in a pipelined function or loop, where every loop must be unrolled) it is always peeled.
+       */
       void createMemCpyLoopKnownSizeLocal(llvm::Instruction* InsertBefore, llvm::Value* src_addr, llvm::Value* dst_addr,
                                           llvm::ConstantInt* CopyLen, unsigned src_align, unsigned dst_align,
-                                          bool src_volatile, bool dst_volatile, const llvm::DataLayout* DL)
+                                          bool src_volatile, bool dst_volatile, const llvm::DataLayout* DL, bool NoLoop)
       {
          LLVM_DEBUG(llvm::dbgs() << "src: align: " << src_align << ", volatile: " << src_volatile << "\n");
          LLVM_DEBUG(llvm::dbgs() << "dst: align: " << dst_align << ", volatile: " << dst_volatile << "\n");
@@ -316,6 +638,52 @@ namespace llvm
          if(CopyLen->isZero())
          {
             return;
+         }
+
+         if(!src_volatile && !dst_volatile && CopyLen->getValue().getActiveBits() <= 64)
+         {
+            const auto Len = CopyLen->getZExtValue();
+            llvm::SmallVector<MemPiece, 16> SrcPieces;
+            llvm::SmallVector<MemPiece, 16> DstPieces;
+            const auto SrcLayout = getAccessedLayout(src_addr, Len, DL, SrcPieces);
+            const auto DstLayout = getAccessedLayout(dst_addr, Len, DL, DstPieces);
+            const llvm::SmallVectorImpl<MemPiece>* Pieces = nullptr;
+            if(SrcLayout == AccessedLayout::Record && !SrcPieces.empty() &&
+               (DstLayout == AccessedLayout::Unknown ||
+                (DstLayout == AccessedLayout::Record && DstPieces == SrcPieces)))
+            {
+               Pieces = &SrcPieces;
+            }
+            else if(DstLayout == AccessedLayout::Record && !DstPieces.empty() && SrcLayout == AccessedLayout::Unknown)
+            {
+               Pieces = &DstPieces;
+            }
+            // The side of unknown type may be an interface, which takes accesses of one size: fields of different
+            // sizes are copied byte by byte, still without a loop.
+            llvm::SmallVector<MemPiece, 16> BytePieces;
+            if(Pieces && (SrcLayout == AccessedLayout::Unknown || DstLayout == AccessedLayout::Unknown) &&
+               !haveSameSize(*Pieces))
+            {
+               getUniformPieces(Len, 1, BytePieces);
+               Pieces = Len <= FIELD_THRESHOLD ? &BytePieces : nullptr;
+            }
+            if(Pieces)
+            {
+               LLVM_DEBUG(llvm::dbgs() << "memcpy copied field by field: " << Pieces->size() << " fields\n");
+               llvm::IRBuilder<> Builder(InsertBefore);
+               const auto SameSize = haveSameSize(*Pieces);
+               const auto TypeOfLen = CopyLen->getType();
+               for(const auto& P : *Pieces)
+               {
+                  const auto Ty = Builder.getIntNTy(static_cast<unsigned>(P.Size * 8));
+                  const auto Load =
+                      createAlignedLoadLocal(Builder, Ty, getPieceAddress(Builder, src_addr, P, SameSize, TypeOfLen),
+                                             static_cast<unsigned>(llvm::MinAlign(src_align, P.Offset)), false);
+                  createAlignedStoreLocal(Builder, Load, getPieceAddress(Builder, dst_addr, P, SameSize, TypeOfLen),
+                                          static_cast<unsigned>(llvm::MinAlign(dst_align, P.Offset)), false);
+               }
+               return;
+            }
          }
 
          llvm::BasicBlock* PreLoopBB = InsertBefore->getParent();
@@ -354,8 +722,8 @@ namespace llvm
          const auto srcGlobal = llvm::isa<llvm::GlobalVariable>(src_base);
          do_unrolling &= (LoopEndCount <= PEEL_THRESHOLD);
 
-         if(do_unrolling && !src_volatile && !dst_volatile && (srcIsAlloca || srcGlobal) &&
-            !llvm::isa<llvm::Constant>(dst_base) && PeelCandidate)
+         if(NoLoop || (do_unrolling && !src_volatile && !dst_volatile && (srcIsAlloca || srcGlobal) &&
+                       !llvm::isa<llvm::Constant>(dst_base) && PeelCandidate))
          {
             llvm::PointerType* SrcOpType = llvm::PointerType::get(LoopOpType, SrcAS);
             llvm::PointerType* DstOpType = llvm::PointerType::get(LoopOpType, DstAS);
@@ -464,7 +832,76 @@ namespace llvm
          assert(BytesCopied == CopyLen->getZExtValue() && "Bytes copied should match size in the call!");
       }
 
-      void expandMemSetAsLoopLocal(llvm::MemSetInst* Memset, const llvm::DataLayout* DL)
+      static llvm::StoreInst* createAlignedStoreLocal(llvm::IRBuilder<>& B, llvm::Value* V, llvm::Value* Ptr,
+                                                      unsigned Align, bool IsVolatile)
+      {
+#if PANDA_LLVM_CLANG_MAJOR >= 11
+         return B.CreateAlignedStore(V, Ptr, llvm::MaybeAlign(Align), IsVolatile);
+#else
+         return B.CreateAlignedStore(V, Ptr, Align, IsVolatile);
+#endif
+      }
+
+      static llvm::LoadInst* createAlignedLoadLocal(llvm::IRBuilder<>& B, llvm::Type* Ty, llvm::Value* Ptr,
+                                                    unsigned Align, bool IsVolatile)
+      {
+#if PANDA_LLVM_CLANG_MAJOR >= 10
+         return B.CreateAlignedLoad(Ty, Ptr, llvm::MaybeAlign(Align), IsVolatile);
+#elif PANDA_LLVM_CLANG_MAJOR >= 8
+         return B.CreateAlignedLoad(Ty, Ptr, Align, IsVolatile);
+#else
+         return B.CreateAlignedLoad(Ptr, Align, IsVolatile);
+#endif
+      }
+
+      /// Address of the piece P of the bytes at Addr, as a pointer to an integer of its size. When all the pieces
+      /// have the same size, it is an index on that integer type, otherwise a byte offset.
+      static llvm::Value* getPieceAddress(llvm::IRBuilder<>& B, llvm::Value* Addr, const MemPiece& P, bool SameSize,
+                                          llvm::Type* IndexTy)
+      {
+         const auto AS = llvm::cast<llvm::PointerType>(Addr->getType())->getAddressSpace();
+         const auto Ty = B.getIntNTy(static_cast<unsigned>(P.Size * 8));
+         if(SameSize)
+         {
+            const auto Ptr = B.CreateBitCast(Addr, llvm::PointerType::get(Ty, AS));
+            return B.CreateInBoundsGEP(Ty, Ptr, llvm::ConstantInt::get(IndexTy, P.Offset / P.Size));
+         }
+         const auto Int8Ty = B.getInt8Ty();
+         const auto Ptr = B.CreateInBoundsGEP(Int8Ty, B.CreateBitCast(Addr, llvm::PointerType::get(Int8Ty, AS)),
+                                              llvm::ConstantInt::get(IndexTy, P.Offset));
+         return B.CreateBitCast(Ptr, llvm::PointerType::get(Ty, AS));
+      }
+
+      static bool haveSameSize(const llvm::SmallVectorImpl<MemPiece>& Pieces)
+      {
+         for(const auto& P : Pieces)
+         {
+            if(P.Size != Pieces.front().Size || P.Offset % P.Size != 0)
+            {
+               return false;
+            }
+         }
+         return true;
+      }
+
+      /// Pieces of Size bytes covering Len bytes
+      static void getUniformPieces(uint64_t Len, uint64_t Size, llvm::SmallVectorImpl<MemPiece>& Pieces)
+      {
+         Pieces.clear();
+         for(uint64_t Offset = 0; Offset + Size <= Len; Offset += Size)
+         {
+            Pieces.push_back({Offset, Size});
+         }
+      }
+
+      /**
+       * Expands a memset. A constant byte set over a constant length is stored with the size of the elements of the
+       * destination, so that the destination keeps being accessed with one data size; when they are not known, with
+       * the size its alignment allows. The length is a multiple of that size. The bytes within one structure are
+       * set field by field, without a loop; with NoLoop (the memset is in a pipelined function or loop, where every
+       * loop must be unrolled) so are the elements of an array. Otherwise the stores are in a loop.
+       */
+      void expandMemSetAsLoopLocal(llvm::MemSetInst* Memset, const llvm::DataLayout* DL, bool NoLoop)
       {
          llvm::Instruction* InsertBefore = Memset;
          llvm::Value* dst_addr = Memset->getRawDest();
@@ -473,31 +910,75 @@ namespace llvm
          const auto DstAlign = getDestAlignLocal(Memset, DL);
          bool IsVolatile = Memset->isVolatile();
          llvm::Type* TypeOfCopyLen = CopyLen->getType();
+
+         uint64_t StoreSize = 1;
+         llvm::SmallVector<MemPiece, 16> Pieces;
+         const auto ConstLen = llvm::dyn_cast<llvm::ConstantInt>(CopyLen);
+         const auto ConstValue = llvm::dyn_cast<llvm::ConstantInt>(SetValue);
+         if(ConstLen && ConstLen->getValue().getActiveBits() <= 64)
+         {
+            const auto Len = ConstLen->getZExtValue();
+            if(ConstValue)
+            {
+               if(!IsVolatile && getAccessedLayout(dst_addr, Len, DL, Pieces) == AccessedLayout::Record &&
+                  !Pieces.empty())
+               {
+                  LLVM_DEBUG(llvm::dbgs() << "memset set field by field\n");
+               }
+               else
+               {
+                  auto AllInt = true;
+                  StoreSize = getAccessedElementSize(dst_addr, Len, DL, AllInt);
+                  if(StoreSize == 0 || StoreSize > 8 || !llvm::isPowerOf2_64(StoreSize))
+                  {
+                     StoreSize = std::min<uint64_t>(DstAlign, 8);
+                  }
+                  while(StoreSize > 1 && Len % StoreSize != 0)
+                  {
+                     StoreSize /= 2;
+                  }
+                  StoreSize = std::max<uint64_t>(StoreSize, 1);
+                  if(NoLoop)
+                  {
+                     getUniformPieces(Len, StoreSize, Pieces);
+                  }
+                  else
+                  {
+                     Pieces.clear();
+                  }
+               }
+            }
+            else if(NoLoop)
+            {
+               getUniformPieces(Len, 1, Pieces);
+            }
+         }
+
+         if(!Pieces.empty())
+         {
+            LLVM_DEBUG(llvm::dbgs() << "memset expanded into " << Pieces.size() << " stores\n");
+            llvm::IRBuilder<> Builder(InsertBefore);
+            const auto SameSize = haveSameSize(Pieces);
+            for(const auto& P : Pieces)
+            {
+               llvm::Value* V = SetValue;
+               if(ConstValue)
+               {
+                  V = llvm::ConstantInt::get(
+                      Memset->getContext(),
+                      llvm::APInt::getSplat(static_cast<unsigned>(P.Size * 8), ConstValue->getValue()));
+               }
+               createAlignedStoreLocal(Builder, V, getPieceAddress(Builder, dst_addr, P, SameSize, TypeOfCopyLen),
+                                       static_cast<unsigned>(llvm::MinAlign(DstAlign, P.Offset)), IsVolatile);
+            }
+            return;
+         }
+
          llvm::BasicBlock* OrigBB = InsertBefore->getParent();
          llvm::Function* F = OrigBB->getParent();
          llvm::BasicBlock* NewBB = OrigBB->splitBasicBlock(InsertBefore, "split");
          llvm::BasicBlock* LoopBB = llvm::BasicBlock::Create(F->getContext(), "loadstoreloop", F, NewBB);
 
-         // Size in bytes of the stores. A constant byte set over a constant length is stored with the size of the
-         // elements of the destination, so that the destination keeps being accessed with one data size; when they are
-         // not known, with the size its alignment allows. The length must be a multiple of that size.
-         uint64_t StoreSize = 1;
-         const auto ConstLen = llvm::dyn_cast<llvm::ConstantInt>(CopyLen);
-         const auto ConstValue = llvm::dyn_cast<llvm::ConstantInt>(SetValue);
-         if(ConstLen && ConstValue && ConstLen->getValue().getActiveBits() <= 64)
-         {
-            const auto Len = ConstLen->getZExtValue();
-            auto AllInt = true;
-            StoreSize = getAccessedElementSize(dst_addr, Len, DL, AllInt);
-            if(StoreSize == 0 || StoreSize > 8 || !llvm::isPowerOf2_64(StoreSize))
-            {
-               StoreSize = std::min<uint64_t>(DstAlign, 8);
-            }
-            while(StoreSize > 1 && Len % StoreSize != 0)
-            {
-               StoreSize /= 2;
-            }
-         }
          const auto StoreAlign = static_cast<unsigned>(llvm::MinAlign(DstAlign, StoreSize));
          llvm::Value* ActualCopyLen = CopyLen;
          if(StoreSize > 1)
@@ -527,15 +1008,9 @@ namespace llvm
 
          if(StoreSize > 1)
          {
-#if PANDA_LLVM_CLANG_MAJOR >= 11
-            LoopBuilder.CreateAlignedStore(SetValue,
-                                           LoopBuilder.CreateInBoundsGEP(SetValue->getType(), dst_addr, LoopIndex),
-                                           llvm::MaybeAlign(StoreAlign), IsVolatile);
-#else
-            LoopBuilder.CreateAlignedStore(SetValue,
-                                           LoopBuilder.CreateInBoundsGEP(SetValue->getType(), dst_addr, LoopIndex),
-                                           StoreAlign, IsVolatile);
-#endif
+            createAlignedStoreLocal(LoopBuilder, SetValue,
+                                    LoopBuilder.CreateInBoundsGEP(SetValue->getType(), dst_addr, LoopIndex), StoreAlign,
+                                    IsVolatile);
          }
          else
          {
@@ -581,6 +1056,9 @@ namespace llvm
 
          auto DL = &M.getDataLayout();
          auto res = false;
+         std::set<std::string> PipelinedFunctions;
+         bool AllPipelined = false;
+         readPipelinedFunctions(PipelinedFunctions, AllPipelined);
          auto currFuncIterator = M.getFunctionList().begin();
          while(currFuncIterator != M.getFunctionList().end())
          {
@@ -619,9 +1097,25 @@ namespace llvm
                   }
                }
             }
-            // Transform mem* intrinsic calls.
-            for(llvm::MemIntrinsic* MemCall : MemCalls)
+            // The mem* intrinsic calls in a pipelined function, or in a pipelined loop, are expanded without loops:
+            // every loop there must be unrolled, and these loops are created after the unrolling. Decided before the
+            // CFG changes.
+            llvm::SmallVector<bool, 4> NoLoop;
+            if(!MemCalls.empty())
             {
+               const auto FunctionPipelined = isPipelinedFunction(F, PipelinedFunctions, AllPipelined);
+               llvm::DominatorTree DT(F);
+               llvm::LoopInfo LI(DT);
+               for(auto MemCall : MemCalls)
+               {
+                  NoLoop.push_back(FunctionPipelined || isInPipelinedLoop(LI.getLoopFor(MemCall->getParent())));
+                  LLVM_DEBUG(if(NoLoop.back()) llvm::dbgs() << "    in pipelined code: expanded without loops\n");
+               }
+            }
+            // Transform mem* intrinsic calls.
+            for(size_t MemCallIndex = 0; MemCallIndex < MemCalls.size(); ++MemCallIndex)
+            {
+               const auto MemCall = MemCalls[MemCallIndex];
                bool do_erase;
                do_erase = false;
                if(auto Memcpy = dyn_cast<llvm::MemCpyInst>(MemCall))
@@ -632,7 +1126,8 @@ namespace llvm
                      LLVM_DEBUG(llvm::dbgs() << "Expanding memcpy constant\n");
                      createMemCpyLoopKnownSizeLocal(Memcpy, Memcpy->getRawSource(), Memcpy->getRawDest(), CI,
                                                     getSourceAlignLocal(Memcpy, DL), getDestAlignLocal(Memcpy, DL),
-                                                    Memcpy->isVolatile(), Memcpy->isVolatile(), DL);
+                                                    Memcpy->isVolatile(), Memcpy->isVolatile(), DL,
+                                                    NoLoop[MemCallIndex]);
                      do_erase = true;
                      res = true;
                   }
@@ -665,7 +1160,7 @@ namespace llvm
                else if(auto Memset = dyn_cast<llvm::MemSetInst>(MemCall))
                {
                   LLVM_DEBUG(llvm::dbgs() << "Expanding memset\n");
-                  expandMemSetAsLoopLocal(Memset, DL);
+                  expandMemSetAsLoopLocal(Memset, DL, NoLoop[MemCallIndex]);
                   do_erase = true;
                   res = true;
                }

@@ -222,6 +222,13 @@ class CompilerWrapper
 
    std::string load_plugin_opt(const std::string& plugin_obj) const;
 
+   /**
+    * The options of the memory intrinsic expansion plugin: where architecture.xml is, and the functions pipelined
+    * with --pipelining, whose memset and memcpy are expanded without loops.
+    * @return the options, without -mllvm
+    */
+   std::vector<std::string> expandmemops_args() const;
+
  public:
    /// The version of the frontend compiler
    static std::string bambu_ir_info;

@@ -740,6 +740,10 @@ void CompilerWrapper::CompileFile(std::string& input_filename, const std::string
    }
    if(cm & CM_OPT_EXPANDMEMOPS)
    {
+      for(const auto& arg : expandmemops_args())
+      {
+         append_arg(arg);
+      }
       load_and_run_plugin(COMPILER_EXPANDMEMOPS_PLUGIN);
    }
    if(cm & CM_OPT_OPENMP)
@@ -1896,6 +1900,10 @@ std::string CompilerWrapper::clang_recipes(const CompilerWrapper_OptimizationSet
 
    std::string recipe;
    recipe += load_plugin_opt(COMPILER_EXPANDMEMOPS_PLUGIN);
+   for(const auto& arg : expandmemops_args())
+   {
+      recipe += " " + arg;
+   }
 
    if(compiler_target == CompilerWrapper_CompilerTarget::CT_I386_CLANG4)
    {
@@ -2316,6 +2324,25 @@ std::string CompilerWrapper::load_plugin(const std::string& plugin_name) const
       return "-fpass-plugin=" + plugin_obj + " -Xclang -load -Xclang " + plugin_obj;
    }
    return "-fplugin=" + plugin_obj;
+}
+
+std::vector<std::string> CompilerWrapper::expandmemops_args() const
+{
+   std::vector<std::string> args;
+   args.push_back("-panda-expandmemops-outputdir=" + Param->getOption<std::string>(OPT_output_temporary_directory));
+   if(Param->isOption(OPT_pipelining))
+   {
+      auto pipelined = Param->getOption<std::string>(OPT_pipelining);
+      if(!pipelined.empty() && pipelined.front() == '=')
+      {
+         pipelined = pipelined.substr(1);
+      }
+      if(!pipelined.empty())
+      {
+         args.push_back("-panda-expandmemops-pipelined=" + pipelined);
+      }
+   }
+   return args;
 }
 
 std::string CompilerWrapper::load_plugin_opt(const std::string& plugin_name) const
