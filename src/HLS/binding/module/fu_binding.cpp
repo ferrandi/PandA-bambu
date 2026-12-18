@@ -2629,6 +2629,72 @@ bool jms_sorter::operator()(const structural_objectRef& a, const structural_obje
 
 namespace
 {
+   // Keep the master's internal wiring intact. Only the binding in the caller is being rerouted.
+   void connect_adapter_port(const structural_managerRef& SM, const structural_objectRef& circuit,
+                             const structural_objectRef& port, const structural_objectRef& external,
+                             const structural_objectRef& local, unsigned int& unique_id)
+   {
+      const auto master = GetPointerS<port_o>(port);
+      if(external && master->is_connected(external))
+      {
+         master->remove_connection(external);
+         GetPointerS<port_o>(external)->remove_connection(port);
+      }
+
+      if(const auto binding = master->find_bounded_object())
+      {
+         const auto signal = GetPointer<signal_o>(binding);
+         const bool on_bus = signal && external && signal->is_connected(external);
+         const bool response = master->get_port_direction() == port_o::IN;
+         if(!signal || (response && !on_bus))
+         {
+            THROW_ERROR("Cannot insert memory_bus_tag_adapter: " + port->get_path() +
+                        " is still connected to " + binding->get_path());
+         }
+
+         // A local request wire can have other sinks, but must not bypass the adapter on another channel.
+         if(external && external->get_owner()->get_kind() == port_vector_o_K)
+         {
+            for(unsigned int i = 0; i < signal->get_connected_objects_size(); ++i)
+            {
+               const auto peer = signal->get_port(i);
+               if(peer != external && peer->get_owner() == external->get_owner())
+               {
+                  THROW_ERROR("Cannot insert memory_bus_tag_adapter: " + port->get_path() +
+                              " is connected to the wrong channel " + peer->get_path());
+               }
+            }
+         }
+
+         // Other consumers of a broadcast response must keep seeing the unfiltered bus.
+         bool shared = signal->get_connected_objects_size() > 2U;
+         if(response && binding->get_kind() == signal_vector_o_K)
+         {
+            for(unsigned int c = 0; !shared && c < signal->get_signals_size(); ++c)
+            {
+               shared = GetPointerS<signal_o>(signal->get_signal(c))->get_connected_objects_size() != 0U;
+            }
+         }
+         if(response && shared)
+         {
+            master->remove_connection(binding);
+            signal->remove_port(port);
+         }
+         else
+         {
+            // Reuse a private response wire or the master's request wire on the local side.
+            if(on_bus)
+            {
+               GetPointerS<port_o>(external)->remove_connection(binding);
+               signal->remove_port(external);
+            }
+            SM->add_connection(binding, local);
+            return;
+         }
+      }
+      fu_binding::add_smart_connection(port, local, unique_id++, circuit, SM);
+   }
+
    // A parallel memory bus ORs the requests of its masters and broadcasts responses.
    // Prefix the tag at this boundary, where all sibling masters and their widths are known.
    void add_memory_bus_tag_adapters(const structural_managerRef& SM, const hlsRef& HLS,
@@ -2710,34 +2776,34 @@ namespace
                continue;
             }
 
-            // Global response inputs (notably MEMORY_CTRLN.M_DataRdy) were wired before bus merging.
             const auto master_port = GetPointerS<port_o>(port);
             const auto external = circuit->find_member(name, port_vector_o_K, circuit);
-            if(external && master_port->is_connected(external))
+            bool per_channel = false;
+            for(unsigned int c = 0; c < channels && !per_channel; ++c)
             {
-               master_port->remove_connection(external);
-               GetPointerS<port_o>(external)->remove_connection(port);
+               per_channel = GetPointerS<port_o>(master_port->get_port(c))->find_bounded_object() != nullptr;
             }
-            // Only the adapter may drive response inputs on the caller's side.
-            // The fork's internal connections to its own datapath must remain intact.
-            if(master_port->get_port_direction() == port_o::IN)
+            if(per_channel)
             {
-               const auto check_disconnected = [](const structural_objectRef& input) {
-                  if(const auto driver = GetPointerS<port_o>(input)->find_bounded_object())
-                  {
-                     THROW_ERROR("Cannot insert memory_bus_tag_adapter: " + input->get_path() +
-                                 " is still connected to " + driver->get_path());
-                  }
-               };
-               check_disconnected(port);
-               for(unsigned int c = 0; c < master_port->get_ports_size(); ++c)
+               if(master_port->find_bounded_object())
                {
-                  check_disconnected(master_port->get_port(c));
+                  THROW_ERROR("Conflicting vector and channel connections on " + port->get_path());
                }
+               const auto ext =
+                   external && external->get_kind() == port_vector_o_K ? GetPointerS<port_o>(external) : nullptr;
+               for(unsigned int c = 0; c < channels; ++c)
+               {
+                  const auto channel = ext && c < ext->get_ports_size() ? ext->get_port(c) : nullptr;
+                  connect_adapter_port(SM, circuit, master_port->get_port(c), channel,
+                                       GetPointerS<port_o>(local)->get_port(c), unique_id);
+               }
+            }
+            else
+            {
+               connect_adapter_port(SM, circuit, port, external, local, unique_id);
             }
             GetPointerS<port_o>(bus)->set_is_master(master_port->get_is_master());
             master_port->set_is_memory(false);
-            fu_binding::add_smart_connection(port, local, unique_id++, circuit, SM);
          }
          if(id == 0U)
          {
