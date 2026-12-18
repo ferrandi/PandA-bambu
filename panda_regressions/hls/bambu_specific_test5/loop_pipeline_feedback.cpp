@@ -22,7 +22,10 @@ extern "C" int lp_fb_register(int a, int n)
 }
 
 /* memory: the slot read at p takes a value ready late; when c == d at run time, iteration i+1 reads the slot that
- * iteration i stored, so the load of iteration i+1 must follow that store, which the compiler cannot see */
+ * iteration i stored, so the load of iteration i+1 must follow that store, which the compiler cannot see. II=2 holds
+ * with clang 11 and 13, which this suite uses: there buf is in distributed RAM. With clang 16 and later its zero
+ * initialization is written byte by byte, buf goes to a block RAM with a 2-cycle read, and the load-store-load chain
+ * needs II=3 */
 extern "C" int lp_fb_memory(int n, unsigned c, unsigned d)
 {
    unsigned short buf[8] = {0};

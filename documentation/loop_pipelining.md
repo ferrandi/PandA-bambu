@@ -173,18 +173,29 @@ The pragma goes through three stages:
 scheduler checks that the operation producing it in iteration i ends before
 the operation using it starts in iteration i+1, `II` cycles later. The user is
 a PHI (a value kept in a register), a virtual PHI (the order of the memory
-operations) or a load (the load of iteration i+1 after the store of
-iteration i). `minII` does not count these constraints, so a schedule at a
-given II can violate one. The scheduler then schedules the iteration again
-with the user starting no earlier than the first cycle where the value is
-ready: the rest of the iteration moves with it, so every dependence inside the
-iteration still holds. A PHI starts on a stage boundary, because the FSM picks
-the pipeline copy of a PHI's value by its stage; a virtual PHI or a load can
-start in any cycle. The start of an operation only grows and is bounded by the
-latency of an iteration, so the attempts end; when the bound is reached the II
-is given up as before. Afterwards the scheduler checks that no PHI beyond the
-first stage starts after the last cycle of its producer, since it would read
-the copy of another iteration.
+operations) or another operation, such as the load of iteration i+1 after the
+store of iteration i. `minII` counts such a value only through a path, inside
+the iteration, from its user back to its producer; when there is none, a
+schedule at a given II can still violate the constraint. The scheduler then
+schedules the iteration again with the user starting no earlier than the first
+cycle where the value is ready: the rest of the iteration moves with it, so
+every dependence inside the iteration still holds. A PHI is postponed to a stage boundary; any other
+operation can start in any cycle. The start of an operation
+only grows and is bounded by the latency of an iteration, so the attempts end;
+when the bound is reached the II is given up as before. While an operation
+waits for its start it does not count as one that cannot be scheduled.
+A PHI may have several producers, for example the store and the loads that
+order a virtual PHI: besides the last one, every store among them is checked,
+so that the load of iteration i+1 still follows the store of iteration i.
+
+The FSM picks the pipeline copy of a PHI's value from the step where its
+producer ends, counted from the first step of the loop body. With the PHI at
+step `o` of phase `r = o % II`, that copy belongs to the previous iteration
+only when the producer ends between `o` (for `r = 0`) or the next stage
+boundary after `o` (otherwise) and `o + II - 1`. After the checks above, the
+scheduler verifies this for every PHI, in every stage; a producer that ends too
+early is postponed and the iteration scheduled again, and the II is given up
+only when that is not possible.
 
 The design decisions of the front-end stage:
 
