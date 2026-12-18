@@ -8,7 +8,7 @@
 ; a variable index of an array of bytes that is not the whole global, not known to stay in it, leaves it alone.
 ; PASSES: staticFieldSplit,verify
 ; EXPECT: @g = internal global %struct.S
-; EXPECT-NOT: @g.f
+; EXPECT-IMPLICIT-NOT: @g.f
 target datalayout = "e-m:e-p:32:32-p270:32:32-p271:32:32-p272:64:64-i128:128-f64:32:64-f80:32-n8:16:32-S128"
 target triple = "i386-pc-linux-gnu"
 
@@ -31,7 +31,7 @@ entry:
 ; reads g.b[0].
 ; PASSES: staticFieldSplit,verify
 ; EXPECT: @g = internal global %struct.T
-; EXPECT-NOT: @g.f
+; EXPECT-IMPLICIT-NOT: @g.f
 target datalayout = "e-m:e-p:32:32-p270:32:32-p271:32:32-p272:64:64-i128:128-f64:32:64-f80:32-n8:16:32-S128"
 target triple = "i386-pc-linux-gnu"
 
@@ -54,7 +54,7 @@ entry:
 ; reads the first byte of g[1].n.
 ; PASSES: staticFieldSplit,verify
 ; EXPECT: @g = internal global [2 x %struct.U]
-; EXPECT-NOT: @g.f
+; EXPECT-IMPLICIT-NOT: @g.f
 target datalayout = "e-m:e-p:32:32-p270:32:32-p271:32:32-p272:64:64-i128:128-f64:32:64-f80:32-n8:16:32-S128"
 target triple = "i386-pc-linux-gnu"
 

@@ -10,7 +10,7 @@
 ; Typed pointers, as bambu has clang up to 16 emit them.
 ; PASSES: staticFieldSplit,verify
 ; EXPECT: @s = internal global %struct.S
-; EXPECT-NOT: @s.f
+; EXPECT-IMPLICIT-NOT: @s.f
 target datalayout = "e-m:e-p:32:32-p270:32:32-p271:32:32-p272:64:64-i128:128-f64:32:64-f80:32-n8:16:32-S128"
 target triple = "i386-pc-linux-gnu"
 
@@ -47,7 +47,7 @@ entry:
 ; Typed pointers, as bambu has clang up to 16 emit them.
 ; PASSES: staticFieldSplit,verify
 ; EXPECT: @s = internal global %struct.S
-; EXPECT-NOT: @s.f
+; EXPECT-IMPLICIT-NOT: @s.f
 target datalayout = "e-m:e-p:32:32-p270:32:32-p271:32:32-p272:64:64-i128:128-f64:32:64-f80:32-n8:16:32-S128"
 target triple = "i386-pc-linux-gnu"
 
@@ -81,7 +81,7 @@ entry:
 ; keep_union.ll with typed pointers: the global holds a union and is left alone.
 ; PASSES: staticFieldSplit,verify
 ; EXPECT: @u = internal global %union.U
-; EXPECT-NOT: @u.f
+; EXPECT-IMPLICIT-NOT: @u.f
 target datalayout = "e-m:e-p:32:32-p270:32:32-p271:32:32-p272:64:64-i128:128-f64:32:64-f80:32-n8:16:32-S128"
 target triple = "i386-pc-linux-gnu"
 

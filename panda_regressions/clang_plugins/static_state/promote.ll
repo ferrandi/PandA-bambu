@@ -7,7 +7,7 @@
 ; PASSES: function(staticStatePromotion),verify
 ; EXPECT: %g.promoted = load i32, ptr @g, align 4
 ; EXPECT: store i32 %n, ptr @g, align 4
-; EXPECT-NOT: align 16
+; EXPECT-IMPLICIT-NOT: align 16
 @g = internal global i32 0, align 4
 
 define i32 @f(i1 %c) nounwind {
@@ -46,7 +46,7 @@ exit:
 ; EXPECT: br i1 %cnt.dirty2, label %exit.writeback, label %exit.rest
 ; EXPECT: exit.writeback:
 ; EXPECT: store i32 %cnt, ptr @cnt
-; EXPECT-NOT: %v = load
+; EXPECT-IMPLICIT-NOT: %v = load
 @cnt = internal global i32 0, align 4
 
 define void @worker(i32 %tid) nounwind {
@@ -80,14 +80,14 @@ exit:
 ; PASSES: function(staticStatePromotion),verify
 ; EXPECT: %x.promoted = load i32, ptr @x
 ; EXPECT: %y.promoted = load i32, ptr @y
-; EXPECT: %x = phi i32 [ %x.promoted, %entry ], [ %x.next.sel, %latch ]
 ; EXPECT: %y1 = phi i32 [ %y.promoted, %entry ], [ %y, %latch ]
+; EXPECT: %x = phi i32 [ %x.promoted, %entry ], [ %x.next.sel, %latch ]
 ; EXPECT: %y = phi i32 [ %y.next, %advance ], [ %y1, %loop ]
 ; EXPECT: store i32 %y, ptr @y
 ; EXPECT: store i32 %x.next.sel, ptr @x
-; EXPECT-NOT: %xv = load
-; EXPECT-NOT: %yv = load
-; EXPECT-NOT: store i32 %y.next, ptr @y
+; EXPECT-IMPLICIT-NOT: %xv = load
+; EXPECT-IMPLICIT-NOT: %yv = load
+; EXPECT-IMPLICIT-NOT: store i32 %y.next, ptr @y
 @x = internal global i32 0, align 4
 @y = internal global i32 0, align 4
 
@@ -136,7 +136,7 @@ attributes #0 = { nounwind memory(argmem: readwrite) }
 ; EXPECT: %x.promoted = load i32, ptr @x
 ; EXPECT: store i32 %x, ptr @x
 ; EXPECT: store i32 %x.next, ptr @x
-; EXPECT-NOT: %xv = load
+; EXPECT-IMPLICIT-NOT: %xv = load
 @x = internal global i32 0, align 4
 
 define i32 @f(i32 %stop) nounwind {
@@ -169,7 +169,7 @@ normal:
 ; PASSES: function(staticStatePromotion),verify
 ; EXPECT: %x.promoted = load i32, ptr @x
 ; EXPECT: store i32 %x.next, ptr @x
-; EXPECT-NOT: %xv = load
+; EXPECT-IMPLICIT-NOT: %xv = load
 @x = internal global i32 0, align 4
 
 define internal void @bump(ptr %p) noinline nounwind nosync memory(argmem: readwrite) {
@@ -203,7 +203,7 @@ exit:
 ; PASSES: function(staticStatePromotion),verify
 ; EXPECT: %w.promoted = load i18, ptr @w
 ; EXPECT: store i18 %n, ptr @w
-; EXPECT-NOT: %a = load
+; EXPECT-IMPLICIT-NOT: %a = load
 %struct.fx18 = type { i18 }
 
 @w = internal global [1 x %struct.fx18] zeroinitializer, align 4
@@ -239,13 +239,13 @@ attributes #0 = { nounwind memory(argmem: readwrite) }
 ; PASSES: function(staticStatePromotion),verify
 ; EXPECT: %w0.promoted = load i16, ptr @w0
 ; EXPECT: %w1.promoted = load i16, ptr @w1
+; EXPECT: %half.promoted = load i16, ptr @half
+; EXPECT: store i16 %s, ptr @half
 ; EXPECT: store i16 %v, ptr @w1
 ; EXPECT: store i16 %w1, ptr @w0
-; EXPECT-NOT: %a = load
-; EXPECT-NOT: %b = load
-; EXPECT: %half.promoted = load i16, ptr @half
-; EXPECT-NOT: %h = load
-; EXPECT: store i16 %s, ptr @half
+; EXPECT-IMPLICIT-NOT: %a = load
+; EXPECT-IMPLICIT-NOT: %b = load
+; EXPECT-IMPLICIT-NOT: %h = load
 %struct.fx = type { i16 }
 
 @w0 = internal global [1 x %struct.fx] zeroinitializer, align 2
@@ -289,7 +289,7 @@ attributes #0 = { nounwind memory(argmem: readwrite) }
 ; PASSES: function(staticStatePromotion),verify
 ; EXPECT: %cnt.promoted = load i32, ptr @cnt
 ; EXPECT: store i32 %n, ptr @cnt
-; EXPECT-NOT: %v = load
+; EXPECT-IMPLICIT-NOT: %v = load
 @cnt = internal global i32 0, align 4
 
 declare i32 @_ZN10ac_channelIiE20_read_bambu_internalIiEEKT_v(ptr) #0
@@ -333,7 +333,7 @@ attributes #0 = { nounwind memory(argmem: readwrite) }
 ; ARGS: -panda-csroa-partial-module
 ; EXPECT: %cnt.promoted = load i32, ptr @cnt
 ; EXPECT: store i32 %n, ptr @cnt
-; EXPECT-NOT: %v = load
+; EXPECT-IMPLICIT-NOT: %v = load
 @cnt = internal global i32 0, align 4
 @llvm.used = appending global [1 x ptr] [ptr @entry], section "llvm.metadata"
 
@@ -374,7 +374,7 @@ attributes #0 = { nounwind memory(argmem: readwrite) }
 ; ARGS: -panda-csroa-partial-module
 ; EXPECT: %cnt.promoted = load i32, ptr @cnt
 ; EXPECT: store i32 %n, ptr @cnt
-; EXPECT-NOT: %v = load
+; EXPECT-IMPLICIT-NOT: %v = load
 @cnt = internal global i32 0, align 4
 
 declare i32 @_ZN10ac_channelIiE20_read_bambu_internalIiEEKT_v(ptr) #0
@@ -412,7 +412,7 @@ attributes #0 = { nounwind memory(argmem: readwrite) }
 ; PASSES: function(staticStatePromotion),verify
 ; EXPECT: %cnt.promoted = load i32, ptr @cnt
 ; EXPECT: store i32 %n, ptr @cnt
-; EXPECT-NOT: %v = load
+; EXPECT-IMPLICIT-NOT: %v = load
 @cnt = internal global i32 0, align 4
 
 declare i32 @_ZN10ac_channelIiE20_read_bambu_internalIiEEKT_v(ptr) #0
@@ -455,7 +455,7 @@ attributes #0 = { nounwind memory(argmem: readwrite) }
 ; counter is carried across the inner loop only, and stored back at the end of every row.
 ; PASSES: function(staticStatePromotion),verify
 ; EXPECT: %cnt = phi i32 [ %cnt.promoted, %outer ]
-; EXPECT-NOT: %c = load
+; EXPECT-IMPLICIT-NOT: %c = load
 ; EXPECT-BLOCK: outer.latch store i32 %c1, ptr @cnt
 target datalayout = "e-m:e-p:32:32-p270:32:32-p271:32:32-p272:64:64-i128:128-f64:32:64-f80:32-n8:16:32-S128"
 target triple = "i386-pc-linux-gnu"
@@ -505,7 +505,7 @@ attributes #0 = { nounwind memory(argmem: readwrite) }
 ; nest can be flattened.
 ; PASSES: function(staticStatePromotion),verify
 ; EXPECT: %cnt = phi i32 [ %cnt.promoted, %entry ]
-; EXPECT-NOT: %c = load
+; EXPECT-IMPLICIT-NOT: %c = load
 ; EXPECT-BLOCK: exit store i32 %c1, ptr @cnt
 ; EXPECT-NOT-BLOCK: outer.latch store
 target datalayout = "e-m:e-p:32:32-p270:32:32-p271:32:32-p272:64:64-i128:128-f64:32:64-f80:32-n8:16:32-S128"

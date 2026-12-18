@@ -9,7 +9,7 @@
 ; PASSES: staticFieldSplit,verify
 ; ARGS: -panda-static-field-split-ir-bounds
 ; EXPECT: @w = internal global %struct.R
-; EXPECT-NOT: @w.f
+; EXPECT-IMPLICIT-NOT: @w.f
 target datalayout = "e-m:e-p:32:32-p270:32:32-p271:32:32-p272:64:64-i128:128-f64:32:64-f80:32-n8:16:32-S128"
 target triple = "i386-pc-linux-gnu"
 
@@ -41,7 +41,7 @@ entry:
 ; ARGS: -panda-static-field-split-ir-bounds
 ; EXPECT: @w.f0 = internal global [8 x i32] zeroinitializer
 ; EXPECT: getelementptr inbounds [8 x i32], ptr @w.f0, i32 0, i32 %m
-; EXPECT-NOT: @w = internal
+; EXPECT-IMPLICIT-NOT: @w = internal
 target datalayout = "e-m:e-p:32:32-p270:32:32-p271:32:32-p272:64:64-i128:128-f64:32:64-f80:32-n8:16:32-S128"
 target triple = "i386-pc-linux-gnu"
 
@@ -73,7 +73,7 @@ entry:
 ; PASSES: staticFieldSplit,verify
 ; ARGS: -panda-static-field-split-ir-bounds
 ; EXPECT: @g = internal global [2 x %P]
-; EXPECT-NOT: @g.f
+; EXPECT-IMPLICIT-NOT: @g.f
 target datalayout = "e-m:e-p:32:32-p270:32:32-p271:32:32-p272:64:64-i128:128-f64:32:64-f80:32-n8:16:32-S128"
 target triple = "i386-pc-linux-gnu"
 
@@ -97,7 +97,7 @@ entry:
 ; ARGS: -panda-static-field-split-ir-bounds
 ; EXPECT: @g.f0 = internal global [2 x i32] [i32 10, i32 20]
 ; EXPECT: getelementptr inbounds [2 x i32], ptr @g.f0, i32 0, i32 %k
-; EXPECT-NOT: @g = internal
+; EXPECT-IMPLICIT-NOT: @g = internal
 target datalayout = "e-m:e-p:32:32-p270:32:32-p271:32:32-p272:64:64-i128:128-f64:32:64-f80:32-n8:16:32-S128"
 target triple = "i386-pc-linux-gnu"
 

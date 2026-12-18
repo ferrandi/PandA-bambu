@@ -31,7 +31,7 @@ entry:
 ; PASSES: customSROA
 ; EXPECT: = add i32 4, %
 ; EXPECT: i32 7, label
-; EXPECT-NOT: i32 3, label
+; EXPECT-IMPLICIT-NOT: i32 3, label
 target datalayout = "e-m:e-p:32:32-p270:32:32-p271:32:32-p272:64:64-i128:128-f64:32:64-f80:32-n8:16:32-S128"
 target triple = "i386-pc-linux-gnu"
 
@@ -98,7 +98,7 @@ entry:
 ; EXPECT: i32 5, label
 ; EXPECT: i32 6, label
 ; EXPECT: i32 7, label
-; EXPECT-NOT: getelementptr i8
+; EXPECT-IMPLICIT-NOT: getelementptr i8
 target datalayout = "e-m:e-p:32:32-p270:32:32-p271:32:32-p272:64:64-i128:128-f64:32:64-f80:32-n8:16:32-S128"
 target triple = "i386-pc-linux-gnu"
 
@@ -132,7 +132,7 @@ exit:
 ; int (&a)[8]: the GEP on the argument has the type of the whole array, and its leading zero is dropped.
 ; PASSES: customSROA
 ; EXPECT: i32 7, label
-; EXPECT-NOT: getelementptr inbounds [8 x i32]
+; EXPECT-IMPLICIT-NOT: getelementptr inbounds [8 x i32]
 target datalayout = "e-m:e-p:32:32-p270:32:32-p271:32:32-p272:64:64-i128:128-f64:32:64-f80:32-n8:16:32-S128"
 target triple = "i386-pc-linux-gnu"
 
@@ -174,7 +174,7 @@ entry:
 ; EXPECT-BLOCK: one getelementptr i32, ptr %1,
 ; EXPECT-BLOCK: two getelementptr i32, ptr %4,
 ; EXPECT: store i32 7, ptr
-; EXPECT-NOT: getelementptr i8
+; EXPECT-IMPLICIT-NOT: getelementptr i8
 target datalayout = "e-m:e-p:32:32-p270:32:32-p271:32:32-p272:64:64-i128:128-f64:32:64-f80:32-n8:16:32-S128"
 target triple = "i386-pc-linux-gnu"
 

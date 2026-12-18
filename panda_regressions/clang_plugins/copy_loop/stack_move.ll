@@ -9,7 +9,7 @@
 ; EXPECT: store i16 %a, ptr %x
 ; EXPECT: %r = load i16, ptr %x
 ; EXPECT: call void @update(ptr %x)
-; EXPECT-NOT: %tmp = alloca
+; EXPECT-IMPLICIT-NOT: %tmp = alloca
 %struct.pack = type { [4 x i16] }
 
 declare void @update(ptr nocapture)
@@ -46,7 +46,7 @@ exit:
 ; variable is read where the read may not have happened (no forwarding), so the read writes the variable directly.
 ; PASSES: function(copyLoopForwarding),verify
 ; EXPECT: call void @_ZN10ac_channelI4packE20_read_bambu_internalIS0_EEKT_v(ptr sret(%struct.pack) %x, ptr %ch)
-; EXPECT-NOT: %tmp = alloca
+; EXPECT-IMPLICIT-NOT: %tmp = alloca
 %struct.pack = type { [4 x i16] }
 
 declare void @_ZN10ac_channelI4packE20_read_bambu_internalIS0_EEKT_v(ptr, ptr)

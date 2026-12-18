@@ -2,9 +2,9 @@
 ; Same copy above the threshold: no unroll request.
 ; PASSES: implicitCopyLoopMark,cgscc(inline),function(copyLoopForwarding),verify
 ; ARGS: -panda-implicit-copy-unroll-max=2
-; EXPECT: !"bambu.loop.implicit_copy"
-; EXPECT-NOT: llvm.loop.unroll.full
 ; EXPECT: !"llvm.loop.unroll.disable"
+; EXPECT-IMPLICIT-NOT: llvm.loop.unroll.full
+; EXPECT: !"bambu.loop.implicit_copy"
 %struct.pack = type { [4 x i16] }
 
 declare zeroext i1 @_ZN10ac_channelI4packE21_write_bambu_internalIS0_EEbT_(ptr, ptr)

@@ -8,7 +8,7 @@
 ; PASSES: staticFieldSplit,verify
 ; ARGS: -panda-transform-remarks
 ; EXPECT: @g = internal global %struct.S
-; EXPECT-NOT: @g.f
+; EXPECT-IMPLICIT-NOT: @g.f
 ; EXPECT-STDERR: remark: static-field-split: in function 'readbyte': static 'g' is not split into one object per field: a variable index walks an array of bytes that is not the whole object
 target datalayout = "e-m:e-p:32:32-p270:32:32-p271:32:32-p272:64:64-i128:128-f64:32:64-f80:32-n8:16:32-S128"
 target triple = "i386-pc-linux-gnu"

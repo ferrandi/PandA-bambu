@@ -65,8 +65,8 @@ entry:
 ; p = c ? &g[1] : &g[2]; *p = y; the select of two constant byte offsets becomes a select of two elements, which
 ; CSROA turns into one store to each bank.
 ; PASSES: customSROA
-; EXPECT: store i32 %y, ptr @g_1
 ; EXPECT: store i32 %y, ptr @g_2
+; EXPECT: store i32 %y, ptr @g_1
 target datalayout = "e-m:e-p:32:32-p270:32:32-p271:32:32-p272:64:64-i128:128-f64:32:64-f80:32-n8:16:32-S128"
 target triple = "i386-pc-linux-gnu"
 
@@ -78,7 +78,7 @@ define i32 @top(i32 %y, i32 %c, i32 %k) {
 entry:
   call void @__bambu_csroa_partition__(ptr @g, i32 0, i32 0, i32 1)
   store i32 %c, ptr getelementptr inbounds (i8, ptr @g, i32 8), align 4
-  %b = trunc i32 %c to i1
+  %b = icmp ne i32 %c, 0
   %p = select i1 %b, ptr getelementptr inbounds (i8, ptr @g, i32 4), ptr getelementptr inbounds (i8, ptr @g, i32 8)
   store i32 %y, ptr %p, align 4
   %m = and i32 %k, 7
@@ -90,8 +90,8 @@ entry:
 ; CASE: byte_offset_global_phi
 ; The same with a phi of the two constant byte offsets.
 ; PASSES: customSROA
-; EXPECT: store i32 %y, ptr @g_1
 ; EXPECT: store i32 %y, ptr @g_2
+; EXPECT: store i32 %y, ptr @g_1
 target datalayout = "e-m:e-p:32:32-p270:32:32-p271:32:32-p272:64:64-i128:128-f64:32:64-f80:32-n8:16:32-S128"
 target triple = "i386-pc-linux-gnu"
 
@@ -103,7 +103,7 @@ define i32 @top(i32 %y, i32 %c, i32 %k) {
 entry:
   call void @__bambu_csroa_partition__(ptr @g, i32 0, i32 0, i32 1)
   store i32 %c, ptr getelementptr inbounds (i8, ptr @g, i32 8), align 4
-  %b = trunc i32 %c to i1
+  %b = icmp ne i32 %c, 0
   br i1 %b, label %one, label %join
 
 one:
@@ -122,7 +122,7 @@ join:
 ; buf[m + 4] as LLVM 19 leaves it: a constant byte offset chained on the GEP of buf[m], folded into its index.
 ; PASSES: customSROA
 ; EXPECT: add i32 %m, 4
-; EXPECT-NOT: getelementptr inbounds i8
+; EXPECT-IMPLICIT-NOT: getelementptr inbounds i8
 target datalayout = "e-m:e-p:32:32-p270:32:32-p271:32:32-p272:64:64-i128:128-f64:32:64-f80:32-n8:16:32-S128"
 target triple = "i386-pc-linux-gnu"
 
@@ -144,7 +144,7 @@ entry:
 ; s[m].im of an array of structs: the byte offset of the field chained on the GEP of s[m] becomes its field index.
 ; PASSES: customSROA
 ; EXPECT: getelementptr [1 x %struct.C], ptr %0, i32 0, i32 0, i32 1
-; EXPECT-NOT: getelementptr inbounds i8
+; EXPECT-IMPLICIT-NOT: getelementptr inbounds i8
 target datalayout = "e-m:e-p:32:32-p270:32:32-p271:32:32-p272:64:64-i128:128-f64:32:64-f80:32-n8:16:32-S128"
 target triple = "i386-pc-linux-gnu"
 
@@ -195,8 +195,8 @@ entry:
 ; CASE: byte_offset_global_select_first
 ; The same on a global.
 ; PASSES: customSROA
-; EXPECT: store i32 %x, ptr @g_0
 ; EXPECT: store i32 %x, ptr @g_2
+; EXPECT: store i32 %x, ptr @g_0
 target datalayout = "e-m:e-p:32:32-p270:32:32-p271:32:32-p272:64:64-i128:128-f64:32:64-f80:32-n8:16:32-S128"
 target triple = "i386-pc-linux-gnu"
 
@@ -408,7 +408,7 @@ entry:
 ; CASE: byte_offset_chain_global
 ; The same chain on a global, whose byte offset is a constant expression.
 ; PASSES: customSROA
-; EXPECT-NOT: getelementptr inbounds (i8, ptr @g
+; EXPECT-IMPLICIT-NOT: getelementptr inbounds (i8, ptr @g
 ; EXPECT: @g_7 = internal global [1 x i32]
 target datalayout = "e-m:e-p:32:32-p270:32:32-p271:32:32-p272:64:64-i128:128-f64:32:64-f80:32-n8:16:32-S128"
 target triple = "i386-pc-linux-gnu"

@@ -9,7 +9,7 @@
 ; PASSES: customSROA
 ; EXPECT: lshr i32 %p2.idx, 2
 ; EXPECT: icmp eq i32 %idx.next, 32
-; EXPECT-NOT: icmp eq ptr
+; EXPECT-IMPLICIT-NOT: icmp eq ptr
 target datalayout = "e-m:e-p:32:32-p270:32:32-p271:32:32-p272:64:64-i128:128-f64:32:64-f80:32-n8:16:32-S128"
 target triple = "i386-pc-linux-gnu"
 
@@ -49,7 +49,7 @@ exit:
 ; PASSES: customSROA
 ; EXPECT: lshr i32 %p2.idx, 2
 ; EXPECT: icmp slt i32 %idx.next, 32
-; EXPECT-NOT: icmp ult ptr
+; EXPECT-IMPLICIT-NOT: icmp ult ptr
 target datalayout = "e-m:e-p:32:32-p270:32:32-p271:32:32-p272:64:64-i128:128-f64:32:64-f80:32-n8:16:32-S128"
 target triple = "i386-pc-linux-gnu"
 
@@ -87,7 +87,7 @@ exit:
 ; PASSES: customSROA
 ; EXPECT: lshr i32 %idx.next, 2
 ; EXPECT: icmp eq i32 %idx.next, 28
-; EXPECT-NOT: icmp eq ptr
+; EXPECT-IMPLICIT-NOT: icmp eq ptr
 target datalayout = "e-m:e-p:32:32-p270:32:32-p271:32:32-p272:64:64-i128:128-f64:32:64-f80:32-n8:16:32-S128"
 target triple = "i386-pc-linux-gnu"
 
@@ -137,7 +137,7 @@ exit:
 ; PASSES: customSROA
 ; EXPECT: add i32 4, %p.idx
 ; EXPECT: add nsw i32 %idx.next, 4
-; EXPECT-NOT: icmp eq ptr
+; EXPECT-IMPLICIT-NOT: icmp eq ptr
 target datalayout = "e-m:e-p:32:32-p270:32:32-p271:32:32-p272:64:64-i128:128-f64:32:64-f80:32-n8:16:32-S128"
 target triple = "i386-pc-linux-gnu"
 
@@ -173,7 +173,7 @@ exit:
 ; PASSES: customSROA
 ; EXPECT: @g_7 = internal global [1 x i32]
 ; EXPECT: icmp eq i32 %idx.next, 32
-; EXPECT-NOT: @g = 
+; EXPECT-IMPLICIT-NOT: @g = 
 target datalayout = "e-m:e-p:32:32-p270:32:32-p271:32:32-p272:64:64-i128:128-f64:32:64-f80:32-n8:16:32-S128"
 target triple = "i386-pc-linux-gnu"
 
@@ -212,7 +212,7 @@ exit:
 ; PASSES: customSROA
 ; EXPECT: add nsw i32 %idx.next, 28
 ; EXPECT: icmp slt i32
-; EXPECT-NOT: icmp uge
+; EXPECT-IMPLICIT-NOT: icmp uge
 target datalayout = "e-m:e-p:32:32-p270:32:32-p271:32:32-p272:64:64-i128:128-f64:32:64-f80:32-n8:16:32-S128"
 target triple = "i386-pc-linux-gnu"
 
@@ -249,7 +249,7 @@ exit:
 ; (buf + n == buf), outside it, compares the end with the object as LLVM 16 leaves it.
 ; PASSES: customSROA
 ; EXPECT: mul nsw i32 %n, 4
-; EXPECT-NOT: icmp eq ptr
+; EXPECT-IMPLICIT-NOT: icmp eq ptr
 target datalayout = "e-m:e-p:32:32-p270:32:32-p271:32:32-p272:64:64-i128:128-f64:32:64-f80:32-n8:16:32-S128"
 target triple = "i386-pc-linux-gnu"
 
@@ -292,7 +292,7 @@ exit:
 ; PASSES: customSROA
 ; EXPECT: add nsw i32 %idx.next, 28
 ; EXPECT: icmp slt i32 %idx.next5, %
-; EXPECT-NOT: icmp ult ptr
+; EXPECT-IMPLICIT-NOT: icmp ult ptr
 target datalayout = "e-m:e-p:32:32-p270:32:32-p271:32:32-p272:64:64-i128:128-f64:32:64-f80:32-n8:16:32-S128"
 target triple = "i386-pc-linux-gnu"
 

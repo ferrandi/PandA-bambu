@@ -5,8 +5,8 @@
 ; CASE: remark_off_by_default
 ; Without -panda-transform-remarks nothing is printed.
 ; PASSES: function(staticStatePromotion),verify
-; EXPECT: store i32 %x.next, ptr @x
 ; EXPECT: %own.promoted = load i32, ptr @own
+; EXPECT: store i32 %x.next, ptr @x
 ; EXPECT-STDERR-NOT: remark:
 @x = internal global i32 0, align 4
 @own = internal global i32 0, align 4
@@ -41,10 +41,10 @@ define i32 @g() {
 ; promoted: no remark.
 ; PASSES: function(staticStatePromotion),verify
 ; ARGS: -panda-transform-remarks
-; EXPECT: store i32 %x.next, ptr @x
 ; EXPECT: %own.promoted = load i32, ptr @own
+; EXPECT: store i32 %x.next, ptr @x
 ; EXPECT-STDERR: acc.c:7:5: remark: static-state-promotion: in function 'f': static 'x' is written in a loop and stays in memory: it is also accessed in function 'g'
-; EXPECT-STDERR-NOT: 'own'
+; EXPECT-STDERR-IMPLICIT-NOT: 'own'
 @x = internal global i32 0, align 4
 @own = internal global i32 0, align 4
 
@@ -94,7 +94,7 @@ define i32 @g() {
 ; PASSES: function(staticStatePromotion),verify
 ; ARGS: -panda-transform-remarks
 ; EXPECT: store i32 %x.next, ptr @x
-; EXPECT-NOT: x.promoted
+; EXPECT-IMPLICIT-NOT: x.promoted
 ; EXPECT-STDERR: remark: static-state-promotion: in function 'f': static 'x' is written in a loop and stays in memory: it is passed to 'touch'
 @x = internal global i32 0, align 4
 
@@ -154,7 +154,7 @@ exit:
 ; PASSES: function(staticStatePromotion),verify
 ; ARGS: -panda-transform-remarks
 ; EXPECT: store i32 %n, ptr @cnt
-; EXPECT-NOT: cnt.promoted
+; EXPECT-IMPLICIT-NOT: cnt.promoted
 ; EXPECT-STDERR: remark: static-state-promotion: in function 'worker': static 'cnt' stays in memory across the loop that writes it, at depth 1: the loop calls 'lock', which is not known to never synchronize with another thread (nosync)
 @cnt = internal global i32 0, align 4
 
@@ -265,7 +265,7 @@ exit:
 ; PASSES: function(staticStatePromotion),verify
 ; ARGS: -panda-transform-remarks
 ; EXPECT: store i32 %n, ptr @cnt
-; EXPECT-NOT: cnt.promoted
+; EXPECT-IMPLICIT-NOT: cnt.promoted
 ; EXPECT-STDERR: remark: static-state-promotion: in function 'worker': static 'cnt' stays in memory across the loop that writes it, at depth 1: the loop accesses a channel ('
 ; EXPECT-STDERR: and the function may run as more than one instance, which may synchronize through the channel: it or a function that calls it has several call sites
 @cnt = internal global i32 0, align 4

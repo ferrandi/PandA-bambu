@@ -8,7 +8,7 @@
 ; alone.
 ; PASSES: staticFieldSplit,verify
 ; EXPECT: @s = internal global %struct.S
-; EXPECT-NOT: @s.f
+; EXPECT-IMPLICIT-NOT: @s.f
 target datalayout = "e-m:e-p:32:32-p270:32:32-p271:32:32-p272:64:64-i128:128-f64:32:64-f80:32-n8:16:32-S128"
 target triple = "i386-pc-linux-gnu"
 
@@ -44,7 +44,7 @@ entry:
 ; alone. The index of s.b in @put is known to be non-negative here, so only the read of @last keeps the global.
 ; PASSES: staticFieldSplit,verify
 ; EXPECT: @s = internal global %struct.S
-; EXPECT-NOT: @s.f
+; EXPECT-IMPLICIT-NOT: @s.f
 target datalayout = "e-m:e-p:32:32-p270:32:32-p271:32:32-p272:64:64-i128:128-f64:32:64-f80:32-n8:16:32-S128"
 target triple = "i386-pc-linux-gnu"
 
@@ -81,7 +81,7 @@ entry:
 ; alone.
 ; PASSES: staticFieldSplit,verify
 ; EXPECT: @s = internal global %struct.S
-; EXPECT-NOT: @s.f
+; EXPECT-IMPLICIT-NOT: @s.f
 target datalayout = "e-m:e-p:32:32-p270:32:32-p271:32:32-p272:64:64-i128:128-f64:32:64-f80:32-n8:16:32-S128"
 target triple = "i386-pc-linux-gnu"
 
@@ -116,7 +116,7 @@ entry:
 ; alone. The index of s.b in @put is known to be non-negative here, so only the read of @last keeps the global.
 ; PASSES: staticFieldSplit,verify
 ; EXPECT: @s = internal global %struct.S
-; EXPECT-NOT: @s.f
+; EXPECT-IMPLICIT-NOT: @s.f
 target datalayout = "e-m:e-p:32:32-p270:32:32-p271:32:32-p272:64:64-i128:128-f64:32:64-f80:32-n8:16:32-S128"
 target triple = "i386-pc-linux-gnu"
 
@@ -157,8 +157,8 @@ entry:
 ; EXPECT: @external = global %struct.pair zeroinitializer
 ; EXPECT: @single = internal global [4 x %struct.one] zeroinitializer
 ; EXPECT: @bytes = internal global %struct.bytes zeroinitializer
-; EXPECT-NOT: .f0
-; EXPECT-NOT: .f1
+; EXPECT-IMPLICIT-NOT: .f0
+; EXPECT-IMPLICIT-NOT: .f1
 target datalayout = "e-m:e-p:32:32-p270:32:32-p271:32:32-p272:64:64-i128:128-f64:32:64-f80:32-n8:16:32-S128"
 target triple = "i386-pc-linux-gnu"
 
@@ -204,7 +204,7 @@ entry:
 ; the read is s.b[-1], that is s.a[3]. The index must be known not to be negative at the width the GEP uses it.
 ; PASSES: staticFieldSplit,verify
 ; EXPECT: @s = internal global %struct.S
-; EXPECT-NOT: @s.f
+; EXPECT-IMPLICIT-NOT: @s.f
 target datalayout = "e-m:e-p:32:32-p270:32:32-p271:32:32-p272:64:64-i128:128-f64:32:64-f80:32-n8:16:32-S128"
 target triple = "i386-pc-linux-gnu"
 
@@ -229,7 +229,7 @@ entry:
 ; union is left alone.
 ; PASSES: staticFieldSplit,verify
 ; EXPECT: @u = internal global %union.U
-; EXPECT-NOT: @u.f
+; EXPECT-IMPLICIT-NOT: @u.f
 target datalayout = "e-m:e-p:32:32-p270:32:32-p271:32:32-p272:64:64-i128:128-f64:32:64-f80:32-n8:16:32-S128"
 target triple = "i386-pc-linux-gnu"
 
@@ -255,7 +255,7 @@ entry:
 ; gives to an initialized union, is left alone.
 ; PASSES: staticFieldSplit,verify
 ; EXPECT: @u2 = internal global { { [2 x i32], i32 } }
-; EXPECT-NOT: @u2.f
+; EXPECT-IMPLICIT-NOT: @u2.f
 target datalayout = "e-m:e-p:32:32-p270:32:32-p271:32:32-p272:64:64-i128:128-f64:32:64-f80:32-n8:16:32-S128"
 target triple = "i386-pc-linux-gnu"
 
