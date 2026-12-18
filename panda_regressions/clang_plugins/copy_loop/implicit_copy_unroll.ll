@@ -4,7 +4,7 @@
 ; PASSES: implicitCopyLoopMark,cgscc(inline),function(copyLoopForwarding),verify
 ; EXPECT: !"bambu.loop.implicit_copy"
 ; EXPECT: !"llvm.loop.unroll.full"
-; EXPECT-NOT: llvm.loop.unroll.disable
+; EXPECT-IMPLICIT-NOT: llvm.loop.unroll.disable
 %struct.pack = type { [4 x i16] }
 
 declare zeroext i1 @_ZN10ac_channelI4packE21_write_bambu_internalIS0_EEbT_(ptr, ptr)

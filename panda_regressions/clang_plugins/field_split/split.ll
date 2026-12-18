@@ -253,8 +253,8 @@ entry:
 }
 
 ; CASE: split_records_soa_wrapv
-; split_records_soa.ll with the GEPs of variable indices not inbounds, as clang emits them with -fwrapv, which bambu
-; passes: the same struct of arrays.
+; split_records_soa.ll with the GEPs of variable indices not inbounds, as clang emits them with -fwrapv, which
+; bambu passes: the same struct of arrays.
 ; PASSES: staticFieldSplit,verify
 ; EXPECT: @parts.f0 = internal global [2 x float] [float 1.000000e+00, float 2.000000e+00], align 4
 ; EXPECT: @parts.f1 = internal global [2 x float] [float 5.000000e-01, float 2.500000e-01], align 4

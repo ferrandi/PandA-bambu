@@ -9,7 +9,8 @@
 # typed pointers with LLVM 16 as bambu does.
 #
 # <name>.xml, when it exists, is copied to WORK/architecture.xml before the run (for each case of a file of several
-# cases). Directives, as comments in <name>.ll:
+# cases). Directives, as comment lines in <name>.ll that start with "; " (a misspelled one, or one commented out with
+# ";;", is an error):
 #   ; PASSES: <opt pipeline>   default: dfConstArg,verify
 #   ; ARGS: <extra opt arguments>
 #   ; EXPECT: <text>          the output IR contains <text>, after the previous EXPECT
@@ -192,10 +193,12 @@ set(_expect_error FALSE)
 set(_expect_count 0)
 while(NOT _content STREQUAL "")
    _next_line(_content _line)
-   if(NOT _line MATCHES "; ([A-Z-]+): (.*)$")
-      # A misspelled EXPECT would be a comment, and its check would never run.
-      if(_line MATCHES "^[ \t]*;[; \t]*(EXPECT|[Ee][Xx][Pp][Ee][Cc][Tt]([-_ ][A-Za-z_-]*)?[ \t]*:)")
-         message(FATAL_ERROR "${CASE}: malformed directive, '; EXPECT...: <text>' is expected: ${_line}")
+   if(NOT _line MATCHES "^[ \t]*; ([A-Z-]+): (.*)$")
+      # A misspelled or commented out directive would be a comment, and its check would never run.
+      string(TOUPPER "${_line}" _upper)
+      if(_line MATCHES "^[ \t]*;[; \t]*(EXPECT|PASSES|ARGS|CASE)"
+         OR _upper MATCHES "^[ \t]*;[; \t]*(EXPECT|PASSES|ARGS|CASE)([-_ ][A-Z_-]*)?[ \t]*:")
+         message(FATAL_ERROR "${CASE}: malformed directive, '; <DIRECTIVE>: <text>' is expected: ${_line}")
       endif()
       continue()
    endif()
@@ -211,6 +214,9 @@ while(NOT _content STREQUAL "")
       string(STRIP "${_value}" _value)
       if(_value STREQUAL "")
          message(FATAL_ERROR "${CASE}: ${_key} without a text")
+      endif()
+      if(_key MATCHES "BLOCK$" AND NOT _value MATCHES " ")
+         message(FATAL_ERROR "${CASE}: ${_key} without a text, '<label> <text>' is expected")
       endif()
       if(_key STREQUAL "EXPECT-ERROR")
          set(_expect_error TRUE)

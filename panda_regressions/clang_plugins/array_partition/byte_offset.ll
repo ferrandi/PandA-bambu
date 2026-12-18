@@ -502,7 +502,7 @@ entry:
 ; m[2][j] on a global partitioned in the second dimension: the row of the constant byte offset is given back, and the
 ; GEP of the row chained on it is folded into g, 0, 2, j.
 ; PASSES: customSROA
-; EXPECT-NOT: getelementptr inbounds (i8, ptr @g
+; EXPECT-IMPLICIT-NOT: getelementptr inbounds (i8, ptr @g
 ; EXPECT: [4 x [1 x i32]], ptr @g_0, i32 0, i32 2, i32 0), align 4
 target datalayout = "e-m:e-p:32:32-p270:32:32-p271:32:32-p272:64:64-i128:128-f64:32:64-f80:32-n8:16:32-S128"
 target triple = "i386-pc-linux-gnu"

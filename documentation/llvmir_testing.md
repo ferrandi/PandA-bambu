@@ -91,12 +91,15 @@ build.
 - **Architecture file.** When `<file>.xml` exists next to `<file>.ll`, each case
   gets a copy of it as `architecture.xml`, which the pass can read and change.
 - **Top function.** The plugin is told that the top function is `top`.
-- **Comments.** A comment of the form `; WORD: text`, with `WORD` in capitals
-  and hyphens, is read as a directive, and an unknown one is an error. Do not
+- **Comments.** A comment line of the form `; WORD: text`, with `WORD` in
+  capitals and hyphens, is read as a directive, and an unknown one is an error. Do not
   write `; NOTE: ...`.
-- **Spelling.** A directive needs one space after the `;` and one after the `:`. A
-  comment that looks like a malformed `EXPECT` (`; EXPECT_NOT: x`, `; EXPECT:x`,
-  `;EXPECT: x`, `; expect: x`, `; EXPECT x`) is an error.
+- **Spelling.** A directive starts its line (spaces before it are allowed), and
+  needs one space after the `;` and one after the `:`. A comment that looks like a
+  malformed `EXPECT`, `PASSES`, `ARGS` or `CASE` (`; EXPECT_NOT: x`, `; EXPECT:x`,
+  `;EXPECT: x`, `; expect: x`, `; EXPECT x`, `; Passes: x`, `; ARGS : x`) is an
+  error, and so is a directive commented out with `;;`: delete a check instead.
+  A directive after an instruction (`ret void ; EXPECT: x`) is a plain comment.
 
 ### What is always checked
 
@@ -163,9 +166,12 @@ while a wrong promotion would add its load before it, in the entry block:
 
 ```llvm
 ; EXPECT: store i32 %x.next, ptr @x
-; EXPECT-NOT: x.promoted              <- looks only after the store: misses it
-; EXPECT-IMPLICIT-NOT: x.promoted     <- looks everywhere: finds it
+; EXPECT-NOT: x.promoted
+; EXPECT-IMPLICIT-NOT: x.promoted
 ```
+
+The `EXPECT-NOT` looks only after the store and misses the load; the
+`EXPECT-IMPLICIT-NOT` looks at the whole output and finds it.
 
 After writing an absence check, break the case on purpose (for example, remove
 what blocks the transformation) and see that the test fails.
