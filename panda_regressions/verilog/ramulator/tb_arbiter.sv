@@ -31,7 +31,7 @@ wire [1:0] sibling_bus_oe, sibling_response_bp;
 wire [3:0] sibling_ready, sibling_tag;
 wire [255:0] sibling_data;
 wire [5:0] memory_tag;
-wire [1:0] local_ready, local_bp, bus_oe, bus_we;
+wire [1:0] local_ready, bus_oe, bus_we;
 reg inject = 0;
 reg [11:0] injected_tag = 0;
 reg [1:0] injected_we = 0;
@@ -46,60 +46,58 @@ tb_arbiter_fork #(.OWNER_ID(1)) first_fork(
  .clock(clock), .reset(reset), .oe(oe & ~sibling_oe), .we(injected_we), .request_tag(request_tag),
  .bus_oe(bus_oe), .bus_we(bus_we), .bus_request_tag(bus_request_tag),
  .response_tag(response_tag), .response_ready(response_ready), .memory_data(memory_data),
- .memory_tag(memory_tag), .local_ready(local_ready), .local_bp(local_bp), .response_bp(response_bp),
+ .memory_tag(memory_tag), .local_ready(local_ready), .response_bp(response_bp),
  .ready(ready), .tag(tag), .data(data));
 tb_arbiter_fork #(.OWNER_ID(2)) sibling_fork(
  .clock(clock), .reset(reset), .oe(oe & sibling_oe), .we(2'b00), .request_tag(request_tag),
  .bus_oe(sibling_bus_oe), .bus_we(), .bus_request_tag(sibling_request_tag),
  .response_tag(response_tag), .response_ready(response_ready), .memory_data(memory_data),
- .memory_tag(), .local_ready(), .local_bp(), .response_bp(sibling_response_bp),
+ .memory_tag(), .local_ready(), .response_bp(sibling_response_bp),
  .ready(sibling_ready), .tag(sibling_tag), .data(sibling_data));
 
 // Two masters share a one-bit owner field. Echo the OR-merged request tags
-// to both adapters, with the fork asking to stall both response channels.
+// to both adapters and check that each sees only its own response.
 reg [1:0] fork_oe = 2'b01;
 reg [1:0] pair_ready = 2'b11;
 wire [7:0] fork_tag, controller_tag;
 wire [7:0] pair_tag = fork_tag | controller_tag;
 wire [5:0] returned_tag;
-wire [1:0] fork_ready, controller_ready, fork_bp, controller_bp;
+wire [1:0] fork_ready, controller_ready;
 memory_bus_tag_adapter #(.OWNER_BITS(1), .OWNER_ID(1),
  .PORTSIZE_Mout_oe_ram(2), .PORTSIZE_Mout_we_ram(2), .PORTSIZE_Mout_tag(2),
- .PORTSIZE_M_tag(2), .PORTSIZE_M_DataRdy(2), .PORTSIZE_M_back_pressure(2),
+ .PORTSIZE_M_tag(2), .PORTSIZE_M_DataRdy(2),
  .PORTSIZE_local_Mout_oe_ram(2), .PORTSIZE_local_Mout_we_ram(2), .PORTSIZE_local_Mout_tag(2),
- .PORTSIZE_local_M_tag(2), .PORTSIZE_local_M_DataRdy(2), .PORTSIZE_local_M_back_pressure(2),
+ .PORTSIZE_local_M_tag(2), .PORTSIZE_local_M_DataRdy(2),
  .BITSIZE_local_Mout_tag(3), .BITSIZE_local_M_tag(3), .BITSIZE_Mout_tag(4), .BITSIZE_M_tag(4)) unpadded_fork(
  .local_Mout_oe_ram(fork_oe), .local_Mout_we_ram(2'b00), .local_Mout_tag({3'b110,3'b101}),
  .Mout_oe_ram(), .Mout_we_ram(), .Mout_tag(fork_tag),
- .M_tag(pair_tag), .M_DataRdy(pair_ready), .local_M_DataRdy(fork_ready), .local_M_tag(returned_tag),
- .local_M_back_pressure(2'b11), .M_back_pressure(fork_bp));
+ .M_tag(pair_tag), .M_DataRdy(pair_ready), .local_M_DataRdy(fork_ready), .local_M_tag(returned_tag));
 memory_bus_tag_adapter #(.OWNER_BITS(1), .OWNER_ID(0),
  .PORTSIZE_Mout_oe_ram(2), .PORTSIZE_Mout_we_ram(2), .PORTSIZE_Mout_tag(2),
- .PORTSIZE_M_tag(2), .PORTSIZE_M_DataRdy(2), .PORTSIZE_M_back_pressure(2),
+ .PORTSIZE_M_tag(2), .PORTSIZE_M_DataRdy(2),
  .PORTSIZE_local_Mout_oe_ram(2), .PORTSIZE_local_Mout_we_ram(2), .PORTSIZE_local_Mout_tag(2),
- .PORTSIZE_local_M_tag(2), .PORTSIZE_local_M_DataRdy(2), .PORTSIZE_local_M_back_pressure(2),
+ .PORTSIZE_local_M_tag(2), .PORTSIZE_local_M_DataRdy(2),
  .BITSIZE_local_Mout_tag(1), .BITSIZE_local_M_tag(1), .BITSIZE_Mout_tag(4), .BITSIZE_M_tag(4)) controller(
  .local_Mout_oe_ram(~fork_oe), .local_Mout_we_ram(2'b00), .local_Mout_tag(2'b00),
  .Mout_oe_ram(), .Mout_we_ram(), .Mout_tag(controller_tag),
- .M_tag(pair_tag), .M_DataRdy(pair_ready), .local_M_DataRdy(controller_ready), .local_M_tag(),
- .local_M_back_pressure(2'b00), .M_back_pressure(controller_bp));
+ .M_tag(pair_tag), .M_DataRdy(pair_ready), .local_M_DataRdy(controller_ready), .local_M_tag());
 initial
 begin : check_two_masters
  #1;
  if(controller_tag !== 0 || pair_tag !== 8'b0000_1101 || returned_tag[2:0] !== 3'b101)
    $fatal(1,"Incorrect unpadded tag on channel 0");
- if(fork_ready !== 2'b01 || controller_ready !== 2'b10 || fork_bp !== 2'b01 || controller_bp !== 0)
-   $fatal(1,"Controller response stalled on channel 1");
+ if(fork_ready !== 2'b01 || controller_ready !== 2'b10)
+   $fatal(1,"Incorrect response routing for fork on channel 0");
  fork_oe=2'b10;
  #1;
  if(controller_tag !== 0 || pair_tag !== 8'b1110_0000 || returned_tag[5:3] !== 3'b110)
    $fatal(1,"Incorrect unpadded tag on channel 1");
- if(fork_ready !== 2'b10 || controller_ready !== 2'b01 || fork_bp !== 2'b10 || controller_bp !== 0)
-   $fatal(1,"Controller response stalled on channel 0");
+ if(fork_ready !== 2'b10 || controller_ready !== 2'b01)
+   $fatal(1,"Incorrect response routing for fork on channel 1");
  pair_ready=0;
  #1;
- if(fork_ready !== 0 || controller_ready !== 0 || fork_bp !== 0 || controller_bp !== 0)
-   $fatal(1,"Stale owner triggered ready or backpressure");
+ if(fork_ready !== 0 || controller_ready !== 0)
+   $fatal(1,"Stale owner triggered ready");
 end
 
 reg pending [0:7];
@@ -144,7 +142,7 @@ begin : check
   if(sibling_round && memory_ready[1])
   begin
    if(bus_response_tag !== {6'b10_0111,6'b01_0110} || local_ready !== 2'b01 ||
-      ready !== 4'b1000 || local_bp !== 0 || response_bp !== 0)
+      ready !== 4'b1000 || response_bp !== 0)
      $fatal(1,"Sibling response interfered with local completion");
    if(!pending[7] || sibling_ready !== 4'b1000 || sibling_tag[3] !== 1 || sibling_data[255:192] !== expected[7])
      $fatal(1,"Invalid sibling completion");
@@ -187,18 +185,18 @@ begin : run
  injected_we=2'b10;
  #1;
  if(bus_request_tag !== {6'b01_0000,6'b00_0000} || bus_we !== 2'b10) $fatal(1,"Write/idle tag");
- if(ready !== 0 || local_bp !== 0 || response_bp !== 0 || sibling_ready !== 0 || sibling_response_bp !== 0)
+ if(ready !== 0 || response_bp !== 0 || sibling_ready !== 0 || sibling_response_bp !== 0)
    $fatal(1,"Controller response leaked into fork");
  @(negedge clock);
  injected_we=0;
  injected_tag={6'b10_0110,6'b01_0110};
  #1;
- if(local_ready !== 2'b01 || ready !== 4'b1000 || local_bp !== 0) $fatal(1,"Sibling response collision");
+ if(local_ready !== 2'b01 || ready !== 4'b1000 || response_bp !== 0) $fatal(1,"Sibling response collision");
  if(sibling_ready !== 4'b1000 || sibling_tag[3] !== 0 || sibling_response_bp !== 0)
    $fatal(1,"Sibling lost its context on channel 1");
  injected_tag={6'b01_0111,6'b10_0111};
  #1;
- if(local_ready !== 2'b10 || ready !== 4'b1000 || tag[3] !== 1 || local_bp !== 0) $fatal(1,"Lost context");
+ if(local_ready !== 2'b10 || ready !== 4'b1000 || tag[3] !== 1 || response_bp !== 0) $fatal(1,"Lost context");
  // The same local tag must complete independently at both forks on either channel.
  if(sibling_ready !== 4'b1000 || sibling_tag[3] !== 1 || sibling_response_bp !== 0)
    $fatal(1,"Sibling lost its context on channel 0");
@@ -255,21 +253,20 @@ module tb_arbiter_fork #(parameter OWNER_ID = 1)(
  input wire [1:0] response_ready,
  input wire [127:0] memory_data,
  output wire [5:0] memory_tag,
- output wire [1:0] local_ready, local_bp, response_bp,
+ output wire [1:0] local_ready, response_bp,
  output wire [3:0] ready, tag,
  output wire [255:0] data);
 memory_bus_tag_adapter #(.OWNER_BITS(2), .OWNER_ID(OWNER_ID),
  .PORTSIZE_Mout_oe_ram(2), .PORTSIZE_Mout_we_ram(2), .PORTSIZE_Mout_tag(2),
- .PORTSIZE_M_tag(2), .PORTSIZE_M_DataRdy(2), .PORTSIZE_M_back_pressure(2),
+ .PORTSIZE_M_tag(2), .PORTSIZE_M_DataRdy(2),
  .PORTSIZE_local_Mout_oe_ram(2), .PORTSIZE_local_Mout_we_ram(2), .PORTSIZE_local_Mout_tag(2),
- .PORTSIZE_local_M_tag(2), .PORTSIZE_local_M_DataRdy(2), .PORTSIZE_local_M_back_pressure(2),
+ .PORTSIZE_local_M_tag(2), .PORTSIZE_local_M_DataRdy(2),
  .BITSIZE_local_Mout_tag(3), .BITSIZE_local_M_tag(3), .BITSIZE_Mout_tag(6), .BITSIZE_M_tag(6)) adapter(
  .local_Mout_oe_ram(oe), .local_Mout_we_ram(we), .local_Mout_tag(request_tag),
  .Mout_oe_ram(bus_oe), .Mout_we_ram(bus_we), .Mout_tag(bus_request_tag),
  .M_tag(response_tag),
  .M_DataRdy(response_ready),
- .local_M_DataRdy(local_ready), .local_M_tag(memory_tag),
- .local_M_back_pressure(local_bp), .M_back_pressure(response_bp));
+ .local_M_DataRdy(local_ready), .local_M_tag(memory_tag));
 
 Arbiter_connection_interface #(.ARBITER_TYPE(1),
     .INNER_TAG(1),
@@ -321,5 +318,5 @@ Arbiter_connection_interface #(.ARBITER_TYPE(1),
  .Mout_oe_ram(4'b0),.Mout_we_ram(4'b0),.Mout_addr_ram(256'b0),.Mout_Wdata_ram(256'b0),
  .Mout_data_ram_size(28'b0),.Mout_tag(4'b0),.Mout_back_pressure_out(2'b0),
  .M_DataRdy(local_ready),.M_tag(memory_tag),.M_Rdata_ram(memory_data),
- .M_back_pressure(local_bp), .M_DataRdy_out(ready),.M_tag_out(tag),.M_Rdata_ram_out(data));
+ .M_back_pressure(response_bp), .M_DataRdy_out(ready),.M_tag_out(tag),.M_Rdata_ram_out(data));
 endmodule

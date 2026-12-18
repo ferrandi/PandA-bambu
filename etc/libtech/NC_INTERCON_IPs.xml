@@ -2273,9 +2273,6 @@ endgenerate"/>
           <port_vector_o id="M_DataRdy" dir="IN" is_memory="1">
             <structural_type_descriptor type="BOOL" size="1"/>
           </port_vector_o>
-          <port_vector_o id="M_back_pressure" dir="OUT" is_memory="1">
-            <structural_type_descriptor type="BOOL" size="1"/>
-          </port_vector_o>
           <port_vector_o id="local_Mout_oe_ram" dir="IN">
             <structural_type_descriptor type="BOOL" size="1"/>
           </port_vector_o>
@@ -2291,10 +2288,7 @@ endgenerate"/>
           <port_vector_o id="local_M_DataRdy" dir="OUT">
             <structural_type_descriptor type="BOOL" size="1"/>
           </port_vector_o>
-          <port_vector_o id="local_M_back_pressure" dir="IN">
-            <structural_type_descriptor type="BOOL" size="1"/>
-          </port_vector_o>
-          <NP_functionality LIBRARY="memory_bus_tag_adapter OWNER_BITS OWNER_ID Mout_oe_ram Mout_we_ram Mout_tag M_tag M_DataRdy M_back_pressure local_Mout_oe_ram local_Mout_we_ram local_Mout_tag local_M_tag local_M_DataRdy local_M_back_pressure" VERILOG_PROVIDED="
+          <NP_functionality LIBRARY="memory_bus_tag_adapter OWNER_BITS OWNER_ID Mout_oe_ram Mout_we_ram Mout_tag M_tag M_DataRdy local_Mout_oe_ram local_Mout_we_ram local_Mout_tag local_M_tag local_M_DataRdy" VERILOG_PROVIDED="
 localparam PAYLOAD_BITS = BITSIZE_Mout_tag - OWNER_BITS;
 localparam [OWNER_BITS-1:0] OWNER = OWNER_ID[OWNER_BITS-1:0];
 assign Mout_oe_ram = local_Mout_oe_ram;
@@ -2319,7 +2313,6 @@ generate
     assign local_M_DataRdy[c] = M_DataRdy[c] &amp;&amp; owned;
     assign local_M_tag[c*BITSIZE_local_M_tag +: BITSIZE_local_M_tag] =
         M_tag[c*BITSIZE_M_tag +: BITSIZE_local_M_tag];
-    assign M_back_pressure[c] = local_M_DataRdy[c] &amp;&amp; local_M_back_pressure[c];
   end
 endgenerate"/>
         </module_o>

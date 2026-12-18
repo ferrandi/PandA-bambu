@@ -2717,6 +2717,7 @@ namespace
          if(const auto tag = mod->find_member(MOUT_TAG_PORT_NAME, port_vector_o_K, mod))
          {
             payload_bits = std::max(payload_bits, STD_GET_SIZE(tag->get_typeRef()));
+            // Backpressure identifies a shared arbiter and goes straight to the bus merger.
             shared_arbiter |= mod->find_member(M_BACK_PRESSURE_PORT_NAME, port_vector_o_K, mod) != nullptr;
          }
       }
@@ -2736,9 +2737,8 @@ namespace
       const auto tech = HLS->HLS_D->get_technology_manager();
       const std::string cell = "memory_bus_tag_adapter";
       const auto library = tech->get_library(cell);
-      static const std::array<std::string, 6> port_names = {
-          MOUT_OE_PORT_NAME, MOUT_WE_PORT_NAME, MOUT_TAG_PORT_NAME, M_TAG_PORT_NAME, M_DATA_RDY_PORT_NAME,
-          M_BACK_PRESSURE_PORT_NAME};
+      static const std::array<std::string, 5> port_names = {
+          MOUT_OE_PORT_NAME, MOUT_WE_PORT_NAME, MOUT_TAG_PORT_NAME, M_TAG_PORT_NAME, M_DATA_RDY_PORT_NAME};
       for(unsigned int id = 0; id < masters.size(); ++id)
       {
          const auto& master = masters[id];
@@ -2762,8 +2762,8 @@ namespace
             }
             if(!port)
             {
-               // Ordinary memory controllers have neither a local tag nor response backpressure.
-               THROW_ASSERT(name == MOUT_TAG_PORT_NAME || name == M_TAG_PORT_NAME || name == M_BACK_PRESSURE_PORT_NAME,
+               // Ordinary memory controllers have no local tag.
+               THROW_ASSERT(name == MOUT_TAG_PORT_NAME || name == M_TAG_PORT_NAME,
                             "Missing memory port " + name + " on " + master->get_path());
                if(GetPointerS<port_o>(local)->get_port_direction() == port_o::IN)
                {
