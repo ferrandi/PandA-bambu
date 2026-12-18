@@ -42,4 +42,6 @@ csroa_global_select.cpp --benchmark-name=csroa_global_select --top-fname=top --g
 csroa_global_row_table.cpp --benchmark-name=csroa_global_row_table --top-fname=top --generate-tb=BENCHMARKS_ROOT/csroa_global_row_table_tb.cpp
 csroa_struct_elements.cpp --benchmark-name=csroa_struct_elements --top-fname=top --generate-tb=BENCHMARKS_ROOT/csroa_struct_elements_tb.cpp
 csroa_argument_phi_select.cpp --benchmark-name=csroa_argument_phi_select --top-fname=top --generate-tb=BENCHMARKS_ROOT/csroa_argument_phi_select_tb.cpp
+BENCHMARK_ENV=MANTIS_EXPECT_LOOP_II=2 ../bambu_specific_test5/loop_pipeline_binding.cpp --generate-tb=BENCHMARKS_ROOT/../bambu_specific_test5/tb_loop_pipeline_binding.cpp --top-fname=lp_perfect_nest --benchmark-name=loop_pipeline_perfect_nest_merged
+BENCHMARK_ENV=MANTIS_EXPECT_FAILURE=1,MANTIS_EXPECT_FAILURE_REGEX=not.possible:.the.nested.loop..BB[0-9]*..has.the.same.request ../bambu_specific_test5/loop_pipeline_binding.cpp --generate-tb=BENCHMARKS_ROOT/../bambu_specific_test5/tb_loop_pipeline_binding.cpp --top-fname=lp_split_counter --benchmark-name=loop_pipeline_split_by_compiler_expected_failure
 ptr_res_switch_sibling.cpp --benchmark-name=ptr_res_switch_sibling --top-fname=top --generate-tb=BENCHMARKS_ROOT/ptr_res_switch_sibling_tb.cpp
