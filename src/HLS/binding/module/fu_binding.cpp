@@ -2739,6 +2739,34 @@ namespace
             master_port->set_is_memory(false);
             fu_binding::add_smart_connection(port, local, unique_id++, circuit, SM);
          }
+         if(id == 0U)
+         {
+            // Set the bus tag width before the merge, independently of module order.
+            for(const auto* name : {MOUT_TAG_PORT_NAME, M_TAG_PORT_NAME})
+            {
+               const auto bus = adapter->find_member(name, port_vector_o_K, adapter);
+               auto tag = circuit->find_member(name, port_vector_o_K, circuit);
+               if(!tag)
+               {
+                  fu_binding::add_smart_port(tag, bus, channels, name, GetPointerS<port_o>(bus)->get_port_direction(),
+                                             circuit, SM);
+               }
+               else if(tag->get_kind() != port_vector_o_K)
+               {
+                  THROW_ERROR("Expected a multichannel tag port at " + tag->get_path());
+               }
+               else if(STD_GET_SIZE(tag->get_typeRef()) < bus_bits)
+               {
+                  // The old descriptor may also belong to a master with a narrower local tag.
+                  tag->set_type(bus->get_typeRef());
+                  const auto ports = GetPointerS<port_o>(tag);
+                  for(unsigned int c = 0; c < ports->get_ports_size(); ++c)
+                  {
+                     ports->get_port(c)->set_type(bus->get_typeRef());
+                  }
+               }
+            }
+         }
          modules.push_back(adapter);
       }
    }
