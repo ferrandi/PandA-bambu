@@ -24,12 +24,32 @@ int sum(const int in[32], int a, int n)
 ```c
 #pragma HLS pipeline          /* smallest II Bambu can find */
 #pragma HLS pipeline II=N     /* exactly II=N, with N > 0 */
+#pragma HLS pipeline II=expr  /* exactly the value of an integer constant expression */
 ```
 
 - `HLS`, `hls` and `bambu` are accepted as prefix; `II` is case-insensitive
   and spaces around `=` are allowed (`ii = 3`). `II=0` is the same as the bare
   pragma. Any other token, `style`, `off` and a second `II` included, is
   rejected with `Unexpected token` in the loop form.
+- The value of `II` is either a decimal number or an integer constant
+  expression, such as `II=2*K` or `II=CONFIG_T::reuse_factor`; macros are
+  expanded. In a function template the expression may depend on the template
+  parameters: it is evaluated in each instantiation, so each instantiation gets
+  its own II. The same holds for the function form, where the value must be at
+  least 1.
+
+  ```c++
+  template <class data_T, class res_T, class CONFIG_T>
+  void product(const data_T data[CONFIG_T::n], res_T res[CONFIG_T::n])
+  {
+     for(int i = 0; i < CONFIG_T::n; ++i)
+     {
+  #pragma HLS PIPELINE II=CONFIG_T::reuse_factor
+        res[i] = data[i] * CONFIG_T::weight;
+     }
+  }
+  ```
+
 - The pragma applies to the *innermost* loop whose body contains it; to
   pipeline the inner loop of a nest, put it in the inner loop's body. With
   clang 16 and later, when that loop is alone in the body of an outer loop
@@ -79,7 +99,10 @@ file and line of the pragma.
 |---|---|---|
 | `#pragma HLS pipeline must be at function scope or directly inside a loop body` | the pragma is in the body of an `if`/`else`/`switch` (braced or not, inside a loop or not), in a plain `{ }` block, in a lambda, or in a loop of a member function defined inside its class (see Limitations) | move it directly into the loop body, or to the function body for function pipelining |
 | `Multiple #pragma HLS pipeline for the same loop` | two `pipeline` pragmas in the body of the same loop | keep one |
-| `Loop pipelining initiation interval must be a decimal integer` | `II=` followed by a non-decimal number (e.g. `2.5`, `0x2`, `2u`) | write II in decimal |
+| `Loop pipelining initiation interval must be a decimal integer` | `II=` followed by a single non-decimal number (e.g. `2.5`, `0x2`, `2u`) | write II in decimal |
+| `#pragma HLS pipeline: the II expression is not valid` | function form: clang could not parse the II expression, and reported why just before (e.g. `use of undeclared identifier`) | fix the expression |
+| `#pragma HLS pipeline: II must be an integer constant expression [in 'f<…>']` | the II expression is not an integer, or its value is not known at compile time (e.g. a function parameter); in a template the instantiation is named | use a constant, a `constexpr` or a template parameter |
+| `#pragma HLS pipeline: II = V [in 'f<…>'] is out of range [0,4294967295]` | the II expression of a loop pragma is negative or too large (`[1,4294967295]` for the function form, where 0 is an error too) | fix the expression or the template arguments |
 | `Loop pipelining … requested by the user for loop (BBx) not possible: the loop contains nested loops that could not be fully unrolled (variable trip count or unroll pragma of their own)` | a loop nested in the pipelined loop has a trip count that is not a compile-time constant, or an unroll pragma of its own (e.g. `#pragma clang loop unroll(disable)`) | make the trip count constant, remove the unroll pragma, or put the pragma in the innermost loop |
 | `… not possible: the nested loop (BBy) has the same request. Either the compiler turned the loop into a loop nest …; or the same pragma is in a nested loop that could not be fully unrolled …` | a loop nested in the pipelined loop carries the same request. Either the source loop has no nested loop, but an iteration can end on more than one path (for example a counter updated in both branches of an `if`), so the compiler split the loop into a nest and the request went to both loops; or the same pragma is also in a nested loop whose trip count is not a compile-time constant. The IR cannot tell the two apart | for a split loop, update the counters so that every iteration ends on the same path, for example with `?:` instead of `if`/`else`; otherwise as in the row above |
 | `… not possible: the loop is irreducible` | the loop has more than one entry (e.g. a `goto` into its body) | restructure it as a loop with a single entry |
@@ -256,6 +279,30 @@ The design decisions of the front-end stage:
     exits the loop.
   - A closing `}` after the next statement cannot be injected, so the
     statement cannot be wrapped in braces.
+- **II expressions.** The value of an expression that depends on template
+  parameters is known only in an instantiation, long after the pragma is read,
+  so the expression is not evaluated in the pragma handler: its tokens are
+  injected as an unevaluated operand of the annotation,
+  `__builtin_annotation(0 * sizeof(((void)(expr), 0)), "pipeline;II=expression")`.
+  Clang parses the expression in its scope and instantiates it with the
+  function; `sizeof` and the `void` cast keep it from generating code and
+  accept any type, so that the plugin reports a value that is not an integer
+  itself. When the AST consumer receives a function that is not a template
+  pattern (each instantiation is handed over separately), it evaluates the
+  expression and replaces the annotation string with `pipeline;II=` followed by
+  the value on 10 digits: the string keeps the length and the type of the
+  literal, and the LLVM plugin reads it as any other II. The value of the call
+  is still 0. A dependent expression makes the call dependent too, so each
+  instantiation has its own call to rewrite. The function form goes through
+  the generic attribute parsing, which takes one token per value: the pragma
+  handler replaces the expression with a placeholder and injects
+  `(void)sizeof(__builtin_annotation(…, "function pipeline;II=expression"));`
+  at the position of the pragma, where `operator()` finds it, by the location
+  of the `II` token, and evaluates it for each instantiation. An expression
+  ends at the end of the line or at the next attribute (`style=`, `off`, `II=`),
+  which the handler recognises after an operand and outside parentheses. A
+  function-form pragma with an II expression is rejected at file scope, where
+  no statement can be injected.
 - **Folding the expansion.** `__builtin_annotation` becomes `llvm.annotation`,
   which returns its first operand. The LLVM plugin replaces the call with that
   operand (0) before erasing it, so the injected branch folds and the loop body
@@ -280,3 +327,4 @@ groups one aspect, and each case is selected with `-DLP_<variant>`:
 | `loop_pipeline_position.cpp` | function vs loop pragma, rejected positions | `tb_loop_pipeline_sum.cpp` |
 | `loop_pipeline_binding.cpp` | innermost loop, two loops, outer loop with nested loops unrolled or not, the same request on an outer and a nested loop, perfect nest merged into one loop, loop split into a nest by the compiler, duplicate pragmas | `tb_loop_pipeline_binding.cpp` |
 | `loop_pipeline_scheduling.cpp` | scheduler errors, the useless-request and LP-BB-list warnings | `tb_loop_pipeline_sum.cpp`, inline values for `lp_short` |
+| `loop_pipeline_ii_expression.cpp` | II as an integer constant expression, loop and function forms, in a function template and in a plain function, negative and non-constant values | `tb_loop_pipeline_sum.cpp` |

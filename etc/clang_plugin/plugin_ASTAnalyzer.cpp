@@ -57,15 +57,15 @@
 
 #include <pugixml.hpp>
 
-#include "bounded_decimal.hpp"
 #include "axi_interface_profile.hpp"
+#include "bounded_decimal.hpp"
 
 #include <algorithm>
 #include <cctype>
 #include <cstdint>
 #include <fstream>
-#include <list>
 #include <limits>
+#include <list>
 #include <map>
 #include <memory>
 #include <regex>
@@ -483,10 +483,10 @@ class HLSPragmaHandler : public PragmaHandler
                auto& attr_val = p.attrs[key_loc_t(PP.getSpelling(Tok), Tok.getLocation())];
                attr_val = "";
                const auto attr_id = to_lower(PP.getSpelling(Tok));
-               const auto is_axi_profile_attr = attr_id == "num_read_outstanding" || attr_id == "num_write_outstanding" ||
-                                                attr_id == "read_fifo_depth" ||
-                                                attr_id == "write_burst_outstanding" ||
-                                                attr_id == "write_fifo_depth" || attr_id == "latency";
+               const auto is_axi_profile_attr = attr_id == "num_read_outstanding" ||
+                                                attr_id == "num_write_outstanding" || attr_id == "read_fifo_depth" ||
+                                                attr_id == "write_burst_outstanding" || attr_id == "write_fifo_depth" ||
+                                                attr_id == "latency";
                const auto attr_loc = Tok.getLocation();
 
                PP.Lex(Tok);
@@ -876,24 +876,184 @@ static void RequestFullUnroll(ASTContext& ctx, Stmt*& slot, const FunctionDecl* 
                                  attrs, S);
 }
 
+/// Annotation string of the loop form of #pragma HLS pipeline II=<expression>: the expression is evaluated for each
+/// function (each instantiation of a template), and the string is then replaced by "pipeline;II=" followed by the
+/// value on 10 digits, so that the string keeps its length and its type.
+static constexpr const char* LoopPipelineIIExpression = "pipeline;II=expression";
+/// Annotation string of the function form of #pragma HLS pipeline II=<expression>
+static constexpr const char* FunctionPipelineIIExpression = "function pipeline;II=expression";
+
+/// The string literal argument of a call to __builtin_annotation, null for any other expression
+static const clang::StringLiteral* AnnotationString(const Expr* E)
+{
+   const auto* call = dyn_cast_or_null<CallExpr>(E ? E->IgnoreParenImpCasts() : nullptr);
+   const auto* callee = call ? call->getDirectCallee() : nullptr;
+   if(!callee || !callee->getIdentifier() || callee->getName() != "__builtin_annotation" || call->getNumArgs() < 2)
+   {
+      return nullptr;
+   }
+   return dyn_cast<clang::StringLiteral>(call->getArg(1)->IgnoreParenImpCasts());
+}
+
 /// True when S is the statement injected by the loop form of #pragma HLS pipeline:
 /// if(__builtin_annotation(0, "pipeline;II=N")) {} [else]
 static bool IsLoopPipelineAnnotation(const Stmt* S)
 {
    const auto* IS = dyn_cast_or_null<IfStmt>(S);
-   const auto* call = IS && IS->getCond() ? dyn_cast<CallExpr>(IS->getCond()->IgnoreParenImpCasts()) : nullptr;
-   const auto* callee = call ? call->getDirectCallee() : nullptr;
-   if(!callee || !callee->getIdentifier() || callee->getName() != "__builtin_annotation" || call->getNumArgs() < 2)
-   {
-      return false;
-   }
-   const auto* str = dyn_cast<clang::StringLiteral>(call->getArg(1)->IgnoreParenImpCasts());
+   const auto* str = IS ? AnnotationString(IS->getCond()) : nullptr;
    if(!str)
    {
       return false;
    }
    const auto text = str->getString();
    return text == "pipeline" || text.substr(0, 9) == "pipeline;";
+}
+
+/// The expression written after II= in #pragma HLS pipeline II=<expression>, which the pragma handler injects as the
+/// first argument of the annotation: __builtin_annotation(0 * sizeof(((void)(<expression>), 0)), "...").
+/// The expression is an unevaluated operand of any type, so that it generates no code and the checks are done here.
+static const Expr* PipelineIIExpression(const CallExpr* call)
+{
+   const auto* mul = dyn_cast<clang::BinaryOperator>(call->getArg(0)->IgnoreParenImpCasts());
+   const auto* size = mul && mul->getOpcode() == BO_Mul ?
+                          dyn_cast<UnaryExprOrTypeTraitExpr>(mul->getRHS()->IgnoreParenImpCasts()) :
+                          nullptr;
+   const auto* comma = size && size->getKind() == UETT_SizeOf && !size->isArgumentType() ?
+                           dyn_cast<clang::BinaryOperator>(size->getArgumentExpr()->IgnoreParens()) :
+                           nullptr;
+   const auto* toVoid =
+       comma && comma->getOpcode() == BO_Comma ? dyn_cast<CStyleCastExpr>(comma->getLHS()->IgnoreParens()) : nullptr;
+   return toVoid ? toVoid->getSubExpr()->IgnoreParens() : nullptr;
+}
+
+enum class PipelineIIValue
+{
+   Known,
+   /// depends on template parameters: known only in an instantiation
+   Dependent,
+   /// an error has been reported
+   Invalid
+};
+
+/// Value of II=<expression> in the annotation call of #pragma HLS pipeline, in [minII, 4294967295]
+static PipelineIIValue EvaluatePipelineII(DiagnosticsEngine& D, const CallExpr* call, const FunctionDecl* FD,
+                                          std::uint32_t minII, std::uint32_t& II)
+{
+   const auto* E = PipelineIIExpression(call);
+   if(!E)
+   {
+      Report(D, call->getExprLoc(), DiagnosticsEngine::Error, "#pragma HLS pipeline: malformed II expression");
+      return PipelineIIValue::Invalid;
+   }
+   if(FD->isDependentContext() || E->isValueDependent() || E->isTypeDependent() || E->isInstantiationDependent())
+   {
+      return PipelineIIValue::Dependent;
+   }
+   const auto loc =
+#if PANDA_LLVM_CLANG_MAJOR >= 7
+       E->getBeginLoc();
+#else
+       E->getLocStart();
+#endif
+   // The instantiation that gives the value, for an expression that depends on template parameters
+   std::string where;
+   if(FD->getTemplateInstantiationPattern())
+   {
+      raw_string_ostream os(where);
+      os << " in '";
+      FD->getNameForDiagnostic(os, FD->getASTContext().getPrintingPolicy(), true);
+      os << "'";
+      os.flush();
+   }
+   int64_t value = 0;
+   if(!E->getType()->isIntegralOrEnumerationType() || !EvaluateInteger(E, FD->getASTContext(), value))
+   {
+      Report(D, loc, DiagnosticsEngine::Error,
+             "#pragma HLS pipeline: II must be an integer constant expression" + where);
+      return PipelineIIValue::Invalid;
+   }
+   if(value < minII || value > std::numeric_limits<std::uint32_t>::max())
+   {
+      Report(D, loc, DiagnosticsEngine::Error,
+             "#pragma HLS pipeline: II = " + std::to_string(value) + where + " is out of range [" +
+                 std::to_string(minII) + "," + std::to_string(std::numeric_limits<std::uint32_t>::max()) + "]");
+      return PipelineIIValue::Invalid;
+   }
+   II = static_cast<std::uint32_t>(value);
+   return PipelineIIValue::Known;
+}
+
+/// The annotation call of #pragma HLS pipeline II=<expression> below S whose annotation string is marker and, when
+/// loc is valid, whose location is loc
+static const CallExpr* FindPipelineIIAnnotation(const Stmt* S, StringRef marker, SourceLocation loc)
+{
+   if(!S)
+   {
+      return nullptr;
+   }
+   if(const auto* E = dyn_cast<Expr>(S))
+   {
+      const auto* str = AnnotationString(E);
+      if(str && str->getString() == marker && (loc.isInvalid() || E->getExprLoc() == loc))
+      {
+         return cast<CallExpr>(E->IgnoreParenImpCasts());
+      }
+   }
+   for(const auto* child : S->children())
+   {
+      if(const auto* call = FindPipelineIIAnnotation(child, marker, loc))
+      {
+         return call;
+      }
+   }
+   return nullptr;
+}
+
+/// Evaluates II=<expression> in every loop form of #pragma HLS pipeline in the body of FD, which is not a template
+/// pattern, and replaces the annotation string with "pipeline;II=" and the value on 10 digits. An expression that is
+/// not valid is reported here and its annotation is left as it is (the error stops the compilation).
+/// The expression is a dependent argument of the call in a template, so each instantiation has a call of its own:
+/// only a call whose arguments are not dependent may be shared with the template, and then its value is the same.
+static void ResolvePipelineIIExpressions(DiagnosticsEngine& D, Stmt* body, FunctionDecl* FD)
+{
+   for(;;)
+   {
+      const auto* found = FindPipelineIIAnnotation(body, LoopPipelineIIExpression, SourceLocation());
+      if(!found)
+      {
+         return;
+      }
+      auto* call = const_cast<CallExpr*>(found);
+      const auto* str = AnnotationString(call);
+      std::uint32_t II = 0;
+      std::string text(str->getString().str());
+      if(EvaluatePipelineII(D, call, FD, 0, II) == PipelineIIValue::Known)
+      {
+         const auto digits = std::to_string(II);
+         text = "pipeline;II=" + std::string(10 - digits.size(), '0') + digits;
+      }
+      else
+      {
+         // Not the marker any more, so that the search moves on; the error stops the compilation anyway
+         text = "pipeline;II=unresolved";
+         text.resize(str->getLength(), ' ');
+      }
+      auto* replacement = clang::StringLiteral::Create(FD->getASTContext(), text, str->getKind(), str->isPascal(),
+                                                       str->getType(), str->getStrTokenLoc(0));
+      auto* arg = call->getArg(1);
+      if(isa<clang::StringLiteral>(arg))
+      {
+         call->setArg(1, replacement);
+      }
+      else if(auto* decay = dyn_cast<CastExpr>(arg))
+      {
+         decay->setSubExpr(replacement);
+      }
+      else
+      {
+         return;
+      }
+   }
 }
 
 /// Body of a loop statement, null for any other statement
@@ -992,6 +1152,8 @@ class PipelineHLSPragmaHandler : public HLSPragmaAnalyzer, public HLSPragmaParse
 
    static constexpr const char* PositionError =
        "#pragma HLS pipeline must be at function scope or directly inside a loop body";
+   /// Value of the II attribute of the function form for operator(), when it is an expression
+   static constexpr const char* IIExpressionPlaceholder = "__bambu_pipeline_ii_expression";
 
    CompilerInstance& _CI;
    const int _parseAction;
@@ -1089,7 +1251,7 @@ class PipelineHLSPragmaHandler : public HLSPragmaAnalyzer, public HLSPragmaParse
       }
       if(T.is(tok::raw_identifier))
       {
-         return T.getRawIdentifier() == "do"   ? tok::kw_do :
+         return T.getRawIdentifier() == "do" ? tok::kw_do :
                 T.getRawIdentifier() == "else" ? tok::kw_else :
                                                  tok::identifier;
       }
@@ -1183,14 +1345,24 @@ class PipelineHLSPragmaHandler : public HLSPragmaAnalyzer, public HLSPragmaParse
       // unbraced body). Any other block (if/else/switch body, plain { }, statement expression) is not a valid position
       // and is reported as an error.
       return S->getParent() && (S->getParent()->getFlags() & Scope::ContinueScope) ? PragmaPosition::LoopBody :
-                                                                                       PragmaPosition::Invalid;
+                                                                                     PragmaPosition::Invalid;
    }
 
-   void InjectLoopAnnotation(Preprocessor& PP, const Token& PragmaTok, PragmaPosition pos, const std::string& Annot)
+   /// Tokens to inject, at loc except the ones of the II expression, which keep their own location
+   class TokenBuilder
    {
-      llvm::SmallVector<Token, 16> Toks;
-      const auto loc = PragmaTok.getLocation();
-      auto Ident = [&](llvm::StringRef Name) {
+      Preprocessor& PP;
+      const SourceLocation loc;
+
+    public:
+      llvm::SmallVector<Token, 32> Toks;
+
+      TokenBuilder(Preprocessor& _PP, SourceLocation _loc) : PP(_PP), loc(_loc)
+      {
+      }
+
+      void Ident(llvm::StringRef Name)
+      {
          Token T;
          T.startToken();
          IdentifierInfo* IInfo = PP.getIdentifierInfo(Name);
@@ -1198,50 +1370,219 @@ class PipelineHLSPragmaHandler : public HLSPragmaAnalyzer, public HLSPragmaParse
          T.setKind(IInfo->getTokenID());
          T.setLocation(loc);
          Toks.push_back(T);
-      };
-      auto Punct = [&](tok::TokenKind K) {
+      }
+
+      void Punct(tok::TokenKind K)
+      {
          Token T;
          T.startToken();
          T.setKind(K);
          T.setLocation(loc);
          Toks.push_back(T);
-      };
-      auto Literal = [&](tok::TokenKind K, llvm::StringRef Text) {
+      }
+
+      void Literal(tok::TokenKind K, llvm::StringRef Text)
+      {
          Token T;
          T.startToken();
          T.setKind(K);
          PP.CreateString(Text, T);
          T.setLocation(loc);
          Toks.push_back(T);
-      };
-      // if(__builtin_annotation(0, "pipeline;II=N")) {} [else]
-      // {} and not ;: without an else, an empty ; body on the pragma line triggers -Wempty-body
-      Ident("if");
-      Punct(tok::l_paren);
-      Ident("__builtin_annotation");
-      Punct(tok::l_paren);
-      Literal(tok::numeric_constant, "0");
-      Punct(tok::comma);
-      Literal(tok::string_literal, "\"" + Annot + "\"");
-      Punct(tok::r_paren);
-      Punct(tok::r_paren);
-      Punct(tok::l_brace);
-      Punct(tok::r_brace);
-      if(pos == PragmaPosition::UnbracedLoopBody)
-      {
-         Ident("else");
-         _injectedElseLoc = loc;
       }
 
+      /// __builtin_annotation(0, "Annot"), or with an II expression
+      /// __builtin_annotation(0 * sizeof(((void)(<expression>), 0)), "Annot"): the expression is an unevaluated
+      /// operand of any type (see PipelineIIExpression), and the value of the call is 0 in both cases.
+      void Annotation(const std::string& Annot, llvm::ArrayRef<Token> IIExpr)
+      {
+         Ident("__builtin_annotation");
+         Punct(tok::l_paren);
+         Literal(tok::numeric_constant, "0");
+         if(!IIExpr.empty())
+         {
+            Punct(tok::star);
+            Ident("sizeof");
+            Punct(tok::l_paren);
+            Punct(tok::l_paren);
+            Punct(tok::l_paren);
+            Ident("void");
+            Punct(tok::r_paren);
+            Punct(tok::l_paren);
+            Toks.append(IIExpr.begin(), IIExpr.end());
+            Punct(tok::r_paren);
+            Punct(tok::comma);
+            Literal(tok::numeric_constant, "0");
+            Punct(tok::r_paren);
+            Punct(tok::r_paren);
+         }
+         Punct(tok::comma);
+         Literal(tok::string_literal, "\"" + Annot + "\"");
+         Punct(tok::r_paren);
+      }
+   };
+
+   /// Pushes Toks in front of the tokens still to be read. The tokens of the pragma line, an II expression included,
+   /// have already been macro-expanded when the line was read.
+   static void EnterTokens(Preprocessor& PP, llvm::ArrayRef<Token> Toks, bool DisableMacroExpansion, bool IsReinject)
+   {
       auto Buffer = make_unique<Token[]>(Toks.size());
       std::copy(Toks.begin(), Toks.end(), Buffer.get());
-      PP.EnterTokenStream(std::move(Buffer), Toks.size(),
-                          /*DisableMacroExpansion=*/true
+      PP.EnterTokenStream(std::move(Buffer), Toks.size(), DisableMacroExpansion
 #if PANDA_LLVM_CLANG_MAJOR >= 9
                           ,
-                          /*IsReinject=*/false
+                          IsReinject
 #endif
       );
+#if PANDA_LLVM_CLANG_MAJOR < 9
+      (void)IsReinject;
+#endif
+   }
+
+   /// The rest of the pragma line, up to and including its eod
+   static void LexLine(Preprocessor& PP, llvm::SmallVectorImpl<Token>& line)
+   {
+      Token Tok;
+      do
+      {
+         PP.Lex(Tok);
+         line.push_back(Tok);
+      } while(Tok.isNot(tok::eod));
+   }
+
+   static bool IsAttribute(const Token& T, const char* name)
+   {
+      return T.is(tok::identifier) && iequals(T.getIdentifierInfo()->getName().str(), name);
+   }
+
+   /// The value of an attribute, starting at line[begin], is an expression: it ends at the end of the line or at the
+   /// next attribute, i.e. outside parentheses and brackets, after the end of an operand, an identifier followed by
+   /// '=' or one of the attributes without a value. On success end is the index of the token that follows the value,
+   /// otherwise the one of a parenthesis or bracket that is not balanced.
+   static bool ValueEnd(const llvm::SmallVectorImpl<Token>& line, size_t begin, size_t& end)
+   {
+      std::vector<size_t> open;
+      for(end = begin; line[end].isNot(tok::eod); ++end)
+      {
+         const auto& T = line[end];
+         if(T.isOneOf(tok::l_paren, tok::l_square))
+         {
+            open.push_back(end);
+         }
+         else if(T.isOneOf(tok::r_paren, tok::r_square))
+         {
+            if(open.empty() || line[open.back()].is(tok::l_paren) != T.is(tok::r_paren))
+            {
+               return false;
+            }
+            open.pop_back();
+         }
+         else if(open.empty() && end > begin && T.is(tok::identifier) &&
+                 line[end - 1].isOneOf(tok::identifier, tok::numeric_constant, tok::r_paren, tok::r_square) &&
+                 (line[end + 1].is(tok::equal) || IsAttribute(T, "off") || IsAttribute(T, "II") ||
+                  IsAttribute(T, "style")))
+         {
+            return true;
+         }
+      }
+      if(!open.empty())
+      {
+         end = open.back();
+         return false;
+      }
+      return true;
+   }
+
+   /// True when the value line[begin, end) needs to be evaluated as an expression: anything but a single number
+   static bool IsIIExpression(const llvm::SmallVectorImpl<Token>& line, size_t begin, size_t end)
+   {
+      return end > begin && !(end == begin + 1 && line[begin].is(tok::numeric_constant));
+   }
+
+   void InjectLoopAnnotation(Preprocessor& PP, const Token& PragmaTok, PragmaPosition pos, const std::string& Annot,
+                             llvm::ArrayRef<Token> IIExpr)
+   {
+      const auto loc = PragmaTok.getLocation();
+      TokenBuilder B(PP, loc);
+      // if(__builtin_annotation(0, "pipeline;II=N")) {} [else]
+      // {} and not ;: without an else, an empty ; body on the pragma line triggers -Wempty-body
+      B.Ident("if");
+      B.Punct(tok::l_paren);
+      B.Annotation(Annot, IIExpr);
+      B.Punct(tok::r_paren);
+      B.Punct(tok::l_brace);
+      B.Punct(tok::r_brace);
+      if(pos == PragmaPosition::UnbracedLoopBody)
+      {
+         B.Ident("else");
+         _injectedElseLoc = loc;
+      }
+      EnterTokens(PP, B.Toks, /*DisableMacroExpansion=*/true, /*IsReinject=*/false);
+   }
+
+   /// Function form: the attributes go through the generic parsing to operator(). An II expression is replaced there
+   /// by IIExpressionPlaceholder, and it is injected in the function body as the unevaluated statement
+   ///    (void)sizeof(__builtin_annotation(0 * sizeof(((void)(<expression>), 0)), "function pipeline;II=expression"));
+   /// at the location of the II attribute, where operator() finds it and evaluates it in each instantiation.
+   bool HandleFunctionPragma(Preprocessor& PP, const Token& PragmaTok)
+   {
+      llvm::SmallVector<Token, 16> line;
+      LexLine(PP, line);
+      size_t ii = 0;
+      while(ii + 2 < line.size() && !(IsAttribute(line[ii], "II") && line[ii + 1].is(tok::equal)))
+      {
+         ++ii;
+      }
+      size_t end = ii + 2;
+      if(ii + 2 < line.size())
+      {
+         if(!ValueEnd(line, ii + 2, end))
+         {
+            ReportError(line[end].getLocation(), "Unexpected token");
+            return true;
+         }
+      }
+      // Without Sema nothing is parsed: the attributes are read as they are
+      if(ii + 2 >= line.size() || !IsIIExpression(line, ii + 2, end) || !_CI.hasSema())
+      {
+         EnterTokens(PP, line, /*DisableMacroExpansion=*/true, /*IsReinject=*/true);
+         return false;
+      }
+      // A statement can be injected in a function body, or in the body of a member function defined in its class,
+      // whose tokens are read at class scope and parsed after the class.
+      const auto* S = _CI.getSema().getCurScope();
+      if(!S || !(S->getFnParent() || S->isClassScope()))
+      {
+         ReportError(PragmaTok.getLocation(), PositionError);
+         return true;
+      }
+      const auto loc = line[ii].getLocation();
+      TokenBuilder carrier(PP, loc);
+      carrier.Punct(tok::l_paren);
+      carrier.Ident("void");
+      carrier.Punct(tok::r_paren);
+      carrier.Ident("sizeof");
+      carrier.Punct(tok::l_paren);
+      carrier.Annotation(FunctionPipelineIIExpression,
+                         llvm::ArrayRef<Token>(line.begin() + static_cast<std::ptrdiff_t>(ii) + 2,
+                                               line.begin() + static_cast<std::ptrdiff_t>(end)));
+      carrier.Punct(tok::r_paren);
+      carrier.Punct(tok::semi);
+      EnterTokens(PP, carrier.Toks, /*DisableMacroExpansion=*/true, /*IsReinject=*/false);
+
+      // Read first: the pragma line with the placeholder as value of II
+      llvm::SmallVector<Token, 16> attrs(line.begin(), line.begin() + static_cast<std::ptrdiff_t>(ii) + 2);
+      // The generic parsing reads the spelling of a token from its location: the placeholder is spelled in the
+      // scratch buffer
+      Token placeholder;
+      placeholder.startToken();
+      placeholder.setIdentifierInfo(PP.getIdentifierInfo(IIExpressionPlaceholder));
+      placeholder.setKind(tok::identifier);
+      PP.CreateString(IIExpressionPlaceholder, placeholder);
+      attrs.push_back(placeholder);
+      attrs.append(line.begin() + static_cast<std::ptrdiff_t>(end), line.end());
+      EnterTokens(PP, attrs, /*DisableMacroExpansion=*/true, /*IsReinject=*/true);
+      return false;
    }
 
  public:
@@ -1288,7 +1629,7 @@ class PipelineHLSPragmaHandler : public HLSPragmaAnalyzer, public HLSPragmaParse
       const auto pos = Classify(PP);
       if(pos == PragmaPosition::Function)
       {
-         return false;
+         return HandleFunctionPragma(PP, PragmaTok);
       }
 
       // On an early return the preprocessor discards the rest of the pragma line
@@ -1298,37 +1639,53 @@ class PipelineHLSPragmaHandler : public HLSPragmaAnalyzer, public HLSPragmaParse
          return true;
       }
 
-      // Bare pragma, or exactly one II = N. The whole line must be read before injecting tokens.
-      Token Tok;
-      const auto LexIs = [&](tok::TokenKind K) {
-         PP.Lex(Tok);
-         return Tok.is(K);
-      };
+      // Bare pragma, or exactly one II = <value>. The whole line must be read before injecting tokens.
+      llvm::SmallVector<Token, 16> line;
+      LexLine(PP, line);
       std::string Annot = "pipeline";
-      if(!LexIs(tok::eod))
+      llvm::ArrayRef<Token> IIExpr;
+      if(line.front().isNot(tok::eod))
       {
-         const bool isII = iequals(PP.getSpelling(Tok), "II") && LexIs(tok::equal) && LexIs(tok::numeric_constant);
-         if(isII)
+         size_t end = 0;
+         if(!IsAttribute(line[0], "II"))
+         {
+            end = 0;
+         }
+         else if(line[1].isNot(tok::equal))
+         {
+            end = 1;
+         }
+         else if(ValueEnd(line, 2, end) && end > 2 && line[end].is(tok::eod))
+         {
+            end = line.size();
+         }
+         if(end < line.size())
+         {
+            ReportError(line[end].getLocation(), "Unexpected token");
+            return true;
+         }
+         end = line.size() - 1;
+         if(IsIIExpression(line, 2, end))
+         {
+            Annot = LoopPipelineIIExpression;
+            IIExpr = llvm::ArrayRef<Token>(line.begin() + 2, line.begin() + static_cast<std::ptrdiff_t>(end));
+         }
+         else
          {
             // numeric_constant also covers 2.5, 0x2, 2u: only a decimal integer is accepted (0 = bare pragma)
             unsigned II;
-            if(llvm::StringRef(PP.getSpelling(Tok)).getAsInteger(10, II))
+            if(llvm::StringRef(PP.getSpelling(line[2])).getAsInteger(10, II))
             {
-               ReportError(Tok.getLocation(), "Loop pipelining initiation interval must be a decimal integer");
+               ReportError(line[2].getLocation(), "Loop pipelining initiation interval must be a decimal integer");
                return true;
             }
             Annot += ";II=" + std::to_string(II);
-         }
-         if(!isII || !LexIs(tok::eod))
-         {
-            ReportError(Tok.getLocation(), "Unexpected token");
-            return true;
          }
       }
 
       if(_parseAction & ParseAction_Optimize)
       {
-         InjectLoopAnnotation(PP, PragmaTok, pos, Annot);
+         InjectLoopAnnotation(PP, PragmaTok, pos, Annot, IIExpr);
       }
       return true;
    }
@@ -1364,8 +1721,24 @@ class PipelineHLSPragmaHandler : public HLSPragmaAnalyzer, public HLSPragmaParse
             // The initiation interval is read back as an unsigned: reject what does not fit instead of letting it
             // saturate or wrap.
             std::uint32_t ii = 0;
-            if(panda::utility::parse_bounded_ascii_decimal(attr.second, 1U, std::numeric_limits<std::uint32_t>::max(),
-                                                           ii) != panda::utility::bounded_decimal_result::valid)
+            if(attr.second == IIExpressionPlaceholder)
+            {
+               // The expression is evaluated in each instantiation, not on the template pattern. Without the
+               // injected statement, clang has already reported why the expression could not be parsed.
+               const auto* call = FindPipelineIIAnnotation(FD->getBody(), FunctionPipelineIIExpression, attr.first.loc);
+               if(!call)
+               {
+                  ReportError(attr.first.loc, "#pragma HLS pipeline: the II expression is not valid");
+                  continue;
+               }
+               if(EvaluatePipelineII(_CI.getDiagnostics(), call, FD, 1, ii) != PipelineIIValue::Known)
+               {
+                  continue;
+               }
+            }
+            else if(panda::utility::parse_bounded_ascii_decimal(attr.second, 1U,
+                                                                std::numeric_limits<std::uint32_t>::max(),
+                                                                ii) != panda::utility::bounded_decimal_result::valid)
             {
                ReportError(attr.first.loc, "Pipelining initiation interval must be an integer in [1,4294967295]");
                continue;
@@ -2354,9 +2727,8 @@ class InterfaceHLSPragmaHandler : public HLSPragmaAnalyzer, public HLSPragmaPars
             return;
          }
          const auto normalized = std::to_string(value);
-         const auto previous = std::find_if(bundle_attrs.begin(), bundle_attrs.end(), [](const auto& entry) {
-            return iequals(entry.first.id, "latency");
-         });
+         const auto previous = std::find_if(bundle_attrs.begin(), bundle_attrs.end(),
+                                            [](const auto& entry) { return iequals(entry.first.id, "latency"); });
          if(previous != bundle_attrs.end())
          {
             if(previous->second != normalized)
@@ -2371,23 +2743,23 @@ class InterfaceHLSPragmaHandler : public HLSPragmaAnalyzer, public HLSPragmaPars
          const auto source_attr = to_lower(attr_key.id);
          const std::string profile_attr =
              source_attr == "num_write_outstanding" ? "write_burst_outstanding" : source_attr;
-         const bool write_profile = profile_attr == "write_burst_outstanding" ||
-                                     profile_attr == "write_fifo_depth";
-         const bool outstanding_attr = profile_attr == "num_read_outstanding" ||
-                                       profile_attr == "write_burst_outstanding";
+         const bool write_profile = profile_attr == "write_burst_outstanding" || profile_attr == "write_fifo_depth";
+         const bool outstanding_attr =
+             profile_attr == "num_read_outstanding" || profile_attr == "write_burst_outstanding";
          if(burst_mode == p.attrs.end() || burst_mode->second != "m_axi")
          {
             const auto diagnostic = write_profile ?
-                "AXI write profile attributes num_write_outstanding, write_burst_outstanding and write_fifo_depth are only valid for mode=m_axi" :
-                "AXI read profile attributes num_read_outstanding and read_fifo_depth are only valid for mode=m_axi";
+                                        "AXI write profile attributes num_write_outstanding, write_burst_outstanding "
+                                        "and write_fifo_depth are only valid for mode=m_axi" :
+                                        "AXI read profile attributes num_read_outstanding and read_fifo_depth are only "
+                                        "valid for mode=m_axi";
             ReportError(attr_key.loc, diagnostic);
             return;
          }
          std::uint32_t value = 0;
-         const auto limit = outstanding_attr ? panda::utility::axi_outstanding_max :
-                                                panda::utility::axi_fifo_depth_max;
-         const auto minimum = outstanding_attr ? panda::utility::axi_outstanding_min :
-                                                 panda::utility::axi_fifo_depth_min;
+         const auto limit = outstanding_attr ? panda::utility::axi_outstanding_max : panda::utility::axi_fifo_depth_max;
+         const auto minimum =
+             outstanding_attr ? panda::utility::axi_outstanding_min : panda::utility::axi_fifo_depth_min;
          const auto parse_result = panda::utility::parse_axi_profile_decimal(attr_value, minimum, limit, value);
          if(parse_result == panda::utility::bounded_decimal_result::invalid_format)
          {
@@ -2398,8 +2770,9 @@ class InterfaceHLSPragmaHandler : public HLSPragmaAnalyzer, public HLSPragmaPars
                                   (outstanding_attr || panda::utility::is_axi_fifo_depth_valid(value));
          if(!valid_value)
          {
-            ReportError(attr_key.loc, source_attr + (outstanding_attr ?
-                           " must be an integer in [1,16]" : " must be a power-of-two integer in [1,4096] beats"));
+            ReportError(attr_key.loc,
+                        source_attr + (outstanding_attr ? " must be an integer in [1,16]" :
+                                                          " must be a power-of-two integer in [1,4096] beats"));
             return;
          }
 
@@ -2422,14 +2795,13 @@ class InterfaceHLSPragmaHandler : public HLSPragmaAnalyzer, public HLSPragmaPars
       for(auto& attr : p.attrs)
       {
          if(iequals(attr.first.id, "num_read_outstanding") || iequals(attr.first.id, "read_fifo_depth") ||
-            iequals(attr.first.id, "num_write_outstanding") ||
-            iequals(attr.first.id, "write_burst_outstanding") || iequals(attr.first.id, "write_fifo_depth") ||
-            iequals(attr.first.id, "latency"))
+            iequals(attr.first.id, "num_write_outstanding") || iequals(attr.first.id, "write_burst_outstanding") ||
+            iequals(attr.first.id, "write_fifo_depth") || iequals(attr.first.id, "latency"))
          {
             // These attributes are validated below from the occurrence-preserving list.
          }
          else if(iequals(attr.first.id, "register") || iequals(attr.first.id, "register_mode") ||
-            iequals(attr.first.id, "depth"))
+                 iequals(attr.first.id, "depth"))
          {
             auto it_res = bundle_attrs.emplace(key_loc_t(to_lower(attr.first.id), attr.first.loc), attr.second);
             if(!it_res.second && it_res.first->second != attr.second)
@@ -2443,8 +2815,7 @@ class InterfaceHLSPragmaHandler : public HLSPragmaAnalyzer, public HLSPragmaPars
          {
             parm_attrs.emplace(key_loc_t(to_lower(attr.first.id), attr.first.loc), attr.second);
          }
-         else if(iequals(attr.first.id, "max_read_burst_length") ||
-                 iequals(attr.first.id, "max_write_burst_length"))
+         else if(iequals(attr.first.id, "max_read_burst_length") || iequals(attr.first.id, "max_write_burst_length"))
          {
             const auto burst_attr = to_lower(attr.first.id);
             if(burst_mode == p.attrs.end() || burst_mode->second != "m_axi")
@@ -2456,8 +2827,8 @@ class InterfaceHLSPragmaHandler : public HLSPragmaAnalyzer, public HLSPragmaPars
             }
             std::uint32_t burst_length = 0;
             if(panda::utility::parse_axi_profile_decimal(attr.second, panda::utility::axi_burst_length_min,
-                                                         panda::utility::axi_burst_length_max, burst_length) !=
-               panda::utility::bounded_decimal_result::valid)
+                                                         panda::utility::axi_burst_length_max,
+                                                         burst_length) != panda::utility::bounded_decimal_result::valid)
             {
                ReportError(attr.first.loc, "Maximum AXI burst length must be an integer in [1,256]");
                continue;
@@ -2472,8 +2843,7 @@ class InterfaceHLSPragmaHandler : public HLSPragmaAnalyzer, public HLSPragmaPars
                if(previous->second != normalized_burst_length)
                {
                   ReportError(attr.first.loc,
-                              "Conflicting maximum AXI burst length values in interface bundle '" + ifaceBundle +
-                                  "'");
+                              "Conflicting maximum AXI burst length values in interface bundle '" + ifaceBundle + "'");
                }
                continue;
             }
@@ -4145,15 +4515,6 @@ class HLSASTConsumer : public ASTConsumer
              FD->getBody()->getLocEnd();
 #endif
       }
-      if(_SM.isInSystemHeader(fd_end) || FD->isImplicit() || FD->isInStdNamespace())
-      {
-         return;
-      }
-      // The loop form of #pragma HLS pipeline is injected only when optimizing
-      if((_parseAction & ParseAction_Optimize) && FD->hasBody())
-      {
-         UnrollLoopsNestedInPipelinedLoops(FD->getASTContext(), FD->getBody(), FD);
-      }
       // An instantiation is analyzed with the pragma lines of its template, so the diagnostics they raise are reported
       // once, not once per instantiation.
       struct DiagnosticsFilter
@@ -4168,6 +4529,20 @@ class HLSASTConsumer : public ASTConsumer
             ReportedDiagnostics = previous;
          }
       } diagnosticsFilter(&_reportedDiagnostics);
+      // The loop form of #pragma HLS pipeline is injected only when optimizing. Its II expressions are evaluated in
+      // every function that is code-generated, including the ones in system headers.
+      if((_parseAction & ParseAction_Optimize) && FD->hasBody() && !FD->isDependentContext())
+      {
+         ResolvePipelineIIExpressions(_D, FD->getBody(), FD);
+      }
+      if(_SM.isInSystemHeader(fd_end) || FD->isImplicit() || FD->isInStdNamespace())
+      {
+         return;
+      }
+      if((_parseAction & ParseAction_Optimize) && FD->hasBody())
+      {
+         UnrollLoopsNestedInPipelinedLoops(FD->getASTContext(), FD->getBody(), FD);
+      }
       // An instantiation may reach the consumer before its pattern: a function template in a namespace is handed over
       // when the namespace is closed, while a deduced return type or a constant evaluation instantiates it at once.
       // The pattern takes its pragmas first.
