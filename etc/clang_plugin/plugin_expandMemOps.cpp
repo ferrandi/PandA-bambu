@@ -346,19 +346,13 @@ namespace llvm
 #else
          do_unrolling = true;
 #endif
-         // Peel the copy from a whole local or global object into a non-global destination.
+         // Peel the copy from a whole local or global object into a non-global destination, only when it has few
+         // elements: longer copies stay a loop, also from a constant global.
          const auto src_base = src_addr->stripPointerCasts();
          const auto dst_base = dst_addr->stripPointerCasts();
          const auto srcIsAlloca = llvm::isa<llvm::AllocaInst>(src_base);
-         const auto srcGlobal = llvm::dyn_cast<llvm::GlobalVariable>(src_base);
-         if(srcIsAlloca)
-         {
-            do_unrolling &= (LoopEndCount <= PEEL_THRESHOLD);
-         }
-         else if(srcGlobal)
-         {
-            do_unrolling &= (srcGlobal->isConstant() || (LoopEndCount <= PEEL_THRESHOLD));
-         }
+         const auto srcGlobal = llvm::isa<llvm::GlobalVariable>(src_base);
+         do_unrolling &= (LoopEndCount <= PEEL_THRESHOLD);
 
          if(do_unrolling && !src_volatile && !dst_volatile && (srcIsAlloca || srcGlobal) &&
             !llvm::isa<llvm::Constant>(dst_base) && PeelCandidate)
