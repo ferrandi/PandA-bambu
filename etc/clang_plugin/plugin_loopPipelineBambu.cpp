@@ -202,11 +202,16 @@ namespace llvm
                   changed = true;
                   toErase.push_back(CI);
 
-                  // The front-end accepts only a decimal II: a failure here means a hand-written annotation
+                  // The front-end writes a decimal II, also for an II expression, which it evaluates in each function
+                  // that it analyzes: a failure here means a hand-written annotation, or an expression in a function
+                  // that the front-end did not analyze.
                   unsigned int II = 0;
                   if(annotation.consume_front(";II=") && annotation.getAsInteger(10, II))
                   {
-                     Error("#pragma HLS pipeline: II must be a decimal integer, not '" + annotation + "'");
+                     Error(annotation == "expression" ?
+                               Twine("#pragma HLS pipeline: the II expression could not be evaluated here, write the "
+                                     "II as a decimal integer") :
+                               "#pragma HLS pipeline: II must be a decimal integer, not '" + annotation + "'");
                      continue;
                   }
 
