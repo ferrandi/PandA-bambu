@@ -227,7 +227,7 @@ namespace
    /// One edge of SW (or of a conditional branch) into MergeBB, for one phi: `insts` replayed on `base` rebuild the load/store
    struct EdgeRebuild
    {
-      ConstantInt* caseVal;               // nullptr = SW's default
+      ConstantInt* caseVal;               // nullptr = SW's default, or an edge of a conditional branch
       Value* base;                        // dominates SW's block, hence every rebuilt block
       SmallVector<Instruction*, 8> insts; // sibling GEPs/bitcasts, then chain[1..] up to the load/store
    };
@@ -349,7 +349,7 @@ namespace
    BranchInst* getDiamondBranch(BasicBlock* MergeBB)
    {
       auto* BR = dyn_cast_or_null<BranchInst>(getDiamondTerminator(MergeBB));
-      return BR && BR->isConditional() && cast<PHINode>(MergeBB->front()).getNumIncomingValues() == 2 ? BR : nullptr;
+      return BR && BR->isConditional() && std::distance(pred_begin(MergeBB), pred_end(MergeBB)) == 2 ? BR : nullptr;
    }
 
    /// Walks `v` back through the pointer operands of the GEPs/bitcasts it is built with in
@@ -697,7 +697,7 @@ namespace
    /// Skipped when no phi of MergeBB needs it (needsOneAccessEach).
    bool runOnBranchPointers(Module& M)
    {
-      LLVM_DEBUG(dbgs() << "Running pass for branch case\n");
+      LLVM_DEBUG(dbgs() << PASS_PREFIX "Running pass for branch case\n");
       SmallVector<BranchChainToMemOp, 4> branchChains;
       for(auto& F : M)
       {
@@ -726,6 +726,7 @@ namespace
                SmallVector<EdgeRebuild, 4> edges;
                for(unsigned i : {0u, 1u})
                   collectEdge(BR, BR->getSuccessor(i), nullptr, MergeBB, chain, edges);
+               assert(edges.size() == 2 && "getDiamondBranch: both edges of BR enter MergeBB");
                needed |= needsOneAccessEach(edges[0].base, edges[1].base);
                chains.push_back({std::move(chain), std::move(edges)});
             }
