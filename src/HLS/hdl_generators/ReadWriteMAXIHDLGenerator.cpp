@@ -197,20 +197,23 @@ void ReadWriteMAXIHDLGenerator::InternalExec(std::ostream& out, structural_objec
          THROW_ERROR_USAGE("Configured m_axi burst resource input ordering is incompatible with the legacy AXI ABI.");
       }
       const bool address_width_valid = _ports_in[i_in4].type_size == 32 || _ports_in[i_in4].type_size == 64;
+      const auto bus_width = _ports_out[o_wdata].type_size;
+      const bool data_widths_valid = _ports_in[i_in3].type_size == 32 && _ports_out[o_out1].type_size == 32 &&
+                                     _ports_in[i_rdata].type_size == bus_width && bus_width % 32 == 0 &&
+                                     panda::utility::is_axi_data_width_valid(bus_width);
       if(configured_write_resource &&
-         !(_ports_in[i_in1].type_size == 2 && _ports_in[i_in2].type_size == 32 && _ports_in[i_in3].type_size == 32 &&
+         !(_ports_in[i_in1].type_size == 2 && _ports_in[i_in2].type_size == 32 && data_widths_valid &&
            burst_count_bitsize == 32 && address_width_valid &&
            _ports_in[i_in4].type_size == _ports_out[o_awaddr].type_size && _ports_in[i_awready].type_size == 1 &&
            _ports_in[i_wready].type_size == 1 && _ports_in[i_bresp].type_size == 2 && _ports_in[i_bid].type_size == 6 &&
-           _ports_in[i_bvalid].type_size == 1 && _ports_out[o_out1].type_size == 32 &&
+           _ports_in[i_bvalid].type_size == 1 &&
            _ports_out[o_awlen].type_size == 8 && _ports_out[o_awsize].type_size == 3 &&
            _ports_out[o_awburst].type_size == 2 && _ports_out[o_awid].type_size == 6 &&
            _ports_out[o_awlock].type_size == 1 && _ports_out[o_awcache].type_size == 4 &&
            _ports_out[o_awprot].type_size == 3 && _ports_out[o_awqos].type_size == 4 &&
            _ports_out[o_awregion].type_size == 4 && _ports_out[o_awuser].type_size == 1 &&
-           _ports_out[o_awvalid].type_size == 1 && _ports_out[o_wdata].type_size == 32 &&
-           _ports_out[o_wstrb].type_size == 4 && _ports_out[o_wlast].type_size == 1 &&
-           _ports_out[o_wuser].type_size == 1 && _ports_out[o_wvalid].type_size == 1 &&
+           _ports_out[o_awvalid].type_size == 1 && _ports_out[o_wstrb].type_size == bus_width / 8 &&
+           _ports_out[o_wlast].type_size == 1 && _ports_out[o_wuser].type_size == 1 && _ports_out[o_wvalid].type_size == 1 &&
            _ports_out[o_bready].type_size == 1 && _ports_out[o_araddr].type_size == _ports_in[i_in4].type_size &&
            _ports_out[o_arlen].type_size == 8 && _ports_out[o_arsize].type_size == 3 &&
            _ports_out[o_arburst].type_size == 2 && _ports_out[o_arid].type_size == 6 &&
@@ -222,7 +225,7 @@ void ReadWriteMAXIHDLGenerator::InternalExec(std::ostream& out, structural_objec
          THROW_ERROR_USAGE("Configured AXI write burst resource has incompatible command/data/address/AXI widths.");
       }
       if(configured_read_resource &&
-         !(_ports_in[i_in3].type_size == 32 && _ports_in[i_rdata].type_size == 32 && address_width_valid &&
+         !(data_widths_valid && address_width_valid &&
            _ports_in[i_in4].type_size == _ports_out[o_araddr].type_size && _ports_in[i_rid].type_size == 6 &&
            _ports_out[o_arid].type_size == 6))
       {

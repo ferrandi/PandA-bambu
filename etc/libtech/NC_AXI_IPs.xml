@@ -862,10 +862,15 @@ localparam integer ADDR_BITS = BITSIZE_m_axi_araddr;
 localparam integer DATA_BITS = BITSIZE_m_axi_rdata;
 localparam integer BEAT_BYTES = DATA_BITS / 8;
 localparam integer BEAT_SHIFT = $clog2(BEAT_BYTES);
-// One bus beat carries one element, so ARSIZE is the beat size itself.
-localparam integer ARSIZE_ENC = BEAT_SHIFT;
+localparam integer WORD_BITS = BITSIZE_out1;
+localparam integer WORD_BYTES = WORD_BITS / 8;
+localparam integer WORD_SHIFT = $clog2(WORD_BYTES);
+localparam integer WORDS_PER_BEAT = DATA_BITS / WORD_BITS;
+localparam integer LANE_BITS = BEAT_SHIFT - WORD_SHIFT;
+localparam integer WIDENED = DATA_BITS &gt; WORD_BITS;
+localparam integer FIFO_DATA_BITS = DATA_BITS + (WIDENED ? LANE_BITS + 1 : 0);
 // Beat index domain: the top BEAT_SHIFT address bits carry no beat info.
-localparam integer BEAT_IDX_BITS = ADDR_BITS - BEAT_SHIFT;
+localparam integer BEAT_IDX_BITS = ADDR_BITS - WORD_SHIFT;
 // Comparison domain for the last-beat check: it must also hold the element
 // count, which is added to the beat index.
 localparam integer COUNT_BITS = BITSIZE_in5;
@@ -884,6 +889,13 @@ localparam integer OP_CONFIGURE = 2;
 
 reg [ADDR_BITS - 1 : 0] m_axi_araddr_reg;
 reg [BITSIZE_m_axi_arlen - 1 : 0] m_axi_arlen_reg;
+wire next_wide_beat;
+wire ar_wide_beat;
+wire [COUNT_W - 1 : 0] accepted_burst_words;
+wire [COUNT_W - 1 : 0] returned_words;
+wire [FIFO_DATA_BITS - 1 : 0] fifo_write_data;
+wire [FIFO_DATA_BITS - 1 : 0] fifo_read_data;
+wire [WORD_BITS - 1 : 0] load_data;
 reg m_axi_arvalid_reg;
 reg fault_reg;
 // Keep reset_n for T4B VCD tracing; reset flops use the placeholder directly for Vivado.
@@ -929,7 +941,6 @@ reg [COUNT_W - 1 : 0] pending_count_reg;
 
 reg load_pending_reg;
 reg load_pending_valid_reg;
-wire [DATA_BITS - 1 : 0] fifo_read_data;
 
 wire [FIFO_COUNT_W - 1 : 0] fifo_count_reg;
 reg [LEN_W - 1 : 0] descriptor_remaining_reg[0 : MAX_OUTSTANDING - 1];
@@ -961,7 +972,7 @@ reg axi_local_diagnostic_reported;
 reg axi_ignored_diagnostic_reported;
 reg axi_peer_diagnostic_reported;
 wire axi_config_fault_event =
-    cfg_pipe_valid_reg &amp;&amp; (!cfg_pipe_legal_reg || cfg_pipe_size_reg != DATA_BITS || cfg_pipe_conflict_reg);
+    cfg_pipe_valid_reg &amp;&amp; (!cfg_pipe_legal_reg || cfg_pipe_size_reg != WORD_BITS || cfg_pipe_conflict_reg);
 wire axi_load_fault_event = !peer_fault_active &amp;&amp; start &amp;&amp; in1 == OP_LOAD &amp;&amp; !load_pending_reg &amp;&amp; !load_request_valid;
 wire axi_response_fault_event = r_push &amp;&amp; (!r_structural || m_axi_rresp != 2'b00);
 wire axi_store_fault_event = start &amp;&amp; in1 == OP_STORE;
@@ -1082,22 +1093,22 @@ wire [END_BEAT_W - 1 : 0] end_beat_limit = {1'b1, {BEAT_IDX_BITS{1'b0}}};
 generate
   if(BEAT_IDX_BITS &gt; COUNT_BITS &amp;&amp; BITSIZE_in4 == ADDR_BITS)
   begin : optimized_configure_range
-    wire [COUNT_BITS : 0] range_low_sum = {1'b0, in4[BEAT_SHIFT +: COUNT_BITS]} + {1'b0, in5};
-    assign configure_range_valid = !(&amp;in4[ADDR_BITS - 1 : BEAT_SHIFT + COUNT_BITS]) || !range_low_sum[COUNT_BITS] ||
+    wire [COUNT_BITS : 0] range_low_sum = {1'b0, in4[WORD_SHIFT +: COUNT_BITS]} + {1'b0, in5};
+    assign configure_range_valid = !(&amp;in4[ADDR_BITS - 1 : WORD_SHIFT + COUNT_BITS]) || !range_low_sum[COUNT_BITS] ||
         !(|range_low_sum[COUNT_BITS - 1 : 0]);
   end
   else
   begin : legacy_configure_range
-    wire [END_BEAT_W - 1 : 0] end_beat_ext = (in4 &gt;&gt; BEAT_SHIFT) + in5;
+    wire [END_BEAT_W - 1 : 0] end_beat_ext = (in4 &gt;&gt; WORD_SHIFT) + in5;
     assign configure_range_valid = end_beat_ext &lt;= end_beat_limit;
   end
-  if(BEAT_SHIFT == 0)
+  if(WORD_SHIFT == 0)
   begin : byte_beat_alignment
     assign configure_alignment_valid = 1'b1;
   end
   else
   begin : wider_beat_alignment
-    assign configure_alignment_valid = !(|in4[BEAT_SHIFT - 1 : 0]);
+    assign configure_alignment_valid = !(|in4[WORD_SHIFT - 1 : 0]);
   end
 endgenerate
 
@@ -1112,38 +1123,110 @@ begin
     $fatal(1, &quot;FIFO_DEPTH must be a power of two in [1,4096]&quot;);
   if(!(DATA_BITS &gt;= 8 &amp;&amp; DATA_BITS &lt;= 1024 &amp;&amp; (DATA_BITS &amp; (DATA_BITS - 1)) == 0))
     $fatal(1, &quot;BITSIZE_m_axi_rdata must be a power-of-two width in [8,1024]&quot;);
+  else if(!(WORD_BITS &gt;= 8 &amp;&amp; WORD_BITS &lt;= DATA_BITS &amp;&amp; (WORD_BITS &amp; (WORD_BITS - 1)) == 0))
+    $fatal(1, &quot;Read frontend word must be a power-of-two byte width dividing the AXI beat&quot;);
   if(ADDR_BITS &lt; 12)
     $fatal(1, &quot;BITSIZE_m_axi_araddr must be at least 12 bits for the 4 KiB rule&quot;);
 end
 // synthesis translate_on
 
-assign m_axi_arsize = ARSIZE_ENC; // log2(bytes per beat, from the data width
+assign m_axi_arsize = ar_wide_beat ? BEAT_SHIFT : WORD_SHIFT;
 assign m_axi_arburst = 2'b01;     // INCR
 assign m_axi_arid = 1'b0;
 
 // A FIFO word completes a load immediately. When empty, one command is
 // retained until a word arrives, independently of the later start level.
 assign load_request_valid =
-    region_active_reg &amp;&amp; !loads_exhausted_reg &amp;&amp; in2 == DATA_BITS &amp;&amp; in4 == next_expected_address_reg;
+    region_active_reg &amp;&amp; !loads_exhausted_reg &amp;&amp; in2 == WORD_BITS &amp;&amp; in4 == next_expected_address_reg;
 // The high count bit must be rejected before narrowing the region counters.
 assign configure_descriptor_valid =
-    in2 == DATA_BITS &amp;&amp; configure_alignment_valid &amp;&amp; !in5[COUNT_BITS - 1] &amp;&amp; (in5 == 0 || configure_range_valid);
+    in2 == WORD_BITS &amp;&amp; configure_alignment_valid &amp;&amp; !in5[COUNT_BITS - 1] &amp;&amp; (in5 == 0 || configure_range_valid);
 assign configure_capture = start &amp;&amp; in1 == OP_CONFIGURE &amp;&amp; !cfg_seen_reg &amp;&amp; !cfg_pipe_valid_reg;
-// Serve the oldest queued word, or bypass an empty FIFO on a valid response.
-// Backpressure is independent of the incoming response and the bypass path.
-// Both pointers advance on bypass; push and pop cancel in the FIFO count.
-// Keep the RAM write enable independent of LOAD for the shorter timing path.
+// Retain a LOAD while its word is unavailable. At the native width the
+// existing FIFO-to-LOAD and empty-FIFO bypass paths remain combinational.
 assign load_waiting = !fault_reg &amp;&amp; !peer_fault_active &amp;&amp;
     ((load_pending_reg &amp;&amp; load_pending_valid_reg) ||
     (!load_pending_reg &amp;&amp; start &amp;&amp; in1 == OP_LOAD &amp;&amp; load_request_valid));
-assign fifo_buffer_pop = fifo_count_reg != 0 &amp;&amp; load_waiting;
-assign fifo_bypass = fifo_count_reg == 0 &amp;&amp; load_waiting &amp;&amp; r_good;
-assign fifo_load_done = fifo_buffer_pop || fifo_bypass;
 assign configure_complete = !fault_reg &amp;&amp; !peer_fault_active &amp;&amp; configure_ack_reg;
 assign done = fifo_load_done || configure_complete;
-assign out1 = fifo_load_done ? ((fifo_count_reg == 0) ? m_axi_rdata : fifo_read_data) : {BITSIZE_out1{1'b0}};
+assign out1 = fifo_load_done ? load_data : {BITSIZE_out1{1'b0}};
+assign fifo_load_pop = fifo_buffer_pop || fifo_bypass;
 
-assign fifo_load_pop = fifo_load_done;
+generate
+  if(!WIDENED)
+  begin : native_read_data
+    assign fifo_buffer_pop = fifo_count_reg != 0 &amp;&amp; load_waiting;
+    assign fifo_bypass = fifo_count_reg == 0 &amp;&amp; load_waiting &amp;&amp; r_good;
+    assign fifo_load_done = fifo_load_pop;
+    assign fifo_write_data = m_axi_rdata;
+    assign load_data = (fifo_count_reg == 0) ? m_axi_rdata : fifo_read_data;
+    assign ar_wide_beat = 1'b0;
+    assign next_wide_beat = 1'b0;
+    assign returned_words = 1;
+    assign accepted_burst_words = accepted_burst_beats;
+  end
+  else
+  begin : widened_read_data
+    reg wide_addr_reg;
+    reg descriptor_wide_reg[0 : MAX_OUTSTANDING - 1];
+    wire returned_wide = descriptor_wide_reg[descriptor_rd_ptr_reg];
+    wire [LANE_BITS - 1 : 0] response_lane = region_base_reg[WORD_SHIFT +: LANE_BITS] +
+        returned_reg[LANE_BITS - 1 : 0];
+    // Keep AXI byte lane positions in the FIFO. The frontend word mux also
+    // selects the valid lane of a narrow response.
+    assign fifo_write_data = {returned_wide, response_lane, m_axi_rdata};
+    assign ar_wide_beat = wide_addr_reg;
+    assign returned_words = returned_wide ? WORDS_PER_BEAT : 1;
+    wire [COUNT_W - 1 : 0] accepted_beats_wide = accepted_burst_beats;
+    assign accepted_burst_words = ar_wide_beat ? (accepted_beats_wide &lt;&lt; LANE_BITS) : accepted_beats_wide;
+
+    reg [DATA_BITS - 1 : 0] beat_data_reg;
+    reg [LANE_BITS - 1 : 0] word_index_reg;
+    reg beat_wide_reg;
+    reg beat_valid_reg;
+    wire last_word = !beat_wide_reg || (&amp;word_index_reg);
+    wire refill_beat = !beat_valid_reg || (fifo_load_done &amp;&amp; last_word);
+    assign fifo_buffer_pop = refill_beat &amp;&amp; fifo_count_reg != 0;
+    assign fifo_bypass = 1'b0;
+    assign fifo_load_done = beat_valid_reg &amp;&amp; load_waiting;
+    assign load_data = beat_data_reg[word_index_reg * WORD_BITS +: WORD_BITS];
+
+    always @(posedge clock 1RESET_EDGE)
+    begin
+      if(1RESET_VALUE)
+      begin
+        wide_addr_reg &lt;= 1'b0;
+        beat_valid_reg &lt;= 1'b0;
+        word_index_reg &lt;= 0;
+        beat_wide_reg &lt;= 1'b0;
+      end
+      else
+      begin
+        if(reservation_eligible)
+          wide_addr_reg &lt;= next_wide_beat;
+        if(descriptor_push)
+          descriptor_wide_reg[descriptor_wr_ptr_reg] &lt;= ar_wide_beat;
+
+        if(fifo_buffer_pop)
+        begin
+          beat_data_reg &lt;= fifo_read_data[DATA_BITS - 1 : 0];
+          beat_wide_reg &lt;= fifo_read_data[FIFO_DATA_BITS - 1];
+          word_index_reg &lt;= fifo_read_data[FIFO_DATA_BITS - 1] ? {LANE_BITS{1'b0}} :
+              fifo_read_data[DATA_BITS +: LANE_BITS];
+          beat_valid_reg &lt;= 1'b1;
+        end
+        else if(fifo_load_done)
+        begin
+          if(last_word)
+            beat_valid_reg &lt;= 1'b0;
+          else
+            word_index_reg &lt;= word_index_reg + 1'b1;
+        end
+      end
+    end
+  end
+endgenerate
+
 assign peer_fault_active = (PEER_FAULT_ENABLE != 0) ? peer_fault : 1'b0;
 assign arlen_for_count = m_axi_arlen_reg;
 assign accepted_burst_beats = arlen_for_count + 1'b1;
@@ -1162,20 +1245,40 @@ assign m_axi_rready = (descriptor_count_reg != 0) &amp;&amp; (fault_reg || (fifo
 assign descriptor_pop = r_push &amp;&amp; r_structural &amp;&amp; (B_MAX == 1 || descriptor_remaining_reg[descriptor_rd_ptr_reg] == 1);
 assign descriptor_push = m_axi_arvalid_reg &amp;&amp; m_axi_arready;
 
-wire issue_window = region_active_reg &amp;&amp; (issue_remaining_has_high_reg || issue_remaining_reg[LEN_W - 1 : 0] != 0) &amp;&amp;
+wire has_words_to_issue = WIDENED ? (issue_remaining_reg != 0) :
+    (issue_remaining_has_high_reg || issue_remaining_reg[LEN_W - 1 : 0] != 0);
+wire issue_window = region_active_reg &amp;&amp; has_words_to_issue &amp;&amp;
     !m_axi_arvalid_reg &amp;&amp; descriptor_count_reg &lt; MAX_OUTSTANDING &amp;&amp; !fault_reg &amp;&amp; !peer_fault_active;
 wire [LEN_W - 1 : 0] count_limited_burst =
     (!issue_remaining_has_high_reg &amp;&amp; issue_remaining_reg[LEN_W - 1 : 0] &lt; B_MAX) ?
     issue_remaining_reg[LEN_W - 1 : 0] :
     B_MAX;
-assign next_address = issue_window ? region_base_reg + (issued_reg &lt;&lt; BEAT_SHIFT) : {ADDR_BITS{1'b0}};
-assign next_burst_length = !issue_window ?
-    {LEN_W{1'b0}} :
-    (B_MAX == 1 ? 1'b1 :
-    ((boundary_beats_reg &lt; count_limited_burst) ? boundary_beats_reg : count_limited_burst));
+assign next_address = issue_window ? region_base_reg + (issued_reg &lt;&lt; WORD_SHIFT) : {ADDR_BITS{1'b0}};
+generate
+  if(!WIDENED)
+  begin : native_read_plan
+    assign next_burst_length = !issue_window ? {LEN_W{1'b0}} :
+        (B_MAX == 1 ? 1'b1 : ((boundary_beats_reg &lt; count_limited_burst) ? boundary_beats_reg : count_limited_burst));
+  end
+  else
+  begin : widened_read_plan
+    wire [LANE_BITS - 1 : 0] lane = next_address[WORD_SHIFT +: LANE_BITS];
+    wire [LANE_BITS : 0] words_to_alignment = WORDS_PER_BEAT - lane;
+    wire [COUNT_W - 1 : 0] words_at_edge = (issue_remaining_reg &lt; words_to_alignment) ?
+        issue_remaining_reg : words_to_alignment;
+    wire [BOUNDARY_W - 1 : 0] wide_beats_to_boundary = BOUNDARY_BEATS - next_address[11 : BEAT_SHIFT];
+    wire [COUNT_W - 1 : 0] wide_beats_remaining = issue_remaining_reg &gt;&gt; LANE_BITS;
+    // A narrow prefix ends at the next wide-beat boundary. A narrow
+    // suffix ends at the end of the region. Neither crosses 4 KiB.
+    assign next_wide_beat = lane == 0 &amp;&amp; wide_beats_remaining != 0;
+    wire [COUNT_W - 1 : 0] available_beats = next_wide_beat ?
+        ((wide_beats_remaining &lt; wide_beats_to_boundary) ? wide_beats_remaining : wide_beats_to_boundary) :
+        words_at_edge;
+    assign next_burst_length = issue_window ? ((available_beats &lt; B_MAX) ? available_beats : B_MAX) : 0;
+  end
+endgenerate
 
-assign reservation_eligible = region_active_reg &amp;&amp;
-    (issue_remaining_has_high_reg || (issue_remaining_reg[LEN_W - 1 : 0] != 0)) &amp;&amp; !m_axi_arvalid_reg &amp;&amp;
+assign reservation_eligible = region_active_reg &amp;&amp; has_words_to_issue &amp;&amp; !m_axi_arvalid_reg &amp;&amp;
     descriptor_count_reg &lt; MAX_OUTSTANDING &amp;&amp; fifo_credit_nonzero &amp;&amp; !fault_reg &amp;&amp; !peer_fault_active &amp;&amp;
     !r_fault_event;
 
@@ -1186,18 +1289,18 @@ assign activate_pending = drain_complete &amp;&amp; cfg_pending_reg;
 assign fifo_credit = fifo_credit_committed_reg + fifo_credit_token_reg;
 assign fifo_credit_encoded = fifo_credit_token_reg ? fifo_credit_committed_reg : fifo_credit_minus_one_reg;
 assign fifo_credit_nonzero = (fifo_credit_committed_reg != 0) || fifo_credit_token_reg;
-wire activate_configure = cfg_pipe_valid_reg &amp;&amp; cfg_pipe_legal_reg &amp;&amp; cfg_pipe_size_reg == DATA_BITS &amp;&amp;
+wire activate_configure = cfg_pipe_valid_reg &amp;&amp; cfg_pipe_legal_reg &amp;&amp; cfg_pipe_size_reg == WORD_BITS &amp;&amp;
     !cfg_pipe_conflict_reg &amp;&amp; !fault_reg &amp;&amp; !peer_fault_active &amp;&amp; !cfg_pending_reg &amp;&amp;
     (!region_active_reg || drain_complete);
 
-wire fifo_configure_clear = cfg_pipe_valid_reg &amp;&amp; cfg_pipe_legal_reg &amp;&amp; cfg_pipe_size_reg == DATA_BITS &amp;&amp;
+wire fifo_configure_clear = cfg_pipe_valid_reg &amp;&amp; cfg_pipe_legal_reg &amp;&amp; cfg_pipe_size_reg == WORD_BITS &amp;&amp;
     !cfg_pipe_conflict_reg &amp;&amp; !fault_reg &amp;&amp; !peer_fault_active &amp;&amp; !cfg_pending_reg &amp;&amp;
     (!region_active_reg || drain_complete);
-STD_FIFO #(.n_elements(FIFO_DEPTH), .BITSIZE_data_in(DATA_BITS), .BITSIZE_data_out(DATA_BITS),
+STD_FIFO #(.n_elements(FIFO_DEPTH), .BITSIZE_data_in(FIFO_DATA_BITS), .BITSIZE_data_out(FIFO_DATA_BITS),
     .BITSIZE_level(FIFO_COUNT_W))
     fifo(.clock(clock), .reset(reset),
         .clear(fifo_configure_clear || (activate_pending &amp;&amp; !peer_fault_active &amp;&amp; !fault_reg)), .push(r_good),
-        .pop(fifo_load_pop), .data_in(m_axi_rdata), .data_out(fifo_read_data), .level(fifo_count_reg), .empty(),
+        .pop(fifo_load_pop), .data_in(fifo_write_data), .data_out(fifo_read_data), .level(fifo_count_reg), .empty(),
         .full());
 
 always @(posedge clock 1RESET_EDGE)
@@ -1210,7 +1313,7 @@ begin
   begin
     if(cfg_pipe_valid_reg)
     begin
-      if(!cfg_pipe_legal_reg || cfg_pipe_size_reg != DATA_BITS || cfg_pipe_conflict_reg)
+      if(!cfg_pipe_legal_reg || cfg_pipe_size_reg != WORD_BITS || cfg_pipe_conflict_reg)
       begin
       end
       else
@@ -1279,7 +1382,7 @@ begin
   begin
     if(cfg_pipe_valid_reg)
     begin
-      if(!cfg_pipe_legal_reg || cfg_pipe_size_reg != DATA_BITS || cfg_pipe_conflict_reg)
+      if(!cfg_pipe_legal_reg || cfg_pipe_size_reg != WORD_BITS || cfg_pipe_conflict_reg)
       begin
       end
       else
@@ -1453,7 +1556,7 @@ begin
     configure_ack_reg &lt;= 1'b0;
     if(cfg_pipe_valid_reg)
     begin
-      if(!cfg_pipe_legal_reg || cfg_pipe_size_reg != DATA_BITS || cfg_pipe_conflict_reg)
+      if(!cfg_pipe_legal_reg || cfg_pipe_size_reg != WORD_BITS || cfg_pipe_conflict_reg)
       begin
       end
       else
@@ -1481,7 +1584,7 @@ begin
   begin
     if(cfg_pipe_valid_reg)
     begin
-      if(!cfg_pipe_legal_reg || cfg_pipe_size_reg != DATA_BITS || cfg_pipe_conflict_reg)
+      if(!cfg_pipe_legal_reg || cfg_pipe_size_reg != WORD_BITS || cfg_pipe_conflict_reg)
       begin
       end
       else
@@ -1626,7 +1729,7 @@ begin
   begin
     if(cfg_pipe_valid_reg)
     begin
-      if(!cfg_pipe_legal_reg || cfg_pipe_size_reg != DATA_BITS || cfg_pipe_conflict_reg)
+      if(!cfg_pipe_legal_reg || cfg_pipe_size_reg != WORD_BITS || cfg_pipe_conflict_reg)
       begin
       end
       else
@@ -1639,10 +1742,13 @@ begin
     end
     if(m_axi_arvalid_reg &amp;&amp; m_axi_arready)
     begin
-      issue_remaining_reg[LEN_W - 1 : 0] &lt;= issue_remaining_reg[LEN_W - 1 : 0] - accepted_burst_beats;
-      if(issue_remaining_reg[LEN_W - 1 : 0] &lt; accepted_burst_beats)
+      if(WIDENED)
+        issue_remaining_reg &lt;= issue_remaining_reg - accepted_burst_words;
+      else
       begin
-        issue_remaining_reg[COUNT_W - 1 : LEN_W] &lt;= issue_remaining_reg[COUNT_W - 1 : LEN_W] - 1'b1;
+        issue_remaining_reg[LEN_W - 1 : 0] &lt;= issue_remaining_reg[LEN_W - 1 : 0] - accepted_burst_beats;
+        if(issue_remaining_reg[LEN_W - 1 : 0] &lt; accepted_burst_beats)
+          issue_remaining_reg[COUNT_W - 1 : LEN_W] &lt;= issue_remaining_reg[COUNT_W - 1 : LEN_W] - 1'b1;
       end
     end
     if(activate_pending &amp;&amp; !peer_fault_active &amp;&amp; !fault_reg)
@@ -1662,7 +1768,7 @@ begin
   begin
     if(cfg_pipe_valid_reg)
     begin
-      if(!cfg_pipe_legal_reg || cfg_pipe_size_reg != DATA_BITS || cfg_pipe_conflict_reg)
+      if(!cfg_pipe_legal_reg || cfg_pipe_size_reg != WORD_BITS || cfg_pipe_conflict_reg)
       begin
       end
       else
@@ -1700,7 +1806,7 @@ begin
   begin
     if(cfg_pipe_valid_reg)
     begin
-      if(!cfg_pipe_legal_reg || cfg_pipe_size_reg != DATA_BITS || cfg_pipe_conflict_reg)
+      if(!cfg_pipe_legal_reg || cfg_pipe_size_reg != WORD_BITS || cfg_pipe_conflict_reg)
       begin
       end
       else
@@ -1713,7 +1819,7 @@ begin
     end
     if(m_axi_arvalid_reg &amp;&amp; m_axi_arready)
     begin
-      issued_reg &lt;= issued_reg + {{(COUNT_W - BITSIZE_m_axi_arlen){1'b0}}, m_axi_arlen_reg} + 1'b1;
+      issued_reg &lt;= issued_reg + accepted_burst_words;
     end
     if(activate_pending &amp;&amp; !peer_fault_active &amp;&amp; !fault_reg)
     begin
@@ -1732,7 +1838,7 @@ begin
   begin
     if(cfg_pipe_valid_reg)
     begin
-      if(!cfg_pipe_legal_reg || cfg_pipe_size_reg != DATA_BITS || cfg_pipe_conflict_reg)
+      if(!cfg_pipe_legal_reg || cfg_pipe_size_reg != WORD_BITS || cfg_pipe_conflict_reg)
       begin
       end
       else
@@ -1750,7 +1856,7 @@ begin
       end
       else
       begin
-        if(fifo_count_reg == 0)
+        if(!fifo_load_done)
         begin
           load_pending_reg &lt;= 1'b1;
         end
@@ -1777,7 +1883,7 @@ begin
   begin
     if(cfg_pipe_valid_reg)
     begin
-      if(!cfg_pipe_legal_reg || cfg_pipe_size_reg != DATA_BITS || cfg_pipe_conflict_reg)
+      if(!cfg_pipe_legal_reg || cfg_pipe_size_reg != WORD_BITS || cfg_pipe_conflict_reg)
       begin
       end
       else
@@ -1795,7 +1901,7 @@ begin
       end
       else
       begin
-        if(fifo_count_reg == 0)
+        if(!fifo_load_done)
         begin
           load_pending_valid_reg &lt;= load_request_valid;
         end
@@ -1822,7 +1928,7 @@ begin
   begin
     if(cfg_pipe_valid_reg)
     begin
-      if(!cfg_pipe_legal_reg || cfg_pipe_size_reg != DATA_BITS || cfg_pipe_conflict_reg)
+      if(!cfg_pipe_legal_reg || cfg_pipe_size_reg != WORD_BITS || cfg_pipe_conflict_reg)
       begin
       end
       else
@@ -1906,7 +2012,7 @@ begin
   begin
     if(cfg_pipe_valid_reg)
     begin
-      if(!cfg_pipe_legal_reg || cfg_pipe_size_reg != DATA_BITS || cfg_pipe_conflict_reg)
+      if(!cfg_pipe_legal_reg || cfg_pipe_size_reg != WORD_BITS || cfg_pipe_conflict_reg)
       begin
       end
       else
@@ -1919,7 +2025,7 @@ begin
     end
     if(fifo_load_done &amp;&amp; !peer_fault_active)
     begin
-      next_expected_address_reg &lt;= next_expected_address_reg + BEAT_BYTES;
+      next_expected_address_reg &lt;= next_expected_address_reg + WORD_BYTES;
     end
     if(activate_pending &amp;&amp; !peer_fault_active &amp;&amp; !fault_reg)
     begin
@@ -1938,7 +2044,7 @@ begin
   begin
     if(cfg_pipe_valid_reg)
     begin
-      if(!cfg_pipe_legal_reg || cfg_pipe_size_reg != DATA_BITS || cfg_pipe_conflict_reg)
+      if(!cfg_pipe_legal_reg || cfg_pipe_size_reg != WORD_BITS || cfg_pipe_conflict_reg)
       begin
       end
       else
@@ -1968,7 +2074,7 @@ begin
   begin
     if(cfg_pipe_valid_reg)
     begin
-      if(!cfg_pipe_legal_reg || cfg_pipe_size_reg != DATA_BITS || cfg_pipe_conflict_reg)
+      if(!cfg_pipe_legal_reg || cfg_pipe_size_reg != WORD_BITS || cfg_pipe_conflict_reg)
       begin
       end
       else
@@ -1998,7 +2104,7 @@ begin
   begin
     if(cfg_pipe_valid_reg)
     begin
-      if(!cfg_pipe_legal_reg || cfg_pipe_size_reg != DATA_BITS || cfg_pipe_conflict_reg)
+      if(!cfg_pipe_legal_reg || cfg_pipe_size_reg != WORD_BITS || cfg_pipe_conflict_reg)
       begin
       end
       else
@@ -2033,7 +2139,7 @@ begin
   begin
     if(cfg_pipe_valid_reg)
     begin
-      if(!cfg_pipe_legal_reg || cfg_pipe_size_reg != DATA_BITS || cfg_pipe_conflict_reg)
+      if(!cfg_pipe_legal_reg || cfg_pipe_size_reg != WORD_BITS || cfg_pipe_conflict_reg)
       begin
       end
       else
@@ -2061,7 +2167,7 @@ begin
   begin
     if(cfg_pipe_valid_reg)
     begin
-      if(!cfg_pipe_legal_reg || cfg_pipe_size_reg != DATA_BITS || cfg_pipe_conflict_reg)
+      if(!cfg_pipe_legal_reg || cfg_pipe_size_reg != WORD_BITS || cfg_pipe_conflict_reg)
       begin
       end
       else
@@ -2089,7 +2195,7 @@ begin
   begin
     if(cfg_pipe_valid_reg)
     begin
-      if(!cfg_pipe_legal_reg || cfg_pipe_size_reg != DATA_BITS || cfg_pipe_conflict_reg)
+      if(!cfg_pipe_legal_reg || cfg_pipe_size_reg != WORD_BITS || cfg_pipe_conflict_reg)
       begin
       end
       else
@@ -2106,7 +2212,7 @@ begin
       begin
         if(r_good)
         begin
-          returned_reg &lt;= returned_reg + 1'b1;
+          returned_reg &lt;= returned_reg + returned_words;
         end
       end
     end
@@ -2178,7 +2284,7 @@ begin
   else
   begin
     if(peer_fault_active ||
-        (cfg_pipe_valid_reg &amp;&amp; (!cfg_pipe_legal_reg || cfg_pipe_size_reg != DATA_BITS || cfg_pipe_conflict_reg)) ||
+        (cfg_pipe_valid_reg &amp;&amp; (!cfg_pipe_legal_reg || cfg_pipe_size_reg != WORD_BITS || cfg_pipe_conflict_reg)) ||
         (!peer_fault_active &amp;&amp; start &amp;&amp; in1 == OP_LOAD &amp;&amp; !load_pending_reg &amp;&amp; !load_request_valid) || r_fault_event ||
         (start &amp;&amp; in1 == OP_STORE))
     begin
@@ -2190,7 +2296,6 @@ end
         </module_o>
       </circuit>
     </cell>
-
     <cell>
       <name>MinimalAXI4AdapterSingleBeat</name>
       <circuit>
@@ -2670,12 +2775,19 @@ end
 localparam integer DATA_BITS = BITSIZE_m_axi_wdata;
 localparam integer BEAT_BYTES = DATA_BITS / 8;
 localparam integer BEAT_SHIFT = $clog2(BEAT_BYTES);
+localparam integer WORD_BITS = BITSIZE_in3;
+localparam integer WORD_BYTES = WORD_BITS / 8;
+localparam integer WORD_SHIFT = $clog2(WORD_BYTES);
+localparam integer LANE_BITS = BEAT_SHIFT - WORD_SHIFT;
+localparam integer WIDENED = DATA_BITS &gt; WORD_BITS;
+localparam integer FIFO_DATA_BITS = DATA_BITS + (WIDENED ? BEAT_BYTES : 0);
 localparam integer COUNT_BITS = BITSIZE_in5;
 localparam integer COUNT_W = COUNT_BITS - 1;
 localparam integer OFFSET_W = (ADDR_BITS &gt; COUNT_W ? ADDR_BITS : COUNT_W);
 localparam integer FIFO_COUNT_W = $clog2(FIFO_DEPTH + 1);
 localparam integer LEN_W = (B_MAX &lt; 1) ? 1 : $clog2(B_MAX + 1);
-localparam integer END_BEAT_W = ((ADDR_BITS - BEAT_SHIFT) &gt; COUNT_BITS ? (ADDR_BITS - BEAT_SHIFT) : COUNT_BITS) + 1;
+localparam integer WORD_IDX_BITS = ADDR_BITS - WORD_SHIFT;
+localparam integer END_WORD_W = (WORD_IDX_BITS &gt; COUNT_BITS ? WORD_IDX_BITS : COUNT_BITS) + 1;
 localparam integer BOUNDARY_BEATS = 4096 / BEAT_BYTES;
 localparam integer BOUNDARY_W = $clog2(BOUNDARY_BEATS) + 1;
 localparam integer OP_STORE = 1;
@@ -2760,10 +2872,17 @@ reg [DESC_PTR_W - 1 : 0] descriptor_w_ptr_reg;
 reg [DESC_PTR_W - 1 : 0] descriptor_b_ptr_reg;
 reg [DESC_COUNT_W - 1 : 0] descriptor_count_reg;
 reg [RESERVED_COUNT_W - 1 : 0] reserved_data_count_reg;
-wire [BITSIZE_in3 - 1 : 0] fifo_read_data;
+wire [FIFO_DATA_BITS - 1 : 0] fifo_read_data;
+wire [FIFO_DATA_BITS - 1 : 0] fifo_write_data;
+wire fifo_write_enable;
+wire fast_pipe_uses_fifo_slot;
+wire [COUNT_W - 1 : 0] cfg_bus_beats;
+wire [COUNT_W - 1 : 0] configured_bus_beats;
+wire [ADDR_BITS - 1 : 0] cfg_bus_base = (cfg_pipe_base_reg &gt;&gt; BEAT_SHIFT) &lt;&lt; BEAT_SHIFT;
+wire [ADDR_BITS - 1 : 0] region_bus_base = (region_base_reg &gt;&gt; BEAT_SHIFT) &lt;&lt; BEAT_SHIFT;
 
 wire [FIFO_COUNT_W - 1 : 0] fifo_count_reg;
-wire [END_BEAT_W - 1 : 0] region_end;
+wire [END_WORD_W - 1 : 0] region_end;
 reg [LEN_W - 1 : 0] burst_limit;
 reg [LEN_W - 1 : 0] plan_limit;
 reg [BOUNDARY_W - 1 : 0] boundary_beats_reg;
@@ -2795,8 +2914,7 @@ wire fast_credit_available;
 wire fast_store_accept;
 wire capture_store_pending = (FAST_STORE_ACK == 0) ? (fifo_count_reg == FIFO_DEPTH) : !fast_store_accept;
 wire fast_pipe_push;
-wire fast_data_enqueue;
-wire [END_BEAT_W - 1 : 0] address_end_limit;
+wire [END_WORD_W - 1 : 0] address_end_limit;
 wire configure_range_valid;
 wire configure_alignment_valid;
 wire [OFFSET_W - 1 : 0] accepted_offset;
@@ -2805,7 +2923,6 @@ wire [OFFSET_W - 1 : 0] plan_scheduled_offset;
 wire [STORE_ADDR_CHUNK_COUNT - 1 : 0] store_address_chunk_valid;
 wire store_address_final_carry;
 wire store_address_high_zero;
-wire [BITSIZE_in3 - 1 : 0] fifo_head;
 wire b_ready;
 wire w_valid;
 wire aw_valid;
@@ -2817,7 +2934,7 @@ reg axi_local_diagnostic_reported;
 reg axi_ignored_diagnostic_reported;
 reg axi_peer_diagnostic_reported;
 wire axi_config_fault_event =
-    cfg_pipe_valid_reg &amp;&amp; (!cfg_pipe_legal_reg || cfg_pipe_size_reg != DATA_BITS || !cfg_pipe_idle_reg);
+    cfg_pipe_valid_reg &amp;&amp; (!cfg_pipe_legal_reg || cfg_pipe_size_reg != WORD_BITS || !cfg_pipe_idle_reg);
 wire axi_store_fault_event =
     !fault_reg &amp;&amp; !peer_fault_active &amp;&amp; direct_store &amp;&amp; !store_pending_reg &amp;&amp; !store_request_valid;
 wire axi_pending_store_fault_event = store_pending_reg &amp;&amp; pending_store_changed;
@@ -2911,14 +3028,14 @@ wire plan_push;
 wire plan_pop;
 wire direct_store_write = (FAST_STORE_ACK == 0) &amp;&amp; !fault_reg &amp;&amp; !peer_fault_active &amp;&amp; direct_store &amp;&amp;
     !store_pending_reg &amp;&amp; store_request_valid &amp;&amp; fifo_count_reg != FIFO_DEPTH;
-wire fifo_write_enable = fast_pipe_push || direct_store_write || pending_store_enqueue;
+wire pack_word = fast_pipe_push || direct_store_write || pending_store_enqueue;
 
 assign out1 = {BITSIZE_out1{1'b0}};
 assign fault = fault_reg;
 assign peer_fault_active = (PEER_FAULT_ENABLE != 0) ? peer_fault : 1'b0;
 assign scheduled_low_sum = {1'b0, scheduled_reg[LEN_W - 1 : 0]} + {1'b0, reserve_beats};
 assign plan_scheduled_low_sum = {1'b0, plan_scheduled_reg[LEN_W - 1 : 0]} + {1'b0, plan_limit};
-wire activate_configure = cfg_pipe_valid_reg &amp;&amp; cfg_pipe_legal_reg &amp;&amp; cfg_pipe_size_reg == DATA_BITS &amp;&amp;
+wire activate_configure = cfg_pipe_valid_reg &amp;&amp; cfg_pipe_legal_reg &amp;&amp; cfg_pipe_size_reg == WORD_BITS &amp;&amp;
     cfg_pipe_idle_reg &amp;&amp; !fault_reg &amp;&amp; !peer_fault_active;
 // A configured single-beat region has consecutive addresses. One AW cursor
 // replaces the descriptor address ring; stalled AW keeps its current address.
@@ -2936,7 +3053,7 @@ generate
       begin
         if(activate_configure)
         begin
-          address_reg &lt;= cfg_pipe_base_reg;
+          address_reg &lt;= cfg_bus_base;
         end
         else if(aw_push)
         begin
@@ -2956,12 +3073,10 @@ assign m_axi_awsize = BEAT_SHIFT;
 assign m_axi_awburst = 2'b01;
 assign m_axi_awid = 1'b0;
 assign m_axi_awvalid = aw_valid;
-assign m_axi_wdata = fifo_head;
-assign m_axi_wstrb = {BITSIZE_m_axi_wstrb{1'b1}};
+assign m_axi_wdata = fifo_read_data[DATA_BITS - 1 : 0];
 assign m_axi_wlast = w_valid &amp;&amp; (descriptor_w_remaining_reg[descriptor_w_ptr_reg] == 1);
 assign m_axi_wvalid = w_valid;
 assign m_axi_bready = b_ready;
-assign fifo_head = fifo_read_data;
 assign aw_valid = (descriptor_count_reg != 0) &amp;&amp; descriptor_valid_reg[descriptor_aw_ptr_reg] &amp;&amp;
     !descriptor_aw_done_reg[descriptor_aw_ptr_reg];
 assign w_valid = (descriptor_count_reg != 0) &amp;&amp; descriptor_valid_reg[descriptor_w_ptr_reg] &amp;&amp;
@@ -2973,33 +3088,33 @@ assign w_push = m_axi_wvalid &amp;&amp; m_axi_wready;
 assign b_push = m_axi_bvalid &amp;&amp; m_axi_bready;
 assign b_fault_now = b_push &amp;&amp; ((|m_axi_bid) || (m_axi_bresp != 0));
 assign store_input = start &amp;&amp; (in1 == OP_STORE);
-assign accepted_offset = {{(OFFSET_W - COUNT_W){1'b0}}, accepted_reg} &lt;&lt; BEAT_SHIFT;
+assign accepted_offset = {{(OFFSET_W - COUNT_W){1'b0}}, accepted_reg} &lt;&lt; WORD_SHIFT;
 assign scheduled_offset = {{(OFFSET_W - COUNT_W){1'b0}}, scheduled_reg} &lt;&lt; BEAT_SHIFT;
 assign plan_scheduled_offset = {{(OFFSET_W - COUNT_W){1'b0}}, plan_scheduled_reg} &lt;&lt; BEAT_SHIFT;
-assign address_end_limit = {1'b1, {(ADDR_BITS - BEAT_SHIFT){1'b0}}};
-assign region_end = {{(END_BEAT_W - (ADDR_BITS - BEAT_SHIFT)){1'b0}}, in4[ADDR_BITS - 1 : BEAT_SHIFT]} +
-    {{(END_BEAT_W - COUNT_BITS){1'b0}}, in5};
+assign address_end_limit = {1'b1, {WORD_IDX_BITS{1'b0}}};
+wire [END_WORD_W - 1 : 0] base_word = in4 &gt;&gt; WORD_SHIFT;
+assign region_end = base_word + in5;
 generate
-  if((ADDR_BITS - BEAT_SHIFT) &gt; COUNT_BITS &amp;&amp; BITSIZE_in4 == ADDR_BITS)
+  if(WORD_IDX_BITS &gt; COUNT_BITS &amp;&amp; BITSIZE_in4 == ADDR_BITS)
   begin : optimized_configure_range
-    wire [COUNT_BITS : 0] range_low_sum = {1'b0, in4[BEAT_SHIFT +: COUNT_BITS]} + {1'b0, in5};
-    assign configure_range_valid = !(&amp;in4[ADDR_BITS - 1 : BEAT_SHIFT + COUNT_BITS]) || !range_low_sum[COUNT_BITS] ||
+    wire [COUNT_BITS : 0] range_low_sum = {1'b0, in4[WORD_SHIFT +: COUNT_BITS]} + {1'b0, in5};
+    assign configure_range_valid = !(&amp;in4[ADDR_BITS - 1 : WORD_SHIFT + COUNT_BITS]) || !range_low_sum[COUNT_BITS] ||
         !(|range_low_sum[COUNT_BITS - 1 : 0]);
   end
   else
   begin : legacy_configure_range
     assign configure_range_valid = region_end &lt;= address_end_limit;
   end
-  if(BEAT_SHIFT == 0)
+  if(WORD_SHIFT == 0)
   begin : byte_beat_alignment
     assign configure_alignment_valid = 1'b1;
   end
   else
   begin : wider_beat_alignment
-    assign configure_alignment_valid = !(|in4[BEAT_SHIFT - 1 : 0]);
+    assign configure_alignment_valid = !(|in4[WORD_SHIFT - 1 : 0]);
   end
 endgenerate
-assign configure_valid = (in2 == DATA_BITS) &amp;&amp; configure_alignment_valid &amp;&amp;
+assign configure_valid = (in2 == WORD_BITS) &amp;&amp; configure_alignment_valid &amp;&amp;
     (in5[COUNT_BITS - 1] == 1'b0) &amp;&amp; ((in5 == 0) || configure_range_valid);
 assign configure_capture = !peer_fault_active &amp;&amp; start &amp;&amp; (in1 == OP_CONFIGURE) &amp;&amp; !cfg_seen_reg &amp;&amp;
     !cfg_pipe_valid_reg &amp;&amp; !store_pending_reg;
@@ -3056,8 +3171,8 @@ endgenerate
 assign store_address_valid = (FAST_STORE_ACK != 0) ? (in4 == next_expected_address_reg) :
     ((&amp;store_address_chunk_valid) &amp;&amp; store_address_high_zero);
 assign store_request_valid = (FAST_STORE_ACK != 0) ?
-    (region_active_reg &amp;&amp; !stores_exhausted_reg &amp;&amp; (in2 == DATA_BITS) &amp;&amp; store_address_valid) :
-    (region_active_reg &amp;&amp; (accepted_reg &lt; region_count_reg) &amp;&amp; (in2 == DATA_BITS) &amp;&amp; store_address_valid);
+    (region_active_reg &amp;&amp; !stores_exhausted_reg &amp;&amp; (in2 == WORD_BITS) &amp;&amp; store_address_valid) :
+    (region_active_reg &amp;&amp; (accepted_reg &lt; region_count_reg) &amp;&amp; (in2 == WORD_BITS) &amp;&amp; store_address_valid);
 assign direct_store = store_input &amp;&amp;
     (!store_seen_reg || in2 != store_size_reg || in3 != store_data_reg || in4 != store_address_reg) &amp;&amp;
     !store_pending_reg;
@@ -3070,7 +3185,7 @@ assign store_enqueue = !fault_reg &amp;&amp; !peer_fault_active &amp;&amp;
     pending_store_enqueue :
     ((direct_store &amp;&amp; store_request_valid &amp;&amp; (fifo_count_reg &lt; FIFO_DEPTH)) || pending_store_enqueue));
 assign fast_credit_available =
-    (fifo_count_reg + {{(FIFO_COUNT_W - 1){1'b0}}, (fast_pipe_valid | store_pending_reg)}) &lt; FIFO_SLOT_LIMIT;
+    (fifo_count_reg + {{(FIFO_COUNT_W - 1){1'b0}}, (fast_pipe_uses_fifo_slot | store_pending_reg)}) &lt; FIFO_SLOT_LIMIT;
 assign fast_store_accept = (FAST_STORE_ACK != 0) &amp;&amp; store_input &amp;&amp; !store_pending_reg &amp;&amp; store_request_valid &amp;&amp;
     fast_credit_available &amp;&amp; !fault_reg &amp;&amp; !peer_fault_active &amp;&amp; !b_fault_now;
 assign store_ack_match = store_ack_reg &amp;&amp;
@@ -3078,9 +3193,76 @@ assign store_ack_match = store_ack_reg &amp;&amp;
     ((in1 == OP_STORE) &amp;&amp; (in2 == store_ack_size_reg) &amp;&amp; (in3 == store_ack_data_reg) &amp;&amp;
     (in4 == store_ack_address_reg)));
 assign direct_store_ack = fast_store_accept;
-wire [BITSIZE_in3 - 1 : 0] fifo_write_data =
+wire [WORD_BITS - 1 : 0] store_word =
     pending_store_enqueue ? pending_data_reg : (direct_store_write ? in3 : fast_pipe_data);
-STD_FIFO #(.n_elements(FIFO_DEPTH), .BITSIZE_data_in(BITSIZE_in3), .BITSIZE_data_out(BITSIZE_in3),
+generate
+  if(!WIDENED)
+  begin : native_write_data
+    assign fifo_write_enable = pack_word;
+    assign fifo_write_data = store_word;
+    assign m_axi_wstrb = {BITSIZE_m_axi_wstrb{1'b1}};
+    assign fast_pipe_uses_fifo_slot = fast_pipe_valid;
+    assign cfg_bus_beats = cfg_pipe_count_reg[COUNT_W - 1 : 0];
+    assign configured_bus_beats = region_count_reg;
+  end
+  else
+  begin : widened_write_data
+    reg [LANE_BITS - 1 : 0] lane_reg;
+    reg [DATA_BITS - 1 : 0] data_reg;
+    reg [BEAT_BYTES - 1 : 0] strobes_reg;
+    reg [COUNT_W - 1 : 0] bus_beats_reg;
+    wire [DATA_BITS - 1 : 0] packed_data;
+    wire [BEAT_BYTES - 1 : 0] packed_strobes;
+    wire last_pipe_word = (accepted_reg == region_count_reg);
+    wire last_direct_word = (accepted_reg + 1'b1 == region_count_reg);
+    wire last_lane = &amp;lane_reg;
+    wire emit_beat = last_lane || (fast_pipe_valid ? last_pipe_word : last_direct_word);
+    wire [COUNT_BITS - 1 : 0] covered_words = cfg_pipe_count_reg +
+        cfg_pipe_base_reg[WORD_SHIFT +: LANE_BITS] + (DATA_BITS / WORD_BITS - 1);
+
+    // Every FIFO entry is one aligned AXI beat. Its strobes preserve data
+    // before/after the programmed region on a partial first or last beat.
+    assign cfg_bus_beats = cfg_pipe_count_reg == 0 ? 0 : (covered_words &gt;&gt; LANE_BITS);
+    assign configured_bus_beats = bus_beats_reg;
+    assign fifo_write_enable = pack_word &amp;&amp; emit_beat;
+    assign fifo_write_data = {packed_strobes, packed_data};
+    assign m_axi_wstrb = fifo_read_data[DATA_BITS +: BEAT_BYTES];
+    assign fast_pipe_uses_fifo_slot = fast_pipe_valid &amp;&amp; (last_lane || last_pipe_word);
+
+    genvar lane;
+    for(lane = 0; lane &lt; DATA_BITS / WORD_BITS; lane = lane + 1)
+    begin : insert_word
+      assign packed_data[lane * WORD_BITS +: WORD_BITS] = (lane_reg == lane) ? store_word :
+          data_reg[lane * WORD_BITS +: WORD_BITS];
+      assign packed_strobes[lane * WORD_BYTES +: WORD_BYTES] = (lane_reg == lane) ? {WORD_BYTES{1'b1}} :
+          strobes_reg[lane * WORD_BYTES +: WORD_BYTES];
+    end
+
+    always @(posedge clock 1RESET_EDGE)
+    begin
+      if(1RESET_VALUE)
+      begin
+        lane_reg &lt;= 0;
+        strobes_reg &lt;= 0;
+        bus_beats_reg &lt;= 0;
+      end
+      else if(activate_configure)
+      begin
+        lane_reg &lt;= cfg_pipe_base_reg[WORD_SHIFT +: LANE_BITS];
+        strobes_reg &lt;= 0;
+        bus_beats_reg &lt;= cfg_bus_beats;
+      end
+      else if(pack_word)
+      begin
+        lane_reg &lt;= lane_reg + 1'b1;
+        strobes_reg &lt;= emit_beat ? {BEAT_BYTES{1'b0}} : packed_strobes;
+        data_reg &lt;= packed_data;
+      end
+    end
+  end
+endgenerate
+
+STD_FIFO #(.n_elements(FIFO_DEPTH), .BITSIZE_data_in(FIFO_DATA_BITS), .BITSIZE_data_out(FIFO_DATA_BITS),
     .BITSIZE_level(FIFO_COUNT_W))
     fifo(.clock(clock), .reset(reset), .clear(activate_configure), .push(fifo_write_enable), .pop(w_push),
         .data_in(fifo_write_data), .data_out(fifo_read_data), .level(fifo_count_reg), .empty(), .full());
@@ -3092,7 +3274,7 @@ generate
     (* dont_touch = &quot;true&quot; *) reg [BITSIZE_in3 - 1 : 0] fast_pipe_hold_data_reg;
     // The accepted CONFIGURE clears the payload pipe; the condition mirrors the
     // CONFIGURE-pipeline branch of the main sequential block.
-    wire fast_pipe_cfg_clear = cfg_pipe_valid_reg &amp;&amp; cfg_pipe_legal_reg &amp;&amp; (cfg_pipe_size_reg == DATA_BITS) &amp;&amp;
+    wire fast_pipe_cfg_clear = cfg_pipe_valid_reg &amp;&amp; cfg_pipe_legal_reg &amp;&amp; (cfg_pipe_size_reg == WORD_BITS) &amp;&amp;
         cfg_pipe_idle_reg &amp;&amp; !fault_reg &amp;&amp; !peer_fault_active;
     always @(posedge clock 1RESET_EDGE)
     begin
@@ -3142,9 +3324,8 @@ generate
 endgenerate
 
 assign fast_pipe_push = fast_pipe_valid;
-assign fast_data_enqueue = fast_pipe_push || pending_store_enqueue;
 assign drain_complete = region_active_reg &amp;&amp; (accepted_reg == region_count_reg) &amp;&amp;
-    (completed_reg == region_count_reg) &amp;&amp; (fifo_count_reg == 0) &amp;&amp; (plan_count_reg == 0) &amp;&amp;
+    (completed_reg == configured_bus_beats) &amp;&amp; (fifo_count_reg == 0) &amp;&amp; (plan_count_reg == 0) &amp;&amp;
     (descriptor_count_reg == 0) &amp;&amp; !store_pending_reg &amp;&amp; ((FAST_STORE_ACK != 0) ? !fast_pipe_valid : 1'b1);
 
 // Parameter legality is checked at elaboration time, where synthesis can see it too: an
@@ -3164,9 +3345,17 @@ generate
   begin : PARAM_CHECK_FIFO_DEPTH
     $fatal(1, &quot;FIFO_DEPTH must be a power of two &gt;= B_MAX and &lt;= 4096&quot;);
   end
-  if(DATA_BITS != 32)
+  if(!(DATA_BITS &gt;= 8 &amp;&amp; DATA_BITS &lt;= 1024 &amp;&amp; (DATA_BITS &amp; (DATA_BITS - 1)) == 0))
   begin : PARAM_CHECK_DATA_BITS
-    $fatal(1, &quot;F1 writer supports 32-bit data beats only&quot;);
+    $fatal(1, &quot;BITSIZE_m_axi_wdata must be a power-of-two width in [8,1024]&quot;);
+  end
+  else if(!(WORD_BITS &gt;= 8 &amp;&amp; WORD_BITS &lt;= DATA_BITS &amp;&amp; (WORD_BITS &amp; (WORD_BITS - 1)) == 0))
+  begin : PARAM_CHECK_WORD_BITS
+    $fatal(1, &quot;Write frontend word must be a power-of-two byte width dividing the AXI beat&quot;);
+  end
+  if(BITSIZE_m_axi_wstrb != BEAT_BYTES)
+  begin : PARAM_CHECK_WSTRB
+    $fatal(1, &quot;Write strobe width must match the AXI beat width in bytes&quot;);
   end
   if(ADDR_BITS &lt; 12)
   begin : PARAM_CHECK_ADDR_BITS
@@ -3185,8 +3374,12 @@ begin
     $fatal(1, &quot;MAX_OUTSTANDING must be in [1,16]&quot;);
   if(!(FIFO_DEPTH &gt;= B_MAX &amp;&amp; FIFO_DEPTH &lt;= 4096 &amp;&amp; (FIFO_DEPTH &amp; (FIFO_DEPTH - 1)) == 0))
     $fatal(1, &quot;FIFO_DEPTH must be a power of two &gt;= B_MAX and &lt;= 4096&quot;);
-  if(DATA_BITS != 32)
-    $fatal(1, &quot;F1 writer supports 32-bit data beats only&quot;);
+  if(!(DATA_BITS &gt;= 8 &amp;&amp; DATA_BITS &lt;= 1024 &amp;&amp; (DATA_BITS &amp; (DATA_BITS - 1)) == 0))
+    $fatal(1, &quot;BITSIZE_m_axi_wdata must be a power-of-two width in [8,1024]&quot;);
+  else if(!(WORD_BITS &gt;= 8 &amp;&amp; WORD_BITS &lt;= DATA_BITS &amp;&amp; (WORD_BITS &amp; (WORD_BITS - 1)) == 0))
+    $fatal(1, &quot;Write frontend word must be a power-of-two byte width dividing the AXI beat&quot;);
+  if(BITSIZE_m_axi_wstrb != BEAT_BYTES)
+    $fatal(1, &quot;Write strobe width must match the AXI beat width in bytes&quot;);
   if(ADDR_BITS &lt; 12)
     $fatal(1, &quot;address width must be at least 12 bits for the 4 KiB rule&quot;);
 end
@@ -3252,7 +3445,7 @@ begin
   begin
     if(cfg_pipe_valid_reg)
     begin
-      if(!cfg_pipe_legal_reg || cfg_pipe_size_reg != DATA_BITS || !cfg_pipe_idle_reg)
+      if(!cfg_pipe_legal_reg || cfg_pipe_size_reg != WORD_BITS || !cfg_pipe_idle_reg)
       begin
       end
       else
@@ -3309,7 +3502,7 @@ begin
   begin
     if(cfg_pipe_valid_reg)
     begin
-      if(!cfg_pipe_legal_reg || cfg_pipe_size_reg != DATA_BITS || !cfg_pipe_idle_reg)
+      if(!cfg_pipe_legal_reg || cfg_pipe_size_reg != WORD_BITS || !cfg_pipe_idle_reg)
       begin
       end
       else
@@ -3344,7 +3537,7 @@ begin
   begin
     if(cfg_pipe_valid_reg)
     begin
-      if(!cfg_pipe_legal_reg || cfg_pipe_size_reg != DATA_BITS || !cfg_pipe_idle_reg)
+      if(!cfg_pipe_legal_reg || cfg_pipe_size_reg != WORD_BITS || !cfg_pipe_idle_reg)
       begin
       end
       else
@@ -3553,7 +3746,7 @@ begin
   begin
     if(cfg_pipe_valid_reg)
     begin
-      if(!cfg_pipe_legal_reg || cfg_pipe_size_reg != DATA_BITS || !cfg_pipe_idle_reg)
+      if(!cfg_pipe_legal_reg || cfg_pipe_size_reg != WORD_BITS || !cfg_pipe_idle_reg)
       begin
       end
       else
@@ -3582,7 +3775,7 @@ begin
     configure_ack_reg &lt;= 1'b0;
     if(cfg_pipe_valid_reg)
     begin
-      if(!cfg_pipe_legal_reg || cfg_pipe_size_reg != DATA_BITS || !cfg_pipe_idle_reg)
+      if(!cfg_pipe_legal_reg || cfg_pipe_size_reg != WORD_BITS || !cfg_pipe_idle_reg)
       begin
       end
       else
@@ -3626,7 +3819,7 @@ begin
   begin
     if(cfg_pipe_valid_reg)
     begin
-      if(!cfg_pipe_legal_reg || cfg_pipe_size_reg != DATA_BITS || !cfg_pipe_idle_reg)
+      if(!cfg_pipe_legal_reg || cfg_pipe_size_reg != WORD_BITS || !cfg_pipe_idle_reg)
       begin
       end
       else
@@ -3665,7 +3858,7 @@ begin : update_descriptor_aw_done
   begin
     if(cfg_pipe_valid_reg)
     begin
-      if(!cfg_pipe_legal_reg || cfg_pipe_size_reg != DATA_BITS || !cfg_pipe_idle_reg)
+      if(!cfg_pipe_legal_reg || cfg_pipe_size_reg != WORD_BITS || !cfg_pipe_idle_reg)
       begin
       end
       else
@@ -3706,7 +3899,7 @@ begin
   begin
     if(cfg_pipe_valid_reg)
     begin
-      if(!cfg_pipe_legal_reg || cfg_pipe_size_reg != DATA_BITS || !cfg_pipe_idle_reg)
+      if(!cfg_pipe_legal_reg || cfg_pipe_size_reg != WORD_BITS || !cfg_pipe_idle_reg)
       begin
       end
       else
@@ -3742,7 +3935,7 @@ begin
   begin
     if(cfg_pipe_valid_reg)
     begin
-      if(!cfg_pipe_legal_reg || cfg_pipe_size_reg != DATA_BITS || !cfg_pipe_idle_reg)
+      if(!cfg_pipe_legal_reg || cfg_pipe_size_reg != WORD_BITS || !cfg_pipe_idle_reg)
       begin
       end
       else
@@ -3796,7 +3989,7 @@ begin
   begin
     if(cfg_pipe_valid_reg)
     begin
-      if(!cfg_pipe_legal_reg || cfg_pipe_size_reg != DATA_BITS || !cfg_pipe_idle_reg)
+      if(!cfg_pipe_legal_reg || cfg_pipe_size_reg != WORD_BITS || !cfg_pipe_idle_reg)
       begin
       end
       else
@@ -3835,7 +4028,7 @@ begin : update_descriptor_valid
   begin
     if(cfg_pipe_valid_reg)
     begin
-      if(!cfg_pipe_legal_reg || cfg_pipe_size_reg != DATA_BITS || !cfg_pipe_idle_reg)
+      if(!cfg_pipe_legal_reg || cfg_pipe_size_reg != WORD_BITS || !cfg_pipe_idle_reg)
       begin
       end
       else
@@ -3871,7 +4064,7 @@ begin
   begin
     if(cfg_pipe_valid_reg)
     begin
-      if(!cfg_pipe_legal_reg || cfg_pipe_size_reg != DATA_BITS || !cfg_pipe_idle_reg)
+      if(!cfg_pipe_legal_reg || cfg_pipe_size_reg != WORD_BITS || !cfg_pipe_idle_reg)
       begin
       end
       else
@@ -3933,7 +4126,7 @@ begin
   begin
     if(cfg_pipe_valid_reg)
     begin
-      if(!cfg_pipe_legal_reg || cfg_pipe_size_reg != DATA_BITS || !cfg_pipe_idle_reg)
+      if(!cfg_pipe_legal_reg || cfg_pipe_size_reg != WORD_BITS || !cfg_pipe_idle_reg)
       begin
       end
       else
@@ -4013,12 +4206,12 @@ begin
     begin
       if(FAST_STORE_ACK != 0)
       begin
-        next_expected_address_reg &lt;= next_expected_address_reg + BEAT_BYTES;
+        next_expected_address_reg &lt;= next_expected_address_reg + WORD_BYTES;
       end
     end
     if(cfg_pipe_valid_reg)
     begin
-      if(!cfg_pipe_legal_reg || cfg_pipe_size_reg != DATA_BITS || !cfg_pipe_idle_reg)
+      if(!cfg_pipe_legal_reg || cfg_pipe_size_reg != WORD_BITS || !cfg_pipe_idle_reg)
       begin
       end
       else
@@ -4034,7 +4227,7 @@ begin
     end
     if(fast_store_accept)
     begin
-      next_expected_address_reg &lt;= next_expected_address_reg + BEAT_BYTES;
+      next_expected_address_reg &lt;= next_expected_address_reg + WORD_BYTES;
     end
   end
 end
@@ -4125,7 +4318,7 @@ begin : update_plan_address
   begin
     if(plan_push)
     begin
-      plan_address_reg[plan_wr_ptr_reg] &lt;= region_base_reg + plan_scheduled_offset;
+      plan_address_reg[plan_wr_ptr_reg] &lt;= region_bus_base + plan_scheduled_offset;
     end
   end
 end
@@ -4159,7 +4352,7 @@ begin
   begin
     if(cfg_pipe_valid_reg)
     begin
-      if(!cfg_pipe_legal_reg || cfg_pipe_size_reg != DATA_BITS || !cfg_pipe_idle_reg)
+      if(!cfg_pipe_legal_reg || cfg_pipe_size_reg != WORD_BITS || !cfg_pipe_idle_reg)
       begin
       end
       else
@@ -4198,7 +4391,7 @@ begin
   begin
     if(cfg_pipe_valid_reg)
     begin
-      if(!cfg_pipe_legal_reg || cfg_pipe_size_reg != DATA_BITS || !cfg_pipe_idle_reg)
+      if(!cfg_pipe_legal_reg || cfg_pipe_size_reg != WORD_BITS || !cfg_pipe_idle_reg)
       begin
       end
       else
@@ -4230,7 +4423,7 @@ begin
   begin
     if(cfg_pipe_valid_reg)
     begin
-      if(!cfg_pipe_legal_reg || cfg_pipe_size_reg != DATA_BITS || !cfg_pipe_idle_reg)
+      if(!cfg_pipe_legal_reg || cfg_pipe_size_reg != WORD_BITS || !cfg_pipe_idle_reg)
       begin
       end
       else
@@ -4262,7 +4455,7 @@ begin
   begin
     if(cfg_pipe_valid_reg)
     begin
-      if(!cfg_pipe_legal_reg || cfg_pipe_size_reg != DATA_BITS || !cfg_pipe_idle_reg)
+      if(!cfg_pipe_legal_reg || cfg_pipe_size_reg != WORD_BITS || !cfg_pipe_idle_reg)
       begin
       end
       else
@@ -4290,7 +4483,7 @@ begin
   begin
     if(cfg_pipe_valid_reg)
     begin
-      if(!cfg_pipe_legal_reg || cfg_pipe_size_reg != DATA_BITS || !cfg_pipe_idle_reg)
+      if(!cfg_pipe_legal_reg || cfg_pipe_size_reg != WORD_BITS || !cfg_pipe_idle_reg)
       begin
       end
       else
@@ -4347,7 +4540,7 @@ begin
   begin
     if(cfg_pipe_valid_reg)
     begin
-      if(!cfg_pipe_legal_reg || cfg_pipe_size_reg != DATA_BITS || !cfg_pipe_idle_reg)
+      if(!cfg_pipe_legal_reg || cfg_pipe_size_reg != WORD_BITS || !cfg_pipe_idle_reg)
       begin
       end
       else
@@ -4371,7 +4564,7 @@ begin
   begin
     if(cfg_pipe_valid_reg)
     begin
-      if(!cfg_pipe_legal_reg || cfg_pipe_size_reg != DATA_BITS || !cfg_pipe_idle_reg)
+      if(!cfg_pipe_legal_reg || cfg_pipe_size_reg != WORD_BITS || !cfg_pipe_idle_reg)
       begin
       end
       else
@@ -4395,14 +4588,14 @@ begin
   begin
     if(cfg_pipe_valid_reg)
     begin
-      if(!cfg_pipe_legal_reg || cfg_pipe_size_reg != DATA_BITS || !cfg_pipe_idle_reg)
+      if(!cfg_pipe_legal_reg || cfg_pipe_size_reg != WORD_BITS || !cfg_pipe_idle_reg)
       begin
       end
       else
       begin
         if(!fault_reg &amp;&amp; !peer_fault_active)
         begin
-          remaining_beats_reg &lt;= cfg_pipe_count_reg[COUNT_W - 1 : 0];
+          remaining_beats_reg &lt;= cfg_bus_beats;
         end
       end
     end
@@ -4427,14 +4620,14 @@ begin
   begin
     if(cfg_pipe_valid_reg)
     begin
-      if(!cfg_pipe_legal_reg || cfg_pipe_size_reg != DATA_BITS || !cfg_pipe_idle_reg)
+      if(!cfg_pipe_legal_reg || cfg_pipe_size_reg != WORD_BITS || !cfg_pipe_idle_reg)
       begin
       end
       else
       begin
         if(!fault_reg &amp;&amp; !peer_fault_active)
         begin
-          remaining_has_high_reg &lt;= (|cfg_pipe_count_reg[COUNT_W - 1 : LEN_W]);
+          remaining_has_high_reg &lt;= (|cfg_bus_beats[COUNT_W - 1 : LEN_W]);
         end
       end
     end
@@ -4461,7 +4654,7 @@ begin
   begin
     if(cfg_pipe_valid_reg)
     begin
-      if(!cfg_pipe_legal_reg || cfg_pipe_size_reg != DATA_BITS || !cfg_pipe_idle_reg)
+      if(!cfg_pipe_legal_reg || cfg_pipe_size_reg != WORD_BITS || !cfg_pipe_idle_reg)
       begin
       end
       else
@@ -4499,7 +4692,7 @@ begin
   begin
     if(cfg_pipe_valid_reg)
     begin
-      if(!cfg_pipe_legal_reg || cfg_pipe_size_reg != DATA_BITS || !cfg_pipe_idle_reg)
+      if(!cfg_pipe_legal_reg || cfg_pipe_size_reg != WORD_BITS || !cfg_pipe_idle_reg)
       begin
       end
       else
@@ -4718,7 +4911,7 @@ begin
     end
     if(cfg_pipe_valid_reg)
     begin
-      if(!cfg_pipe_legal_reg || cfg_pipe_size_reg != DATA_BITS || !cfg_pipe_idle_reg)
+      if(!cfg_pipe_legal_reg || cfg_pipe_size_reg != WORD_BITS || !cfg_pipe_idle_reg)
       begin
       end
       else
@@ -4750,7 +4943,7 @@ begin
   else
   begin
     if(peer_fault_active ||
-        (cfg_pipe_valid_reg &amp;&amp; (!cfg_pipe_legal_reg || cfg_pipe_size_reg != DATA_BITS || !cfg_pipe_idle_reg)) ||
+        (cfg_pipe_valid_reg &amp;&amp; (!cfg_pipe_legal_reg || cfg_pipe_size_reg != WORD_BITS || !cfg_pipe_idle_reg)) ||
         (!fault_reg &amp;&amp; !peer_fault_active &amp;&amp; direct_store &amp;&amp; !store_pending_reg &amp;&amp; !store_request_valid) ||
         (store_pending_reg &amp;&amp; pending_store_changed) ||
         (!peer_fault_active &amp;&amp; !store_pending_reg &amp;&amp; !store_ack_pending_reg &amp;&amp; start &amp;&amp; in1 == OP_DRAIN &amp;&amp;

@@ -28,10 +28,10 @@ mode = os.environ.get("FAKE_MODELSIM_MODE", "pass")
 top = next((arg for arg in args if arg.startswith("work.")), "")
 width = int(next(arg.split("=", 1)[1] for arg in args if arg.startswith("-gDATA_BITS=")))
 reader = top == "work.tb_reader_width_contract"
-invalid = (reader and width in (2048, 4096)) or (not reader and width != 32)
+invalid = width in ((2048, 4096) if reader else (24, 2048))
 if invalid:
     expected = ("BITSIZE_m_axi_rdata must be a power-of-two width in [8,1024]"
-                if reader else "F1 writer supports 32-bit data beats only")
+                if reader else "BITSIZE_m_axi_wdata must be a power-of-two width in [8,1024]")
     if not reader and mode in ("neg-writer-elab12", "neg-writer-elab12-extra-error", "neg-writer-elab13"):
         print("** Fatal: " + expected)
         if mode == "neg-writer-elab12-extra-error":
@@ -129,7 +129,7 @@ class WidthContractRunnerTests(unittest.TestCase):
         self.assertEqual(results.count("AXI_READER_WIDTH_PASS width="), 8)
         self.assertIn("AXI_WIDTH_EXPECTED_FAILURE PASS name=reader-2048", results)
         self.assertIn("AXI_WIDTH_EXPECTED_FAILURE PASS name=reader-4096", results)
-        self.assertIn("AXI_WRITER_WIDTH_PASS width=32", results)
+        self.assertEqual(results.count("AXI_WRITER_WIDTH_PASS width="), 8)
         self.assertIn("AXI_WIDTH_CONTRACT_PASS", results)
         self.assertNotIn("verilator ", self.calls.read_text(encoding="utf-8"))
 
@@ -137,10 +137,10 @@ class WidthContractRunnerTests(unittest.TestCase):
         result = self.run_runner("writer-elaboration-12", "neg-writer-elab12")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         output = self.root / "writer-elaboration-12"
-        self.assertIn("AXI_WIDTH_EXPECTED_FAILURE PASS name=writer-8 width=8",
+        self.assertIn("AXI_WIDTH_EXPECTED_FAILURE PASS name=writer-24 width=24",
                       (output / "results.log").read_text(encoding="utf-8"))
-        self.assertEqual((output / "writer-8.raw.log.raw-status").read_text().strip(), "12")
-        self.assertEqual((output / "writer-8.raw.log.status").read_text().strip(), "12")
+        self.assertEqual((output / "writer-24.raw.log.raw-status").read_text().strip(), "12")
+        self.assertEqual((output / "writer-24.raw.log.status").read_text().strip(), "12")
 
     def test_positive_widths_reject_bad_markers_errors_timeouts_and_crashes(self) -> None:
         for mode in ("pass-missing-marker", "pass-duplicate-marker", "pass-wrong-marker", "pass-wrong-size",

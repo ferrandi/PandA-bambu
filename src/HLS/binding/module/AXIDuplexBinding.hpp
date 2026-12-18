@@ -35,6 +35,7 @@ namespace AXIDuplexBinding
       std::string aggregator;
       unsigned int address_bitsize;
       unsigned int data_bitsize;
+      unsigned int backend_data_bitsize;
       unsigned int latency;
       unsigned int read_burst_length;
       unsigned int read_outstanding;

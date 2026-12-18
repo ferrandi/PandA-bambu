@@ -15,6 +15,55 @@
 #include <algorithm>
 #include <cstdint>
 
+std::uint64_t ResolveAXIDataWidth(const FunctionArchitecture::iface_attrs& iface_attrs,
+                                  const std::string& bundle_name, const std::uint64_t frontend_width,
+                                  const bool burst_active)
+{
+   const auto widen = iface_attrs.find(FunctionArchitecture::iface_max_widen_bitwidth);
+   std::uint32_t max_widen = 0;
+   if(widen != iface_attrs.end() &&
+      (panda::utility::parse_axi_profile_decimal(widen->second, 0U, 1024U, max_widen) !=
+           panda::utility::bounded_decimal_result::valid ||
+       (max_widen != 0 && !panda::utility::is_axi_data_width_valid(max_widen))))
+   {
+      THROW_ERROR_USAGE("Invalid max_widen_bitwidth for m_axi bundle '" + bundle_name +
+                        "': expected 0 or a power of two in [8,1024] bits.");
+   }
+
+   const auto requested = iface_attrs.find(FunctionArchitecture::iface_axi_data_width);
+   const auto cache_width = iface_attrs.find(FunctionArchitecture::iface_cache_bus_size);
+   const auto cache_lines = iface_attrs.find(FunctionArchitecture::iface_cache_line_count);
+   const bool cached = cache_lines != iface_attrs.end() && std::stoull(cache_lines->second) != 0;
+   if(requested == iface_attrs.end())
+   {
+      if(cache_width != iface_attrs.end())
+      {
+         return std::stoull(cache_width->second);
+      }
+      // The burst engines handle narrow region edges at runtime. The whole
+      // frontend word still has to divide the selected power-of-two bus width.
+      if(burst_active && !cached && max_widen > frontend_width &&
+         panda::utility::is_axi_data_width_valid(frontend_width))
+      {
+         return max_widen;
+      }
+      return frontend_width;
+   }
+   if(cached)
+   {
+      THROW_ERROR_USAGE("Use cache bus_size instead of axi_data_width on cached m_axi bundle '" + bundle_name + "'.");
+   }
+   std::uint32_t width = 0;
+   if(panda::utility::parse_axi_profile_decimal(requested->second, 8U, 1024U, width) !=
+          panda::utility::bounded_decimal_result::valid ||
+      !panda::utility::is_axi_data_width_valid(width) || frontend_width == 0 || width % frontend_width != 0)
+   {
+      THROW_ERROR_USAGE("Invalid axi_data_width for m_axi bundle '" + bundle_name +
+                        "': expected a power of two in [8,1024] bits that is a multiple of the frontend width.");
+   }
+   return width;
+}
+
 AXIReadBurstProfile ParseAXIReadBurstProfile(const FunctionArchitecture::iface_attrs& iface_attrs,
                                              const std::string& bundle_name, AXIBurstProfileOrigins* origins)
 {

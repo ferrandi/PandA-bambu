@@ -44,6 +44,7 @@ run_case diagnostics env BURST_WRITER_SIM_OUTSIDE_SANDBOX=1 SIM_JOBS=1 \
     bash "$TESTS/run_burst_fault_diagnostics.sh" "$OUT/diagnostics"
 run_case widths env SIM_JOBS=1 \
     bash "$TESTS/run_axi_width_contract.sh" "$OUT/widths"
+run_case width-conversion bash "$TESTS/run_burst_width_conversion.sh" "$OUT/width-conversion"
 run_case duplex-core env BURST_DUPLEX_SIM_OUTSIDE_SANDBOX=1 SIM_JOBS=1 \
     bash "$TESTS/run_duplex_core_tests.sh" "$OUT/duplex-core"
 run_case adapter-size env BURST_ADAPTER_SIM_OUTSIDE_SANDBOX=1 SIM_JOBS=1 \

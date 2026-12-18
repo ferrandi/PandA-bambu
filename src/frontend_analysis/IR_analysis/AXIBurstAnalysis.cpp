@@ -2574,6 +2574,13 @@ namespace InterfaceInferInternal
          return false;
       }
       contribution.address_bitsize = address_bitsize;
+      const auto bus_width = ResolveAXIDataWidth(attrs, bundle, contribution.data_bitsize, true);
+      if(!panda::utility::is_axi_data_width_valid(bus_width) || bus_width % contribution.data_bitsize != 0)
+      {
+         reason = "invalid AXI data width for duplex burst";
+         return false;
+      }
+      contribution.backend_data_bitsize = static_cast<unsigned int>(bus_width);
       contribution.latency = ParseAXIInterfaceLatency(attrs, bundle);
       return true;
    }
@@ -2685,7 +2692,8 @@ namespace InterfaceInferInternal
                        contribution.write_profile.fifo_depth != reference.write_profile.fifo_depth ||
                        contribution.latency != reference.latency ||
                        contribution.address_bitsize != reference.address_bitsize ||
-                       contribution.data_bitsize != reference.data_bitsize;
+                       contribution.data_bitsize != reference.data_bitsize ||
+                       contribution.backend_data_bitsize != reference.backend_data_bitsize;
              });
          if(incompatible != contributions.end())
          {

@@ -61,6 +61,8 @@ AXIWriteBurstProfile ParseAXIWriteBurstProfile(const FunctionArchitecture::iface
                                                AXIBurstProfileOrigins* origins = nullptr);
 std::uint32_t ParseAXIInterfaceLatency(const FunctionArchitecture::iface_attrs& iface_attrs,
                                        const std::string& bundle_name);
+std::uint64_t ResolveAXIDataWidth(const FunctionArchitecture::iface_attrs& iface_attrs,
+                                  const std::string& bundle_name, std::uint64_t frontend_width, bool burst_active);
 
 AXIBurstProfileResolutions MaterializeAXIBurstProfileDefaults(const ModuleArchitectureRef& module_arch,
                                                               bool burst_feature_enabled);

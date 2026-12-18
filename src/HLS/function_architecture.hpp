@@ -30,7 +30,8 @@
        iface_cache_num_write_outstanding)(iface_cache_rep_policy)(iface_cache_bus_size)(iface_cache_write_policy)( \
        iface_cache_word_size)(iface_bank_number)(iface_chunk_size)(iface_max_read_burst_length)(                   \
        iface_max_write_burst_length)(iface_num_read_outstanding)(iface_read_fifo_depth)(                           \
-       iface_write_burst_outstanding)(iface_write_fifo_depth)(iface_latency)
+       iface_write_burst_outstanding)(iface_write_fifo_depth)(iface_latency)(iface_axi_data_width)(                \
+       iface_max_widen_bitwidth)
 
 REF_FORWARD_DECL(FunctionArchitecture);
 

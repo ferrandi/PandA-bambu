@@ -64,10 +64,11 @@ namespace InterfaceInferInternal
           const std::uint32_t axi_latency, const unsigned int read_max_burst_length,
           const AXIReadBurstProfile& read_profile, const AXIWriteBurstProfile& write_profile)
       {
-         if((address_bitsize != 32U && address_bitsize != 64U) || data_bitsize != 32U || backend_data_bitsize != 32U)
+         if((address_bitsize != 32U && address_bitsize != 64U) || data_bitsize != 32U ||
+            !panda::utility::is_axi_data_width_valid(backend_data_bitsize) || backend_data_bitsize % data_bitsize != 0)
          {
             THROW_ERROR_USAGE("Duplex m_axi bundle '" + bundle_name +
-                              "' requires 32 or 64 address bits and 32-bit interface/backend data widths.");
+                              "' has invalid address, frontend or AXI data widths.");
          }
          const auto read_name = ENCODE_FDNAME(bundle_name, "_duplex_read_endpoint", "");
          const auto write_name = ENCODE_FDNAME(bundle_name, "_duplex_write_endpoint", "");
@@ -77,6 +78,7 @@ namespace InterfaceInferInternal
              {"bambu_axi_duplex_aggregator", aggregator_name},
              {"bambu_axi_address_bitsize", std::to_string(address_bitsize)},
              {"bambu_axi_data_bitsize", std::to_string(data_bitsize)},
+             {"bambu_axi_backend_data_bitsize", std::to_string(backend_data_bitsize)},
              {"bambu_axi_latency", std::to_string(axi_latency)},
              {"bambu_max_read_burst_length", std::to_string(read_max_burst_length)},
              {"bambu_num_read_outstanding", std::to_string(read_profile.max_outstanding)},
@@ -185,7 +187,8 @@ namespace InterfaceInferInternal
 
             const auto add_attribute = [&](const std::string& name, const std::string& value) {
                const auto numeric = name == "bambu_axi_address_bitsize" || name == "bambu_axi_data_bitsize" ||
-                                    name == "bambu_max_read_burst_length" || name == "bambu_num_read_outstanding" ||
+                                    name == "bambu_axi_backend_data_bitsize" || name == "bambu_max_read_burst_length" ||
+                                    name == "bambu_num_read_outstanding" ||
                                     name == "bambu_read_fifo_depth" || name == "bambu_max_write_burst_length" ||
                                     name == "bambu_write_burst_outstanding" || name == "bambu_write_fifo_depth";
                const attributeRef attr(new attribute(numeric ? attribute::INT32 : attribute::STRING, value));
@@ -275,6 +278,7 @@ namespace InterfaceInferInternal
                const auto numeric = metadata_entry.first == "bambu_max_read_burst_length" ||
                                     metadata_entry.first == "bambu_axi_address_bitsize" ||
                                     metadata_entry.first == "bambu_axi_data_bitsize" ||
+                                    metadata_entry.first == "bambu_axi_backend_data_bitsize" ||
                                     metadata_entry.first == "bambu_num_read_outstanding" ||
                                     metadata_entry.first == "bambu_read_fifo_depth" ||
                                     metadata_entry.first == "bambu_max_write_burst_length" ||
@@ -343,9 +347,9 @@ namespace InterfaceInferInternal
       {
          const auto& contribution = bundle_plan.second;
          register_duplex_m_axi_resources(TechMan, parameters, bundle_plan.first, contribution.address_bitsize,
-                                         contribution.data_bitsize, contribution.data_bitsize, contribution.latency,
-                                         contribution.read_max_burst_length, contribution.read_profile,
-                                         contribution.write_profile);
+                                         contribution.data_bitsize, contribution.backend_data_bitsize,
+                                         contribution.latency, contribution.read_max_burst_length,
+                                         contribution.read_profile, contribution.write_profile);
          const auto names = operation_names(bundle_plan.first);
          const auto add_if_unmapped = [&](const std::string& op, const std::string& resource) {
             if(!TechMan->GetFunctionFU(op))
@@ -420,6 +424,12 @@ namespace InterfaceInferInternal
       const auto write_fifo_depth_profile_attr = std::string("bambu_write_fifo_depth");
       const auto burst_mode_attr = std::string("bambu_axi_burst_mode");
       const auto axi_latency_attr = std::string("bambu_axi_latency");
+      const auto address_bitsize = HLSMgr->get_address_bitsize();
+      const auto interface_width = iface_attrs.find(FunctionArchitecture::iface_bitwidth);
+      const auto interface_bitwidth =
+          interface_width == iface_attrs.end() ? request.bitwidth : std::stoull(interface_width->second);
+      const auto backEndBitsize = ResolveAXIDataWidth(iface_attrs, bundle_name, interface_bitwidth,
+                                                     configured_burst_resource);
       unsigned int requested_burst_max = 0;
       auto requested_read_profile = AXIReadBurstProfile{};
       auto requested_write_profile = AXIWriteBurstProfile{};
@@ -460,20 +470,12 @@ namespace InterfaceInferInternal
                 ->add_attribute(burst_mode_attr, attributeRef(new attribute(attribute::STRING, requested_burst_mode)));
          }
 
-         const auto address_bitsize = HLSMgr->get_address_bitsize();
-         const auto interface_bitwidth =
-             iface_attrs.find(FunctionArchitecture::iface_bitwidth) != iface_attrs.end() ?
-                 std::stoull(iface_attrs.find(FunctionArchitecture::iface_bitwidth)->second) :
-                 request.bitwidth;
-         const auto backEndBitsize =
-             iface_attrs.find(FunctionArchitecture::iface_cache_bus_size) != iface_attrs.end() ?
-                 std::stoull(iface_attrs.find(FunctionArchitecture::iface_cache_bus_size)->second) :
-                 interface_bitwidth;
-         if(configured_burst_resource && (request.bitwidth != 32 || interface_bitwidth != 32 || backEndBitsize != 32 ||
-                                          (address_bitsize != 32 && address_bitsize != 64)))
+         if(configured_burst_resource &&
+            (request.bitwidth != 32 || interface_bitwidth != 32 ||
+             !panda::utility::is_axi_data_width_valid(backEndBitsize) || backEndBitsize % interface_bitwidth != 0 ||
+             (address_bitsize != 32 && address_bitsize != 64)))
          {
-            THROW_ERROR_USAGE("Configured AXI burst resource requires 32-bit data/backend widths and a 32 or 64 bit "
-                              "address for bundle '" +
+            THROW_ERROR_USAGE("Invalid frontend, AXI data or address width for configured burst bundle '" +
                               bundle_name + "'.");
          }
          const auto nbitDataSize = 64u - static_cast<unsigned>(__builtin_clzll(interface_bitwidth));
@@ -827,6 +829,16 @@ namespace InterfaceInferInternal
                               "': existing roots use burst mode '" + existing_mode_value +
                               "' while this root requires '" + requested_mode_value +
                               "'. Use distinct bundle names for incompatible roots.");
+         }
+         if(configured_burst_resource)
+         {
+            const auto top = existing_fu->CM->get_circ();
+            const auto data_port = top->find_member("_m_axi_" + bundle_name + "_rdata", port_o_K, top);
+            if(!data_port || GET_TYPE_SIZE(GetPointerS<const port_o>(data_port)) != backEndBitsize)
+            {
+               THROW_ERROR_USAGE("Incompatible AXI data widths for burst bundle '" + bundle_name +
+                                 "'. Use distinct bundle names for incompatible roots.");
+            }
          }
          if(configured_read_resource)
          {

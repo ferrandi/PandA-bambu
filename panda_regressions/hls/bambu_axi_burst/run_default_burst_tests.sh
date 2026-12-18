@@ -179,4 +179,35 @@ run_noop_pair mm-axi-matrix mmult '' gmem0 - "$MM_AXI_SOURCE" \
 
 python3 "$CHECKER" rtl-different "$OUT/default-read" --compare "$OUT/explicit-optout"
 
+run_widen_case() {
+  local tag=$1 top=$2 macro=$3 expected=$4 bundle=$5 cap=$6 width=$7
+  local attributes=${8:-} reason=${9:-}
+  shift 9
+  local source_file="$OUT/$tag.cpp"
+  sed "/^#pragma HLS interface/s/$/ max_widen_bitwidth=$cap $attributes/" "$SOURCE" >"$source_file"
+  run_case_with_source "$source_file" "$tag" "$top" "$macro" "$expected" "$bundle" "$reason" "$@"
+  if [[ $expected != reject ]]; then
+    python3 "$CHECKER" axi-width "$OUT/$tag" --bundle "$bundle" \
+      --axi-width "$width" --max-widen-bitwidth "$cap"
+  fi
+}
+
+run_widen_case widen-read read_only AXI_DEFAULT_CASE_READ default-read data 128 128 '' ''
+run_widen_case widen-write write_only AXI_DEFAULT_CASE_WRITE default-write data 64 64 '' ''
+run_widen_case widen-duplex duplex_copy AXI_DEFAULT_CASE_DUPLEX default-duplex shared 256 256 '' ''
+run_widen_case widen-zero read_only AXI_DEFAULT_CASE_READ default-read data 0 32 '' ''
+run_widen_case widen-below-native read_only AXI_DEFAULT_CASE_READ default-read data 16 32 '' ''
+run_widen_case widen-optout read_only AXI_DEFAULT_CASE_READ optout data 128 32 '' '' \
+  --bambu-parameter=m-axi-burst=0
+run_widen_case widen-stride stride_read AXI_DEFAULT_CASE_STRIDE fallback data 128 32 '' \
+  'read-burst CFG/SSA recognition failed or bundle is not exclusive'
+run_widen_case widen-cache cached_read AXI_DEFAULT_CASE_CACHE fallback data 128 32 '' 'cache-enabled bundle'
+run_widen_case widen-explicit read_only AXI_DEFAULT_CASE_READ default-read data 64 128 'axi_data_width=128' ''
+run_widen_case widen-invalid read_only AXI_DEFAULT_CASE_READ reject data 24 0 '' \
+  'max_widen_bitwidth must be 0 or a power of two'
+run_widen_case widen-out-of-range read_only AXI_DEFAULT_CASE_READ reject data 2048 0 '' \
+  'max_widen_bitwidth must be 0 or a power of two'
+run_widen_case widen-conflict read_only AXI_DEFAULT_CASE_READ reject data 128 0 'max_widen_bitwidth=64' \
+  'Conflicting max_widen_bitwidth values in interface bundle'
+
 echo "DEFAULT AXI BURST PROFILE PASS: profile defaults, explicit profiles, fallbacks, RTL no-op comparisons and positive control"
