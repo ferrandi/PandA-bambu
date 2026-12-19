@@ -55,4 +55,7 @@ def extract_dependencies(name, seen=None):
 
 if __name__ == '__main__':
     import sys
-    Path(sys.argv[1]).write_text('typedef longint unsigned ptr_t;\n' + extract('TestbenchMEMRamulatorIntegrated') + extract('TestbenchMEMAXIRamulatorIntegrated'))
+    Path(sys.argv[1]).write_text('typedef longint unsigned ptr_t;\n' +
+                                extract('TestbenchRamulatorClock') +
+                                extract('TestbenchMEMRamulatorIntegrated') +
+                                extract('TestbenchMEMAXIRamulatorIntegrated'))

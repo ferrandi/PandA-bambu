@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 #pragma once
 #include <array>
+#include <cstdint>
 #include <filesystem>
 #include <string>
 #include <vector>
@@ -13,7 +14,7 @@ struct RamulatorConfigInputs
 };
 struct RamulatorResolvedConfig
 {
-   std::array<unsigned, 4> cycles{{1, 1, 1, 1}};
+   std::array<uint64_t, 4> delay_fs{};
    std::filesystem::path configuration;
    std::string status = "generic";
 };

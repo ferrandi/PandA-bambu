@@ -4,16 +4,17 @@
 #define RAMULATOR_MODEL_HPP
 #include "refcount.hpp"
 #include <array>
+#include <cstdint>
 #include <filesystem>
 #include <string>
 CONSTREF_FORWARD_DECL(Parameter);
 struct RamulatorModel
 {
-   // read forward, write forward, read return, write return; integer TB cycles.
-   std::array<unsigned, 4> cycles{{1, 1, 1, 1}};
+   // Read forward, write forward, read return, write return, in femtoseconds.
+   std::array<uint64_t, 4> delay_fs{};
    std::filesystem::path configuration;
 };
 // Resolve inputs without modifying the installed library. A generic legacy run
-// returns the default cycles and an empty explicit configuration path.
+// returns the default delays and an empty explicit configuration path.
 RamulatorModel resolve_ramulator_model(const ParameterConstRef& parameters);
 #endif
