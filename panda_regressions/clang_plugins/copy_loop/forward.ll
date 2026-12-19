@@ -5,8 +5,8 @@
 ; Chain: src -> t1 -> t2 -> channel write. Both copies disappear and the write takes src.
 ; PASSES: function(copyLoopForwarding),verify
 ; EXPECT: call zeroext i1 @_ZN10ac_channelI4packE21_write_bambu_internalIS0_EEbT_(ptr %ch, ptr %src)
-; EXPECT-NOT: %t1 = alloca
-; EXPECT-NOT: %t2 = alloca
+; EXPECT-IMPLICIT-NOT: %t1 = alloca
+; EXPECT-IMPLICIT-NOT: %t2 = alloca
 %struct.pack = type { [4 x i16] }
 
 declare zeroext i1 @_ZN10ac_channelI4packE21_write_bambu_internalIS0_EEbT_(ptr, ptr)
@@ -65,8 +65,8 @@ exit:
 ; PASSES: function(copyLoopForwarding),verify
 ; ARGS: -panda-copy-loop-report
 ; EXPECT: call zeroext i1 @_ZN10ac_channelI4packE21_write_bambu_internalIS0_EEbT_(ptr %ch, ptr %src)
-; EXPECT-NOT: %tmp = alloca
-; EXPECT-NOT: store i16 %copy.v
+; EXPECT-IMPLICIT-NOT: %tmp = alloca
+; EXPECT-IMPLICIT-NOT: store i16 %copy.v
 %struct.pack = type { [4 x i16] }
 
 declare zeroext i1 @_ZN10ac_channelI4packE21_write_bambu_internalIS0_EEbT_(ptr, ptr)
@@ -117,9 +117,9 @@ declare void @llvm.lifetime.end.p0(i64, ptr nocapture)
 ; PASSES: function(copyLoopForwarding,loop(loop-deletion),dse,gvn),verify
 ; EXPECT: store float %x, ptr %fj, align 4
 ; EXPECT: load i32
-; EXPECT-NOT: %t = alloca
-; EXPECT-NOT: , !tbaa
-; EXPECT-NOT: undef
+; EXPECT-IMPLICIT-NOT: %t = alloca
+; EXPECT-IMPLICIT-NOT: , !tbaa
+; EXPECT-IMPLICIT-NOT: undef
 define i32 @top(float %x, i64 %j, i64 %k) {
 entry:
   %f = alloca [4 x float], align 4
@@ -153,10 +153,10 @@ exit:
 ; Forwarding from a source less aligned than the temporary: the reads of the temporary assume its alignment (8),
 ; the source only guarantees 2, so the forwarded reads are lowered to 2.
 ; PASSES: function(copyLoopForwarding),verify
-; EXPECT: load i64, ptr %src, align 2
 ; EXPECT: call void @peek(ptr align 2 %src)
-; EXPECT-NOT: %tmp = alloca
-; EXPECT-NOT: align 8
+; EXPECT: load i64, ptr %src, align 2
+; EXPECT-IMPLICIT-NOT: %tmp = alloca
+; EXPECT-IMPLICIT-NOT: align 8
 %struct.pack = type { [4 x i16] }
 
 declare void @peek(ptr nocapture readonly)
@@ -196,7 +196,7 @@ exit:
 ; modify the source: the cycle that writes the source runs the copy again, so the reads use the source.
 ; PASSES: function(copyLoopForwarding),verify
 ; EXPECT: load i16, ptr %src
-; EXPECT-NOT: %tmp = alloca
+; EXPECT-IMPLICIT-NOT: %tmp = alloca
 %struct.pack = type { [4 x i16] }
 
 define i16 @f(i16 %a) {
@@ -247,7 +247,7 @@ exit:
 ; PASSES: function(copyLoopForwarding),verify
 ; EXPECT: call void @peek(ptr %src)
 ; EXPECT: load i16, ptr %src
-; EXPECT-NOT: %tmp = alloca
+; EXPECT-IMPLICIT-NOT: %tmp = alloca
 %struct.pack = type { [4 x i16] }
 
 declare zeroext i1 @_ZN10ac_channelI4packE21_write_bambu_internalIS0_EEbT_(ptr, ptr)
@@ -292,8 +292,8 @@ exit:
 ; pointer is built before the marker is erased. The temporary disappears and the read takes src[1].
 ; PASSES: function(copyLoopForwarding),verify
 ; EXPECT: getelementptr i8, ptr %src, i64 4
-; EXPECT-NOT: %tmp = alloca
-; EXPECT-NOT: llvm.lifetime.start.p0(i64 20
+; EXPECT-IMPLICIT-NOT: %tmp = alloca
+; EXPECT-IMPLICIT-NOT: llvm.lifetime.start.p0(i64 20
 declare void @llvm.lifetime.start.p0(i64 immarg, ptr nocapture)
 
 define i32 @test(i32 %x) {
@@ -346,28 +346,28 @@ exit:
 ; EXPECT: call zeroext i1 @_ZN10ac_channelI4packE21_write_bambu_internalIS0_EEbT_(ptr %ch, ptr %src18)
 ; EXPECT: call zeroext i1 @_ZN10ac_channelI4packE21_write_bambu_internalIS0_EEbT_(ptr %ch, ptr %src19)
 ; EXPECT: call zeroext i1 @_ZN10ac_channelI4packE21_write_bambu_internalIS0_EEbT_(ptr %ch, ptr %s)
-; EXPECT-NOT: %t0 = alloca
-; EXPECT-NOT: %t1 = alloca
-; EXPECT-NOT: %t2 = alloca
-; EXPECT-NOT: %t3 = alloca
-; EXPECT-NOT: %t4 = alloca
-; EXPECT-NOT: %t5 = alloca
-; EXPECT-NOT: %t6 = alloca
-; EXPECT-NOT: %t7 = alloca
-; EXPECT-NOT: %t8 = alloca
-; EXPECT-NOT: %t9 = alloca
-; EXPECT-NOT: %t10 = alloca
-; EXPECT-NOT: %t11 = alloca
-; EXPECT-NOT: %t12 = alloca
-; EXPECT-NOT: %t13 = alloca
-; EXPECT-NOT: %t14 = alloca
-; EXPECT-NOT: %t15 = alloca
-; EXPECT-NOT: %t16 = alloca
-; EXPECT-NOT: %t17 = alloca
-; EXPECT-NOT: %t18 = alloca
-; EXPECT-NOT: %t19 = alloca
-; EXPECT-NOT: %u1 = alloca
-; EXPECT-NOT: %u2 = alloca
+; EXPECT-IMPLICIT-NOT: %t0 = alloca
+; EXPECT-IMPLICIT-NOT: %t1 = alloca
+; EXPECT-IMPLICIT-NOT: %t2 = alloca
+; EXPECT-IMPLICIT-NOT: %t3 = alloca
+; EXPECT-IMPLICIT-NOT: %t4 = alloca
+; EXPECT-IMPLICIT-NOT: %t5 = alloca
+; EXPECT-IMPLICIT-NOT: %t6 = alloca
+; EXPECT-IMPLICIT-NOT: %t7 = alloca
+; EXPECT-IMPLICIT-NOT: %t8 = alloca
+; EXPECT-IMPLICIT-NOT: %t9 = alloca
+; EXPECT-IMPLICIT-NOT: %t10 = alloca
+; EXPECT-IMPLICIT-NOT: %t11 = alloca
+; EXPECT-IMPLICIT-NOT: %t12 = alloca
+; EXPECT-IMPLICIT-NOT: %t13 = alloca
+; EXPECT-IMPLICIT-NOT: %t14 = alloca
+; EXPECT-IMPLICIT-NOT: %t15 = alloca
+; EXPECT-IMPLICIT-NOT: %t16 = alloca
+; EXPECT-IMPLICIT-NOT: %t17 = alloca
+; EXPECT-IMPLICIT-NOT: %t18 = alloca
+; EXPECT-IMPLICIT-NOT: %t19 = alloca
+; EXPECT-IMPLICIT-NOT: %u1 = alloca
+; EXPECT-IMPLICIT-NOT: %u2 = alloca
 %struct.pack = type { [4 x i16] }
 
 declare zeroext i1 @_ZN10ac_channelI4packE21_write_bambu_internalIS0_EEbT_(ptr, ptr)

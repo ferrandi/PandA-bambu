@@ -36,7 +36,7 @@ entry:
 ; EXPECT: %lb.f1.0.promoted = load i32, ptr @lb.f1.0
 ; EXPECT: %lb.f1.1.promoted = load i32, ptr @lb.f1.1
 ; EXPECT: getelementptr inbounds [2 x [8 x i16]], ptr @lb.f0, i32 0, i32 1, i32 %lb.f1.1
-; EXPECT-NOT: @lb = internal
+; EXPECT-IMPLICIT-NOT: @lb = internal
 target datalayout = "e-m:e-p:32:32-p270:32:32-p271:32:32-p272:64:64-i128:128-f64:32:64-f80:32-n8:16:32-S128"
 target triple = "i386-pc-linux-gnu"
 
@@ -97,7 +97,7 @@ attributes #0 = { nounwind memory(argmem: readwrite) }
 ; EXPECT: @s.f2 = internal global [4 x [4 x i32]] zeroinitializer
 ; EXPECT: store i8 3, ptr @s.f1.0
 ; EXPECT: load i8, ptr @s.f1.0
-; EXPECT-NOT: i32 0, i32 0, i32 8
+; EXPECT-IMPLICIT-NOT: i32 0, i32 0, i32 8
 target datalayout = "e-m:e-p:32:32-p270:32:32-p271:32:32-p272:64:64-i128:128-f64:32:64-f80:32-n8:16:32-S128"
 target triple = "i386-pc-linux-gnu"
 
@@ -126,7 +126,7 @@ entry:
 ; EXPECT: @lb0.f1 = internal global i32 0, align 4
 ; EXPECT: load i32, ptr @lb0.f1, align 4
 ; EXPECT: getelementptr inbounds [8 x i16], ptr @lb0.f0, i32 0, i32 %p
-; EXPECT-NOT: @lb0 = internal
+; EXPECT-IMPLICIT-NOT: @lb0 = internal
 target datalayout = "e-m:e-p:32:32-p270:32:32-p271:32:32-p272:64:64-i128:128-f64:32:64-f80:32-n8:16:32-S128"
 target triple = "i386-pc-linux-gnu"
 
@@ -157,8 +157,8 @@ entry:
 ; EXPECT: @lb0.f1.0.0 = internal global i32 0, align 4
 ; EXPECT: %lb0.f1.0.0.promoted = load i32, ptr @lb0.f1.0.0
 ; EXPECT: getelementptr inbounds [1 x [1 x [8 x i16]]], ptr @lb0.f0_0_0, i32 0, i32 0, i32 0, i32 %lb0.f1.0.0
-; EXPECT-NOT: @lb0 = internal
-; EXPECT-NOT: %p = load
+; EXPECT-IMPLICIT-NOT: @lb0 = internal
+; EXPECT-IMPLICIT-NOT: %p = load
 target datalayout = "e-m:e-p:32:32-p270:32:32-p271:32:32-p272:64:64-i128:128-f64:32:64-f80:32-n8:16:32-S128"
 target triple = "i386-pc-linux-gnu"
 
@@ -204,7 +204,7 @@ attributes #0 = { nounwind memory(argmem: readwrite) }
 ; EXPECT: @s.f1 = internal global [4 x i32] [i32 5, i32 6, i32 7, i32 8]
 ; EXPECT: @s.f2 = internal global i32 0
 ; EXPECT: getelementptr inbounds [4 x i32], ptr @s.f1, i32 0, i32 %j
-; EXPECT-NOT: @s = internal
+; EXPECT-IMPLICIT-NOT: @s = internal
 target datalayout = "e-m:e-p:32:32-p270:32:32-p271:32:32-p272:64:64-i128:128-f64:32:64-f80:32-n8:16:32-S128"
 target triple = "i386-pc-linux-gnu"
 
@@ -232,8 +232,8 @@ entry:
 ; EXPECT: @parts.f1 = internal global [2 x float] [float 5.000000e-01, float 2.500000e-01], align 4
 ; EXPECT: getelementptr inbounds [2 x float], ptr @parts.f0, i32 0, i32 %i
 ; EXPECT: getelementptr inbounds [2 x float], ptr @parts.f1, i32 0, i32 %j
-; EXPECT-NOT: @parts = internal
-; EXPECT-NOT: parts.f2
+; EXPECT-IMPLICIT-NOT: @parts = internal
+; EXPECT-IMPLICIT-NOT: parts.f2
 target datalayout = "e-m:e-p:32:32-p270:32:32-p271:32:32-p272:64:64-i128:128-f64:32:64-f80:32-n8:16:32-S128"
 target triple = "i386-pc-linux-gnu"
 
@@ -253,15 +253,15 @@ entry:
 }
 
 ; CASE: split_records_soa_wrapv
-; split_records_soa.ll with the GEPs of variable indices not inbounds, as clang emits them with -fwrapv, which bambu
-; passes: the same struct of arrays.
+; split_records_soa.ll with the GEPs of variable indices not inbounds, as clang emits them with -fwrapv, which
+; bambu passes: the same struct of arrays.
 ; PASSES: staticFieldSplit,verify
 ; EXPECT: @parts.f0 = internal global [2 x float] [float 1.000000e+00, float 2.000000e+00], align 4
 ; EXPECT: @parts.f1 = internal global [2 x float] [float 5.000000e-01, float 2.500000e-01], align 4
 ; EXPECT: getelementptr [2 x float], ptr @parts.f0, i32 0, i32 %i
 ; EXPECT: getelementptr [2 x float], ptr @parts.f1, i32 0, i32 %j
-; EXPECT-NOT: @parts = internal
-; EXPECT-NOT: parts.f2
+; EXPECT-IMPLICIT-NOT: @parts = internal
+; EXPECT-IMPLICIT-NOT: parts.f2
 target datalayout = "e-m:e-p:32:32-p270:32:32-p271:32:32-p272:64:64-i128:128-f64:32:64-f80:32-n8:16:32-S128"
 target triple = "i386-pc-linux-gnu"
 
@@ -289,7 +289,7 @@ entry:
 ; EXPECT: @lb.f1.1 = internal global i32 0, align 4
 ; EXPECT: %lb.f1.0.promoted = load i32, ptr @lb.f1.0
 ; EXPECT: getelementptr [2 x [8 x i16]], ptr @lb.f0, i32 0, i32 1, i32 %lb.f1.1
-; EXPECT-NOT: @lb = internal
+; EXPECT-IMPLICIT-NOT: @lb = internal
 target datalayout = "e-m:e-p:32:32-p270:32:32-p271:32:32-p272:64:64-i128:128-f64:32:64-f80:32-n8:16:32-S128"
 target triple = "i386-pc-linux-gnu"
 
@@ -345,7 +345,7 @@ attributes #0 = { nounwind memory(argmem: readwrite) }
 ; PASSES: staticFieldSplit,verify
 ; EXPECT: @g.f0 = internal global [4 x i8]
 ; EXPECT: getelementptr [4 x i8], ptr @g.f0, i32 0, i32 %i
-; EXPECT-NOT: @g = internal
+; EXPECT-IMPLICIT-NOT: @g = internal
 target datalayout = "e-m:e-p:32:32-p270:32:32-p271:32:32-p272:64:64-i128:128-f64:32:64-f80:32-n8:16:32-S128"
 target triple = "i386-pc-linux-gnu"
 

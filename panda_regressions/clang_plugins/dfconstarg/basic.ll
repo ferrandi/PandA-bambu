@@ -2,9 +2,9 @@
 ; call, and the entry in architecture.xml is renumbered.
 ; EXPECT: define i32 @stage(i32 "bambu.orig_index"="0" "bambu.orig_name"="x" %x)
 ; EXPECT: call i32 @stage(i32 %x)
-; EXPECT-NOT: @stage(i32 7
+; EXPECT-IMPLICIT-NOT: @stage(i32 7
 ; EXPECT-XML: index="0" port="x"
-; EXPECT-XML-NOT: port="k"
+; EXPECT-XML-IMPLICIT-NOT: port="k"
 
 define i32 @stage(i32 %k, i32 %x) {
 entry:

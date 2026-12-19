@@ -9,7 +9,7 @@
 ; EXPECT-STDERR: remark: dataflow-constant-arguments: in function 'stage': the value of parameter 'k' is not moved into the dataflow module: the calls pass different values
 ; EXPECT-STDERR: remark: dataflow-constant-arguments: in function 'tap': the value of parameter 'c' is not moved into the dataflow module: every call passes 'coef', but it is not constant
 ; EXPECT-STDERR: remark: dataflow-constant-arguments: in function 'addr': the constants always passed to parameter 'k' are not moved into the dataflow module: its address is taken
-; EXPECT-STDERR-NOT: 'fold'
+; EXPECT-STDERR-IMPLICIT-NOT: 'fold'
 
 @coef = internal global [4 x i32] [i32 1, i32 2, i32 3, i32 4], align 4
 @fp = global ptr null, align 4

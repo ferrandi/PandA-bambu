@@ -6,8 +6,8 @@
 ; emits them. Both copies disappear and the write takes src.
 ; PASSES: function(copyLoopForwarding),verify
 ; EXPECT: call zeroext i1 @_ZN10ac_channelI4packE21_write_bambu_internalIS0_EEbT_(%class.ac_channel* %ch, %struct.pack* %src)
-; EXPECT-NOT: %t1 = alloca
-; EXPECT-NOT: %t2 = alloca
+; EXPECT-IMPLICIT-NOT: %t1 = alloca
+; EXPECT-IMPLICIT-NOT: %t2 = alloca
 %struct.pack = type { [4 x i16] }
 %class.ac_channel = type { i32 }
 
@@ -69,8 +69,8 @@ exit:
 ; marker of src stands, through casts. The temporary disappears and the read takes src[1].
 ; PASSES: function(copyLoopForwarding),verify
 ; EXPECT: getelementptr i8, i8* %
-; EXPECT-NOT: %tmp = alloca
-; EXPECT-NOT: llvm.lifetime.start.p0i8(i64 20
+; EXPECT-IMPLICIT-NOT: %tmp = alloca
+; EXPECT-IMPLICIT-NOT: llvm.lifetime.start.p0i8(i64 20
 declare void @llvm.lifetime.start.p0i8(i64 immarg, i8* nocapture)
 
 define i32 @test(i32 %x) {

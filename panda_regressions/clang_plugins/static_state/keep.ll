@@ -6,7 +6,7 @@
 ; memory, although the loop itself has no call.
 ; PASSES: function(staticStatePromotion),verify
 ; EXPECT: store i32 %x.next, ptr @x
-; EXPECT-NOT: x.promoted
+; EXPECT-IMPLICIT-NOT: x.promoted
 @x = internal global i32 0, align 4
 
 declare void @touch(ptr) #0
@@ -38,7 +38,7 @@ attributes #0 = { nounwind memory(argmem: readwrite) }
 ; PASSES: function(staticStatePromotion),verify
 ; EXPECT: %v = load i32, ptr @cnt
 ; EXPECT: store i32 %n, ptr @cnt
-; EXPECT-NOT: cnt.promoted
+; EXPECT-IMPLICIT-NOT: cnt.promoted
 @cnt = internal global i32 0, align 4
 @lock = global i32 0, align 4
 
@@ -74,7 +74,7 @@ exit:
 ; PASSES: function(staticStatePromotion),verify
 ; EXPECT: %v = load i32, ptr @cnt
 ; EXPECT: store i32 %n, ptr @cnt
-; EXPECT-NOT: cnt.promoted
+; EXPECT-IMPLICIT-NOT: cnt.promoted
 @cnt = internal global i32 0, align 4
 
 declare void @lock(ptr) nounwind memory(argmem: readwrite)
@@ -111,7 +111,7 @@ exit:
 ; PASSES: function(staticStatePromotion),verify
 ; EXPECT: %v = load i32, ptr @cnt
 ; EXPECT: store i32 %n, ptr @cnt
-; EXPECT-NOT: cnt.promoted
+; EXPECT-IMPLICIT-NOT: cnt.promoted
 @cnt = internal global i32 0, align 4
 
 define void @f() nounwind {
@@ -139,7 +139,7 @@ exit:
 ; PASSES: function(staticStatePromotion),verify
 ; EXPECT: %v = load i32, ptr @cnt
 ; EXPECT: store i32 %n, ptr @cnt
-; EXPECT-NOT: cnt.promoted
+; EXPECT-IMPLICIT-NOT: cnt.promoted
 @cnt = internal global i32 0, align 4
 
 define internal void @lock(ptr %l) noinline nounwind memory(argmem: readwrite) {
@@ -191,7 +191,7 @@ exit:
 ; unwinding, past the write-back on its exits, so the static stays in memory.
 ; PASSES: function(staticStatePromotion),verify
 ; EXPECT: store i32 %x.next, ptr @x
-; EXPECT-NOT: x.promoted
+; EXPECT-IMPLICIT-NOT: x.promoted
 @x = internal global i32 0, align 4
 
 declare i32 @_ZN10ac_channelIiE20_read_bambu_internalIiEEKT_v(ptr) memory(argmem: readwrite)
@@ -219,7 +219,7 @@ exit:
 ; PASSES: function(staticStatePromotion),verify
 ; EXPECT: %h = load i16, ptr @s
 ; EXPECT: store i32 %w, ptr @s
-; EXPECT-NOT: s.promoted
+; EXPECT-IMPLICIT-NOT: s.promoted
 @s = internal global i32 0, align 4
 
 define void @f() nounwind {
@@ -244,9 +244,9 @@ exit:
 ; The static is also accessed by another function, which may run at the same time (a dataflow process): it stays in
 ; memory. The static only accessed by @f is promoted.
 ; PASSES: function(staticStatePromotion),verify
-; EXPECT: store i32 %x.next, ptr @x
-; EXPECT-NOT: x.promoted
 ; EXPECT: %own.promoted = load i32, ptr @own
+; EXPECT-IMPLICIT-NOT: x.promoted
+; EXPECT: store i32 %x.next, ptr @x
 @x = internal global i32 0, align 4
 @own = internal global i32 0, align 4
 
@@ -280,7 +280,7 @@ define i32 @g() {
 ; static through a callback into the module: the static stays in memory.
 ; PASSES: function(staticStatePromotion),verify
 ; EXPECT: store i32 %x.next, ptr @x
-; EXPECT-NOT: x.promoted
+; EXPECT-IMPLICIT-NOT: x.promoted
 @x = internal global i32 0, align 4
 
 declare void @g(i32) nounwind nosync
@@ -308,7 +308,7 @@ exit:
 ; PASSES: function(staticStatePromotion),verify
 ; EXPECT: store volatile i32 %x.next, ptr @x
 ; EXPECT: store i32 %e.next, ptr @e
-; EXPECT-NOT: .promoted
+; EXPECT-IMPLICIT-NOT: .promoted
 @x = internal global i32 0, align 4
 @e = global i32 0, align 4
 
@@ -338,7 +338,7 @@ exit:
 ; PASSES: function(staticStatePromotion),verify
 ; EXPECT: %xv = load i32, ptr @x
 ; EXPECT: store i32 %x.next, ptr @x
-; EXPECT-NOT: x.promoted
+; EXPECT-IMPLICIT-NOT: x.promoted
 @x = internal global i16 0, align 4
 
 define void @f() nounwind {
@@ -366,7 +366,7 @@ exit:
 ; PASSES: function(staticStatePromotion),verify
 ; EXPECT: %v = load i32, ptr @cnt
 ; EXPECT: store i32 %n, ptr @cnt
-; EXPECT-NOT: cnt.promoted
+; EXPECT-IMPLICIT-NOT: cnt.promoted
 @cnt = internal global i32 0, align 4
 
 declare i32 @_ZN10ac_channelIiE20_read_bambu_internalIiEEKT_v(ptr) #0
@@ -405,7 +405,7 @@ attributes #0 = { nounwind memory(argmem: readwrite) }
 ; PASSES: function(staticStatePromotion),verify
 ; EXPECT: %v = load i32, ptr @cnt
 ; EXPECT: store i32 %n, ptr @cnt
-; EXPECT-NOT: cnt.promoted
+; EXPECT-IMPLICIT-NOT: cnt.promoted
 @cnt = internal global i32 0, align 4
 
 declare i32 @_ZN10ac_channelIiE20_read_bambu_internalIiEEKT_v(ptr) #0
@@ -449,7 +449,7 @@ attributes #0 = { nounwind memory(argmem: readwrite) }
 ; PASSES: function(staticStatePromotion),verify
 ; EXPECT: %v = load i32, ptr @cnt
 ; EXPECT: store i32 %n, ptr @cnt
-; EXPECT-NOT: cnt.promoted
+; EXPECT-IMPLICIT-NOT: cnt.promoted
 @cnt = internal global i32 0, align 4
 
 declare i32 @_ZN10ac_channelIiE20_read_bambu_internalIiEEKT_v(ptr) #0
@@ -491,7 +491,7 @@ attributes #0 = { nounwind memory(argmem: readwrite) }
 ; ARGS: -panda-csroa-partial-module
 ; EXPECT: %v = load i32, ptr @cnt
 ; EXPECT: store i32 %n, ptr @cnt
-; EXPECT-NOT: cnt.promoted
+; EXPECT-IMPLICIT-NOT: cnt.promoted
 @cnt = internal global i32 0, align 4
 @llvm.used = appending global [1 x ptr] [ptr @entry], section "llvm.metadata"
 
@@ -529,7 +529,7 @@ attributes #0 = { nounwind memory(argmem: readwrite) }
 ; the nest is the region of the promotion, so what its inner loops do counts, and the static stays in memory.
 ; PASSES: function(staticStatePromotion),verify
 ; EXPECT: store i32 %b, ptr @s
-; EXPECT-NOT: s.promoted
+; EXPECT-IMPLICIT-NOT: s.promoted
 @s = internal global i32 0, align 4
 @lock = global i32 0, align 4
 
@@ -565,7 +565,7 @@ exit:
 ; another thread (no nosync): the static stays in memory.
 ; PASSES: function(staticStatePromotion),verify
 ; EXPECT: store i32 %b, ptr @s2
-; EXPECT-NOT: s2.promoted
+; EXPECT-IMPLICIT-NOT: s2.promoted
 @s2 = internal global i32 0, align 4
 @lock = global i32 0, align 4
 declare void @argsync(ptr) #0

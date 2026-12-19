@@ -3,7 +3,7 @@
 ; EXPECT: define i32 @stage(i32 "bambu.orig_index"="0" "bambu.orig_name"="n" %n) #0 {
 ; EXPECT: call i32 @stage(i32 %n) #0
 ; EXPECT: attributes #0 = { allocsize(0) }
-; EXPECT-NOT: allocsize(1)
+; EXPECT-IMPLICIT-NOT: allocsize(1)
 
 define i32 @stage(i32 %k, i32 %n) allocsize(1) {
 entry:

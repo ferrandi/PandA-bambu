@@ -12,13 +12,13 @@
 ; EXPECT: @escaped = internal global %struct.pair zeroinitializer
 ; EXPECT: @selected = internal global %struct.pair zeroinitializer
 ; EXPECT: @bytes = internal global %struct.bytes zeroinitializer
-; EXPECT-NOT: .f0
+; EXPECT-IMPLICIT-NOT: .f0
 ; EXPECT-STDERR: remark: static-field-split: in function 'f': static 'copied' is not split into one object per field: a record in it is read or written as a whole
 ; EXPECT-STDERR: remark: static-field-split: in function 'f': static 'escaped' is not split into one object per field: it is passed to 'use'
 ; EXPECT-STDERR: remark: static-field-split: in function 'f': static 'selected' is not split into one object per field: its address is merged with other pointers
 ; EXPECT-STDERR: remark: static-field-split: in function 'f': static 'bytes' is not split into one object per field: a variable byte offset is added to its address
-; EXPECT-STDERR-NOT: 'external'
-; EXPECT-STDERR-NOT: 'single'
+; EXPECT-STDERR-IMPLICIT-NOT: 'external'
+; EXPECT-STDERR-IMPLICIT-NOT: 'single'
 target datalayout = "e-m:e-p:32:32-p270:32:32-p271:32:32-p272:64:64-i128:128-f64:32:64-f80:32-n8:16:32-S128"
 target triple = "i386-pc-linux-gnu"
 
@@ -64,7 +64,7 @@ entry:
 ; PASSES: staticFieldSplit,verify
 ; ARGS: -panda-static-field-split-ir-bounds -panda-transform-remarks
 ; EXPECT: @w = internal global %struct.R
-; EXPECT-NOT: @w.f
+; EXPECT-IMPLICIT-NOT: @w.f
 ; EXPECT-STDERR: remark: static-field-split: in function 'add': static 'w' is not split into one object per field: an index of an array field is not known to stay in that array
 target datalayout = "e-m:e-p:32:32-p270:32:32-p271:32:32-p272:64:64-i128:128-f64:32:64-f80:32-n8:16:32-S128"
 target triple = "i386-pc-linux-gnu"
@@ -95,7 +95,7 @@ entry:
 ; PASSES: staticFieldSplit,verify
 ; ARGS: -panda-static-field-split-ir-bounds -panda-transform-remarks
 ; EXPECT: @g = internal global [2 x %P]
-; EXPECT-NOT: @g.f
+; EXPECT-IMPLICIT-NOT: @g.f
 ; EXPECT-STDERR: remark: static-field-split: in function 'get': static 'g' is not split into one object per field: an index of the object, in an address computation that is not inbounds, is not known to stay in it
 target datalayout = "e-m:e-p:32:32-p270:32:32-p271:32:32-p272:64:64-i128:128-f64:32:64-f80:32-n8:16:32-S128"
 target triple = "i386-pc-linux-gnu"
@@ -118,7 +118,7 @@ entry:
 ; PASSES: staticFieldSplit,verify
 ; ARGS: -panda-transform-remarks
 ; EXPECT: @s = internal global %struct.S
-; EXPECT-NOT: @s.f
+; EXPECT-IMPLICIT-NOT: @s.f
 ; EXPECT-STDERR: static 's' is not split into one object per field: a variable index of an array field may be negative and reach back into an earlier field
 target datalayout = "e-m:e-p:32:32-p270:32:32-p271:32:32-p272:64:64-i128:128-f64:32:64-f80:32-n8:16:32-S128"
 target triple = "i386-pc-linux-gnu"
@@ -163,7 +163,7 @@ entry:
 ; PASSES: staticFieldSplit,verify
 ; ARGS: -panda-transform-remarks
 ; EXPECT: @u = internal global %union.U
-; EXPECT-NOT: @u.f
+; EXPECT-IMPLICIT-NOT: @u.f
 ; EXPECT-STDERR: remark: static-field-split: in function 'f': static 'u' is not split into one object per field: it holds a union, whose members overlap
 target datalayout = "e-m:e-p:32:32-p270:32:32-p271:32:32-p272:64:64-i128:128-f64:32:64-f80:32-n8:16:32-S128"
 target triple = "i386-pc-linux-gnu"
@@ -186,7 +186,7 @@ entry:
 ; PASSES: staticFieldSplit,verify
 ; ARGS: -panda-transform-remarks
 ; EXPECT: @s = internal global %struct.pair
-; EXPECT-NOT: @s.f
+; EXPECT-IMPLICIT-NOT: @s.f
 ; EXPECT-STDERR: remark: static-field-split: in function 'f': static 's' is not split into one object per field: it is accessed through a union, whose members overlap
 target datalayout = "e-m:e-p:32:32-p270:32:32-p271:32:32-p272:64:64-i128:128-f64:32:64-f80:32-n8:16:32-S128"
 target triple = "i386-pc-linux-gnu"

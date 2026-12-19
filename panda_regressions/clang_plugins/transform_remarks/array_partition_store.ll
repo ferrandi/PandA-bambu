@@ -5,8 +5,8 @@
 ; PASSES: customSROA
 ; ARGS: -panda-transform-remarks
 ; EXPECT-STDERR: remark: array-partition: in function 'partitioned_top': the index of an access to parameter 1 can select any of its 8 banks at run time, so the access is built for all of them
-; EXPECT-STDERR-NOT: every bank is read
-; EXPECT-STDERR-NOT: unroll
+; EXPECT-STDERR-IMPLICIT-NOT: every bank is read
+; EXPECT-STDERR-IMPLICIT-NOT: unroll
 target datalayout = "e-m:e-p:32:32-p270:32:32-p271:32:32-p272:64:64-i128:128-f64:32:64-f80:32-n8:16:32-S128"
 target triple = "i386-pc-linux-gnu"
 

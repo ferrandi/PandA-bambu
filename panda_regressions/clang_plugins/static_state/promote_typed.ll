@@ -10,11 +10,11 @@
 ; PASSES: function(staticStatePromotion),verify
 ; EXPECT: %w.promoted = load i16,
 ; EXPECT: %f.promoted = load i32,
-; EXPECT: store i16 %n,
 ; EXPECT: store i32 %fn,
-; EXPECT-NOT: %a = load
-; EXPECT-NOT: %fb = load
-; EXPECT-NOT: m.promoted
+; EXPECT: store i16 %n,
+; EXPECT-IMPLICIT-NOT: %a = load
+; EXPECT-IMPLICIT-NOT: %fb = load
+; EXPECT-IMPLICIT-NOT: m.promoted
 %struct.fx = type { i16 }
 
 @w = internal global [1 x %struct.fx] zeroinitializer, align 2
@@ -56,7 +56,7 @@ attributes #0 = { argmemonly nounwind }
 ; before the nest and stored back after it, nothing is stored at the end of a row.
 ; PASSES: function(staticStatePromotion),verify
 ; EXPECT: %cnt = phi i32 [ %cnt.promoted, %entry ]
-; EXPECT-NOT: %c = load
+; EXPECT-IMPLICIT-NOT: %c = load
 ; EXPECT-BLOCK: exit store i32 %c1,
 ; EXPECT-NOT-BLOCK: outer.latch store
 target datalayout = "e-m:e-p:32:32-p270:32:32-p271:32:32-p272:64:64-i128:128-f64:32:64-f80:32-n8:16:32-S128"

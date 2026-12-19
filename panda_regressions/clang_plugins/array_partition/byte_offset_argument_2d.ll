@@ -29,8 +29,8 @@ entry:
 ; PASSES: customSROA
 ; EXPECT: = add i32 4, %
 ; EXPECT: i32 7, label
-; EXPECT-NOT: i32 3, label
-; EXPECT-NOT: i32 8, label
+; EXPECT-IMPLICIT-NOT: i32 3, label
+; EXPECT-IMPLICIT-NOT: i32 8, label
 target datalayout = "e-m:e-p:32:32-p270:32:32-p271:32:32-p272:64:64-i128:128-f64:32:64-f80:32-n8:16:32-S128"
 target triple = "i386-pc-linux-gnu"
 

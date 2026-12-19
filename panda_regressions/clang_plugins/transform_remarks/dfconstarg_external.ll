@@ -5,9 +5,9 @@
 ; ARGS: -panda-transform-remarks
 ; EXPECT: define i32 @tap(ptr %c, i32 %x)
 ; EXPECT: define i32 @stage(ptr %k, i32 %x)
-; EXPECT-STDERR: in function 'tap': the value of parameter 'c' is not moved into the dataflow module: every call passes 'coef', but it is not constant and is visible outside this module
 ; EXPECT-STDERR: in function 'stage': the value of parameter 'k' is not moved into the dataflow module: every call passes 'ecoef', but its contents are not known in this module
-; EXPECT-STDERR-NOT: declare it const if it never changes
+; EXPECT-STDERR: in function 'tap': the value of parameter 'c' is not moved into the dataflow module: every call passes 'coef', but it is not constant and is visible outside this module
+; EXPECT-STDERR-IMPLICIT-NOT: declare it const if it never changes
 
 @coef = global [4 x i32] [i32 1, i32 2, i32 3, i32 4], align 4
 @ecoef = external constant [4 x i32], align 4

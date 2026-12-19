@@ -185,8 +185,8 @@ exit:
 ; CASE: keep_conversion
 ; Not a copy: the elements are widened on the way (sign extension).
 ; PASSES: function(copyLoopForwarding),verify
-; EXPECT: store i32 %copy.w
 ; EXPECT: %tmp = alloca
+; EXPECT: store i32 %copy.w
 %struct.pack = type { [4 x i16] }
 
 declare zeroext i1 @_ZN10ac_channelI4packE21_write_bambu_internalIS0_EEbT_(ptr, ptr)
@@ -275,8 +275,8 @@ exit:
 ; A loop that leaves from its header: the header runs 5 times, the copy 4. Counted from the trip count, the copy would
 ; cover the 5 elements of the source and the stack move would put them in the 4 of the destination. The copy stays.
 ; PASSES: function(copyLoopForwarding),verify
-; EXPECT: store i32 %v, ptr %dp
 ; EXPECT: store i32 %x, ptr %s4
+; EXPECT: store i32 %v, ptr %dp
 define i32 @top(i32 %x) {
 entry:
   %s = alloca [5 x i32], align 4
@@ -305,8 +305,8 @@ exit:
 ; The source has an array partition request: the channel write keeps its temporary, which is filled element by
 ; element (CSROA rewrites those accesses), since a partitioned object cannot be passed whole to the write.
 ; PASSES: function(copyLoopForwarding),verify
-; EXPECT: call zeroext i1 @_ZN10ac_channelI4packE21_write_bambu_internalIS0_EEbT_(ptr %ch, ptr %tmp)
 ; EXPECT: store i16 %copy.v
+; EXPECT: call zeroext i1 @_ZN10ac_channelI4packE21_write_bambu_internalIS0_EEbT_(ptr %ch, ptr %tmp)
 %struct.pack = type { [4 x i16] }
 
 declare zeroext i1 @_ZN10ac_channelI4packE21_write_bambu_internalIS0_EEbT_(ptr, ptr)

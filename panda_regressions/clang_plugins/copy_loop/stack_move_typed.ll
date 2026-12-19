@@ -7,7 +7,7 @@
 ; and dead afterwards, and the variable is read where the read may not have happened. The read writes the variable.
 ; PASSES: function(copyLoopForwarding),verify
 ; EXPECT: call void @_ZN10ac_channelI4packE20_read_bambu_internalIS0_EEKT_v(%struct.pack* sret(%struct.pack) %x, %class.ac_channel* %ch)
-; EXPECT-NOT: %tmp = alloca
+; EXPECT-IMPLICIT-NOT: %tmp = alloca
 %struct.pack = type { [4 x i16] }
 %class.ac_channel = type { i32 }
 

@@ -9,8 +9,8 @@
 ; EXPECT: @lb0.f0_0 = internal global [1 x [8 x i16]] zeroinitializer, align 4
 ; EXPECT: @lb0.f1.0 = internal global i32 0, align 4
 ; EXPECT: @lb0.f1.0, align 4
-; EXPECT-NOT: @lb0, i32
-; EXPECT-NOT: @lb0 = internal
+; EXPECT-IMPLICIT-NOT: @lb0, i32
+; EXPECT-IMPLICIT-NOT: @lb0 = internal
 target datalayout = "e-m:e-p:32:32-p270:32:32-p271:32:32-p272:64:64-i128:128-f64:32:64-f80:32-n8:16:32-S128"
 target triple = "i386-pc-linux-gnu"
 
@@ -38,7 +38,7 @@ entry:
 ; PASSES: staticFieldSplit,verify
 ; EXPECT: @g.f0 = internal global [4 x i8]
 ; EXPECT: @g.f1 = internal global [4 x i8]
-; EXPECT-NOT: @g = internal
+; EXPECT-IMPLICIT-NOT: @g = internal
 target datalayout = "e-m:e-p:32:32-p270:32:32-p271:32:32-p272:64:64-i128:128-f64:32:64-f80:32-n8:16:32-S128"
 target triple = "i386-pc-linux-gnu"
 
