@@ -1,0 +1,68 @@
+/* A value carried from one iteration to the next that is ready too late for the next iteration: the scheduler starts
+ * the operation that uses it later in its own iteration instead of giving up the II. The variant is selected with
+ * --extra-cc-options=-DLP_<variant>. Testbench: tb_loop_pipeline_feedback.cpp. */
+
+/* register: prev is produced late (two products) and used at the start of the next iteration, so the PHI moves to a
+ * later stage */
+extern "C" int lp_fb_register(int a, int n)
+{
+   int prev = 1, acc = 0, x = a;
+   for(int i = 0; i < n; ++i)
+   {
+#if defined(LP_II3)
+#pragma HLS pipeline II=3
+#else
+#pragma HLS pipeline II=2
+#endif
+      acc += prev ^ i;
+      x = x + 3;
+      prev = x * x * 7 + 3;
+   }
+   return acc;
+}
+
+/* memory: the slot read at p takes a value ready late; when c == d at run time, iteration i+1 reads the slot that
+ * iteration i stored, so the load of iteration i+1 must follow that store, which the compiler cannot see. II=2 holds
+ * with clang 11 and 13, which this suite uses: there buf is in distributed RAM. With clang 16 and later its zero
+ * initialization is written byte by byte, buf goes to a block RAM with a 2-cycle read, and the load-store-load chain
+ * needs II=3 */
+extern "C" int lp_fb_memory(int n, unsigned c, unsigned d)
+{
+   unsigned short buf[8] = {0};
+   int s = 0;
+   unsigned p = 0;
+   for(int i = 0; i < n; ++i)
+   {
+#if defined(LP_II3)
+#pragma HLS pipeline II=3
+#else
+#pragma HLS pipeline II=2
+#endif
+      s += buf[p];
+      buf[(p + c) & 7] = (unsigned short)(i * i * 7 + (i >> 2) + 3);
+      p = (p + d) & 7;
+   }
+   return s + buf[5];
+}
+
+/* memory, forwarded: iteration i+1 reads the slot iteration i stored and the compiler sees it, so the value goes
+ * through a register PHI */
+extern "C" int lp_fb_forward(int n)
+{
+   int buf[10] = {0};
+   int s = 0;
+   unsigned p = 0;
+   for(int i = 0; i < n; ++i)
+   {
+#if defined(LP_II3)
+#pragma HLS pipeline II=3
+#else
+#pragma HLS pipeline II=2
+#endif
+      s += buf[p];
+      const unsigned q = p == 9 ? 0 : p + 1;
+      buf[q] = i * i * 7 + 3;
+      p = q;
+   }
+   return s + buf[5];
+}

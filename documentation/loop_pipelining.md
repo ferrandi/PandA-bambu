@@ -169,6 +169,34 @@ The pragma goes through three stages:
    the outer loop and names both possible causes, the split and the same
    pragma written in a nested loop: the two give the same IR.
 
+**Values carried from one iteration to the next.** For each such value the
+scheduler checks that the operation producing it in iteration i ends before
+the operation using it starts in iteration i+1, `II` cycles later. The user is
+a PHI (a value kept in a register), a virtual PHI (the order of the memory
+operations) or another operation, such as the load of iteration i+1 after the
+store of iteration i. `minII` counts such a value only through a path, inside
+the iteration, from its user back to its producer; when there is none, a
+schedule at a given II can still violate the constraint. The scheduler then
+schedules the iteration again with the user starting no earlier than the first
+cycle where the value is ready: the rest of the iteration moves with it, so
+every dependence inside the iteration still holds. A PHI is postponed to a stage boundary; any other
+operation can start in any cycle. The start of an operation
+only grows and is bounded by the latency of an iteration, so the attempts end;
+when the bound is reached the II is given up as before. While an operation
+waits for its start it does not count as one that cannot be scheduled.
+A PHI may have several producers, for example the store and the loads that
+order a virtual PHI: besides the last one, every store among them is checked,
+so that the load of iteration i+1 still follows the store of iteration i.
+
+The FSM picks the pipeline copy of a PHI's value from the step where its
+producer ends, counted from the first step of the loop body. With the PHI at
+step `o` of phase `r = o % II`, that copy belongs to the previous iteration
+only when the producer ends between `o` (for `r = 0`) or the next stage
+boundary after `o` (otherwise) and `o + II - 1`. After the checks above, the
+scheduler verifies this for every PHI, in every stage; a producer that ends too
+early is postponed and the iteration scheduled again, and the II is given up
+only when that is not possible.
+
 The design decisions of the front-end stage:
 
 - **One spelling, the meaning set by the position.** As in other HLS flows,
@@ -280,3 +308,4 @@ groups one aspect, and each case is selected with `-DLP_<variant>`:
 | `loop_pipeline_position.cpp` | function vs loop pragma, rejected positions | `tb_loop_pipeline_sum.cpp` |
 | `loop_pipeline_binding.cpp` | innermost loop, two loops, outer loop with nested loops unrolled or not, the same request on an outer and a nested loop, perfect nest merged into one loop, loop split into a nest by the compiler, duplicate pragmas | `tb_loop_pipeline_binding.cpp` |
 | `loop_pipeline_scheduling.cpp` | scheduler errors, the useless-request and LP-BB-list warnings | `tb_loop_pipeline_sum.cpp`, inline values for `lp_short` |
+| `loop_pipeline_feedback.cpp` | a value ready too late for the next iteration, carried in a register, in memory with aliasing known only at run time, and in memory forwarded to a register, at II=2 and II=3 | `tb_loop_pipeline_feedback.cpp` |

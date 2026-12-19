@@ -64,6 +64,7 @@
 #include "xml_document.hpp"
 
 #include <algorithm>
+#include <limits>
 #include <utility>
 
 PrioritySorter::PrioritySorter(refcount<priority_data<int>> _priority, const OpGraph& _op_graph)
@@ -831,7 +832,18 @@ bool parametric_list_based::compute_minmaxII(
             {
                THROW_ASSERT(phi_to_position.find(tgt) != phi_to_position.end(),
                             "unexpected condition " + op_info.vertex_name + "-" + tgt_info.vertex_name);
-               toBeScheduled.at(phi_curr - phi_to_position.at(tgt)) = {operation, tgt};
+               const auto position = phi_curr - phi_to_position.at(tgt);
+               const auto previous = toBeScheduled.at(position);
+               /// several feedback edges can enter one PHI, e.g. the store and the loads of a virtual PHI; the slot
+               /// keeps the last one, and a store it displaces stays as a pair of its own, so that the load of
+               /// iteration i+1 is still checked against the store of iteration i (the other sources, such as calls
+               /// and channel accesses, order operations that cannot conflict through this PHI)
+               if(previous.first != OpGraph::null_vertex() && previous.first != operation &&
+                  (flow_graph.CGetNodeInfo(previous.first).node_type & TYPE_STORE))
+               {
+                  toBeScheduled.push_back(previous);
+               }
+               toBeScheduled.at(position) = {operation, tgt};
             }
             else
             {
@@ -1313,7 +1325,11 @@ bool parametric_list_based::exec(
                   }
                   return false;
                };
-               if(LPBB_predicate && tabu_table.count(current_vertex) && current_cycle < tabu_table.at(current_vertex))
+               /// a vertex held back by its tabu start is waiting for that cycle, not infeasible: it does not use the
+               /// budget of update_Infeasible
+               const auto held_by_tabu =
+                   LPBB_predicate && tabu_table.count(current_vertex) && current_cycle < tabu_table.at(current_vertex);
+               if(held_by_tabu)
                {
                   schedulable = false;
                   INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
@@ -1322,7 +1338,7 @@ bool parametric_list_based::exec(
 
                if(LPBB_predicate)
                {
-                  if(!schedulable)
+                  if(!schedulable && !held_by_tabu)
                   {
                      if(update_Infeasible())
                      {
@@ -2159,8 +2175,31 @@ bool parametric_list_based::exec(
                                   " csl=" + STR(cs_last_vertex) + " lvnc=" + STR(last_vertex_n_cycles));
                if(cs_first_vertex + LP_II < cs_last_vertex + last_vertex_n_cycles)
                {
+                  /// the value of iteration i is ready too late for iteration i+1: the first cycle where first_vertex
+                  /// of iteration i+1 can use it
+                  const auto ready_cs = cs_last_vertex + last_vertex_n_cycles - LP_II;
+                  /// ask the next scheduling attempt not to start first_vertex before start; the start of a vertex
+                  /// only grows and is bounded by the latency of an iteration, so the attempts end
+                  const auto postpone = [&](unsigned start) {
+                     if(start > initialCycle + max_iteration_latency ||
+                        (tabu_table.count(first_vertex) && tabu_table.at(first_vertex) >= start))
+                     {
+                        return false;
+                     }
+                     INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
+                                    "tabu added " + first_info.vertex_name + " " + STR(start));
+                     tabu_table[first_vertex] = start;
+                     return true;
+                  };
                   if((first_info.node_type & (TYPE_PHI | TYPE_VPHI)) == 0)
                   {
+                     /// a user that is not a PHI, e.g. the load of iteration i+1 after the store of iteration i, or a
+                     /// store or call ordered after an operation of iteration i: postponing it inside its own
+                     /// iteration keeps every dependence of the iteration
+                     if(last_vertex != first_vertex && postpone(ready_cs))
+                     {
+                        return false;
+                     }
                      INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
                                     "operation pair " + first_info.vertex_name + " <- " + last_info.vertex_name +
                                         " not satisfying the loop pipelining constraints-1");
@@ -2229,16 +2268,19 @@ bool parametric_list_based::exec(
                   else if(origlatest_cs + LP_II >= cs_last_vertex + last_vertex_n_cycles)
                   {
                      latest_cs = (cs_ratio + 1) * LP_II + initialCycle;
-                     if(tabu_table.count(first_vertex))
+                     if(!postpone(latest_cs))
                      {
                         tabu_table.clear();
                      }
-                     else
-                     {
-                        INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
-                                       "tabu added " + first_info.vertex_name + " " + STR(latest_cs));
-                        tabu_table[first_vertex] = latest_cs;
-                     }
+                     return false;
+                  }
+                  else if(postpone((first_info.node_type & TYPE_PHI) ?
+                                       /// a PHI goes to a stage boundary, where any producer ready in time gives
+                                       /// the right pipeline copy (check below); the FSM ignores a virtual PHI,
+                                       /// which only orders the memory operations
+                                       initialCycle + ((ready_cs - initialCycle + LP_II - 1) / LP_II) * LP_II :
+                                       ready_cs))
+                  {
                      return false;
                   }
                   else
@@ -2255,6 +2297,50 @@ bool parametric_list_based::exec(
             }
          }
       } while(restart_fb_check);
+      /// FSMInfo::GetStepPhiIn/Out pick the pipeline copy of a PHI's value from the step where its producer ends,
+      /// counted, as in the FSM, from the first step of the loop body. With the PHI at step o of phase r = o % II, the
+      /// copy is the one of the previous iteration only when the producer ends at a step s with
+      /// first <= s <= o + II - 1, where first is o for r = 0 and the next stage boundary after o otherwise; the upper
+      /// bound is the check above. A producer that ends too early is postponed and the iteration scheduled again.
+      auto body_start = std::numeric_limits<unsigned>::max();
+      for(const auto op : Operations)
+      {
+         if((flow_graph.CGetNodeInfo(op).node_type & (TYPE_VPHI | TYPE_GOTO)) == 0 && schedule.is_scheduled(op))
+         {
+            body_start = std::min(body_start, schedule.get_cstep(op).second);
+         }
+      }
+      for(const auto& [last_vertex, first_vertex] : toBeScheduled)
+      {
+         if(first_vertex == OpGraph::null_vertex() || last_vertex == OpGraph::null_vertex() ||
+            (flow_graph.CGetNodeInfo(first_vertex).node_type & TYPE_PHI) == 0)
+         {
+            continue;
+         }
+         const auto phi_step = schedule.get_cstep(first_vertex).second - body_start;
+         const auto first_step = phi_step % LP_II == 0 ? phi_step : (phi_step / LP_II + 1) * LP_II;
+         const auto end_step = schedule.get_cstep_end(last_vertex).second - body_start;
+         if(end_step < first_step)
+         {
+            INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
+                           "PHI " + flow_graph.CGetNodeInfo(first_vertex).vertex_name + " at step " + STR(phi_step) +
+                               ": its producer ends at step " + STR(end_step) + ", before step " + STR(first_step));
+            /// a PHI producer is left alone, since its own step decides which copy it reads
+            const auto n_cycles = 1 + end_step + body_start - schedule.get_cstep(last_vertex).second;
+            const auto start = first_step + body_start + 1 - n_cycles;
+            if((flow_graph.CGetNodeInfo(last_vertex).node_type & (TYPE_PHI | TYPE_VPHI)) == 0 &&
+               start <= initialCycle + max_iteration_latency &&
+               (!tabu_table.count(last_vertex) || tabu_table.at(last_vertex) < start))
+            {
+               INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
+                              "tabu added " + flow_graph.CGetNodeInfo(last_vertex).vertex_name + " " + STR(start));
+               tabu_table[last_vertex] = start;
+               return false;
+            }
+            tabu_table.clear();
+            return false;
+         }
+      }
    }
 
    const auto steps = current_cycle;
