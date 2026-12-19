@@ -30,6 +30,7 @@ src/sections.cpp                 --channels-type=MEM_ACC_11 --top-fname=vector_a
 
 src/multiple_for.cpp             --channels-type=MEM_ACC_NN --channels-number=2 --top-fname=vector_add   --generate-tb=BENCHMARKS_ROOT/src/vector.xml --benchmark-name=multiple_for_2ch 
 src/multiple_omp.cpp             --channels-type=MEM_ACC_NN --channels-number=2 --top-fname=vector_add   --generate-tb=BENCHMARKS_ROOT/src/vector.xml --benchmark-name=multiple_omp_2ch
+src/owner_write_readback.cpp     --channels-type=MEM_ACC_NN --channels-number=2 --top-fname=owner_write_readback --generate-tb=BENCHMARKS_ROOT/src/vector.xml --benchmark-name=owner_write_readback_2ch
 src/multiple_omp.cpp             --channels-type=MEM_ACC_NN --channels-number=2 --top-fname=vector_add   --generate-tb=BENCHMARKS_ROOT/src/vector.xml --benchmark-name=multiple_omp_2ch_2cs --context_switch=2
 src/double_reduction.cpp         --channels-type=MEM_ACC_NN --channels-number=2 --top-fname=multiple_red --generate-tb=BENCHMARKS_ROOT/src/vector.xml --benchmark-name=double_reduction_2ch
 src/double_reduction.cpp         --channels-type=MEM_ACC_NN --channels-number=2 --top-fname=multiple_red --generate-tb=BENCHMARKS_ROOT/src/vector.xml --benchmark-name=double_reduction_2ch_2cs --context_switch=2
