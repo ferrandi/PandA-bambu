@@ -79,6 +79,8 @@ class simple_indent;
 #define START_PORT_NAME_CFC "start_port_CFC"
 #define DONE_PORT_NAME_CFC "done_port_CFC"
 #define MOUT_OE_PORT_NAME "Mout_oe_ram"
+#define MOUT_WE_PORT_NAME "Mout_we_ram"
+#define M_DATA_RDY_PORT_NAME "M_DataRdy"
 #define MOUT_BACK_PRESSURE_PORT_NAME "Mout_back_pressure"
 #define MOUT_TAG_PORT_NAME "Mout_tag"
 #define M_BACK_PRESSURE_PORT_NAME "M_back_pressure"
