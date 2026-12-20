@@ -4,6 +4,7 @@ extern "C" int lp_fb_register(int a, int n);
 extern "C" int lp_fb_memory(int n, unsigned c, unsigned d);
 extern "C" int lp_fb_forward(int n);
 extern "C" int lp_fb_output(int n, unsigned c);
+extern "C" int lp_fb_early(int n, int c);
 
 static int check(const char* name, int got, int expected)
 {
@@ -79,6 +80,22 @@ int main()
          s += buf[k] * (k + 1);
       }
       errors += check("lp_fb_output", lp_fb_output(n, c), s);
+   }
+   for(int c : {3, 5, 7})
+   {
+      const int n = 40;
+      int buf[16];
+      for(int k = 0; k < 16; ++k)
+      {
+         buf[k] = (k * c) & 15;
+      }
+      int x = 0, s = 0;
+      for(int i = 0; i < n; ++i)
+      {
+         s += buf[x & 15];
+         x = buf[buf[i & 15] & 15] + i;
+      }
+      errors += check("lp_fb_early", lp_fb_early(n, c), s + x);
    }
    return errors;
 }

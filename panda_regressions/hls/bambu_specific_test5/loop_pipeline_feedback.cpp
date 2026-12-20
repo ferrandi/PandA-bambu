@@ -92,3 +92,23 @@ extern "C" int lp_fb_output(int n, unsigned c)
    }
    return s;
 }
+
+/* early: the next x comes from two chained reads of buf at addresses of i, which does not depend on x, so x is
+ * ready late and the PHI moves to a later stage; in that schedule x is ready before the stage of its PHI, where the
+ * FSM would read the copy of another iteration, so the producer of x is postponed as well. II=2 only */
+extern "C" int lp_fb_early(int n, int c)
+{
+   int buf[16];
+   for(int k = 0; k < 16; ++k)
+   {
+      buf[k] = (k * c) & 15;
+   }
+   int x = 0, s = 0;
+   for(int i = 0; i < n; ++i)
+   {
+#pragma HLS pipeline II=2
+      s += buf[x & 15];
+      x = buf[buf[i & 15] & 15] + i;
+   }
+   return s + x;
+}
