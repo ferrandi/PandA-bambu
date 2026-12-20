@@ -115,11 +115,11 @@ namespace llvm
       /**
        * Size in bytes of the scalars that make up the Len bytes starting at byte Offset of an array of objects of type
        * Ty, when those bytes are whole scalars of one size.
-       * @param AllInt cleared when one of the scalars is not an integer
+       * @param NoPointer cleared when one of the scalars is a pointer
        * @return the size of the scalars, or 0 when the bytes are not whole scalars of one size
        */
       uint64_t getUniformScalarSize(llvm::Type* Ty, uint64_t Offset, uint64_t Len, const llvm::DataLayout* DL,
-                                    bool& AllInt)
+                                    bool& NoPointer)
       {
          while(true)
          {
@@ -183,7 +183,7 @@ namespace llvm
                   {
                      continue;
                   }
-                  const auto S = getUniformScalarSize(FT, 0, FS, DL, AllInt);
+                  const auto S = getUniformScalarSize(FT, 0, FS, DL, NoPointer);
                   if(S == 0 || (Common != 0 && S != Common))
                   {
                      return 0;
@@ -199,7 +199,7 @@ namespace llvm
                {
                   return 0;
                }
-               AllInt &= Ty->isIntegerTy();
+               NoPointer &= !Ty->isPointerTy();
                return ElSize;
             }
             return 0;
@@ -210,11 +210,11 @@ namespace llvm
        * Size in bytes of the elements of the object addressed by Addr that the Len bytes starting at Addr are made
        * of. The type of the object comes from the alloca or the global variable Addr points into, or from the GEP that
        * computes Addr, so that it does not depend on the pointer types (opaque since LLVM 15).
-       * @param AllInt cleared when one of the elements is not an integer
+       * @param NoPointer cleared when one of the elements is a pointer
        * @return the size of the elements, or 0 when the bytes are not whole elements of one size or the type of the
        * object is not known
        */
-      uint64_t getAccessedElementSize(llvm::Value* Addr, uint64_t Len, const llvm::DataLayout* DL, bool& AllInt)
+      uint64_t getAccessedElementSize(llvm::Value* Addr, uint64_t Len, const llvm::DataLayout* DL, bool& NoPointer)
       {
          uint64_t Offset = 0;
          const auto Ty = getAccessedObjectType(Addr, DL, Offset);
@@ -222,7 +222,7 @@ namespace llvm
          {
             return 0;
          }
-         return getUniformScalarSize(Ty, Offset, Len, DL, AllInt);
+         return getUniformScalarSize(Ty, Offset, Len, DL, NoPointer);
       }
 
       /**
@@ -573,14 +573,15 @@ namespace llvm
       {
          if(!is_volatile)
          {
-            // Copy element by element when both sides are arrays of integers of the same size, so that the copy
-            // accesses them with the same data size as the rest of the code does.
+            // Copy element by element when both sides are arrays of integers or floating point values of the same
+            // size, so that the copy accesses them with the same data size as the rest of the code does. The elements
+            // are copied as integers of their size. Arrays of pointers are copied byte by byte, as before.
             const auto Len = Length->getZExtValue();
-            auto SrcAllInt = true;
-            auto DstAllInt = true;
-            const auto SrcElSize = getAccessedElementSize(src_addr, Len, DL, SrcAllInt);
-            const auto DstElSize = getAccessedElementSize(dst_addr, Len, DL, DstAllInt);
-            if(SrcAllInt && DstAllInt && SrcElSize != 0 && SrcElSize == DstElSize && SrcElSize <= 8 &&
+            auto SrcNoPointer = true;
+            auto DstNoPointer = true;
+            const auto SrcElSize = getAccessedElementSize(src_addr, Len, DL, SrcNoPointer);
+            const auto DstElSize = getAccessedElementSize(dst_addr, Len, DL, DstNoPointer);
+            if(SrcNoPointer && DstNoPointer && SrcElSize != 0 && SrcElSize == DstElSize && SrcElSize <= 8 &&
                llvm::isPowerOf2_64(SrcElSize) && SrcElSize <= src_align && DstElSize <= dst_align)
             {
                Optimize = true;
@@ -588,13 +589,14 @@ namespace llvm
                LLVM_DEBUG(llvm::dbgs() << "Element size=" << SrcElSize << "\n");
                return llvm::Type::getIntNTy(Context, static_cast<unsigned>(SrcElSize * 8));
             }
-            // One side is an array of integers and the type of the other one is not known (a pointer argument, for
-            // example): the copy uses the element size of the array, if the alignment of both sides allows it.
+            // One side is an array of integers or floating point values and the type of the other one is not known (a
+            // pointer argument, for example): the copy uses the element size of the array, if the alignment of both
+            // sides allows it.
             uint64_t Offset = 0;
             const auto SrcKnown = getAccessedObjectType(src_addr, DL, Offset) != nullptr;
             const auto DstKnown = getAccessedObjectType(dst_addr, DL, Offset) != nullptr;
             const auto ElSize = SrcKnown ? SrcElSize : DstElSize;
-            if(SrcKnown != DstKnown && (SrcKnown ? SrcAllInt : DstAllInt) && ElSize != 0 && ElSize <= 8 &&
+            if(SrcKnown != DstKnown && (SrcKnown ? SrcNoPointer : DstNoPointer) && ElSize != 0 && ElSize <= 8 &&
                llvm::isPowerOf2_64(ElSize) && ElSize <= src_align && ElSize <= dst_align)
             {
                Optimize = true;
@@ -624,8 +626,9 @@ namespace llvm
 
       /**
        * Expands a memcpy of a constant length. The bytes within one structure are copied field by field, without a
-       * loop. Arrays are copied element by element, when both sides are arrays of integers of the same size; the copy
-       * from a whole local or global object is peeled when it has few elements, otherwise it is a loop. With NoLoop
+       * loop. Arrays are copied element by element, when both sides are arrays of integers or floating point values
+       * of the same size; the copy from a whole local or global object is peeled when it has few elements, otherwise
+       * it is a loop. With NoLoop
        * (the memcpy is in a pipelined function or loop, where every loop must be unrolled) it is always peeled.
        */
       void createMemCpyLoopKnownSizeLocal(llvm::Instruction* InsertBefore, llvm::Value* src_addr, llvm::Value* dst_addr,
@@ -897,9 +900,10 @@ namespace llvm
       /**
        * Expands a memset. A constant byte set over a constant length is stored with the size of the elements of the
        * destination, so that the destination keeps being accessed with one data size; when they are not known, with
-       * the size its alignment allows. The length is a multiple of that size. The bytes within one structure are
-       * set field by field, without a loop; with NoLoop (the memset is in a pipelined function or loop, where every
-       * loop must be unrolled) so are the elements of an array. Otherwise the stores are in a loop.
+       * the size its alignment allows. The length is a multiple of that size. A volatile memset writes bytes. The
+       * bytes within one structure are set field by field, without a loop; with NoLoop (the memset is in a pipelined
+       * function or loop, where every loop must be unrolled) so are the elements of an array. Otherwise the stores
+       * are in a loop.
        */
       void expandMemSetAsLoopLocal(llvm::MemSetInst* Memset, const llvm::DataLayout* DL, bool NoLoop)
       {
@@ -927,11 +931,16 @@ namespace llvm
                }
                else
                {
-                  auto AllInt = true;
-                  StoreSize = getAccessedElementSize(dst_addr, Len, DL, AllInt);
+                  auto NoPointer = true;
+                  StoreSize = getAccessedElementSize(dst_addr, Len, DL, NoPointer);
                   if(StoreSize == 0 || StoreSize > 8 || !llvm::isPowerOf2_64(StoreSize))
                   {
                      StoreSize = std::min<uint64_t>(DstAlign, 8);
+                  }
+                  // A volatile memset keeps writing bytes: the number and the size of its accesses do not change
+                  if(IsVolatile)
+                  {
+                     StoreSize = 1;
                   }
                   while(StoreSize > 1 && Len % StoreSize != 0)
                   {

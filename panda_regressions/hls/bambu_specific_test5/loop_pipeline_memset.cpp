@@ -1,12 +1,12 @@
-/* memset and memcpy are expanded after the loops of a pipelined function or loop are unrolled: they are expanded without
- * loops there. A structure is set and copied field by field, without a loop, also elsewhere. The function is selected
- * with --top-fname, and the testbench with --extra-cc-options=-DLP_MEM_<variant>. Testbench:
+/* memset and memcpy are expanded after the loops of a pipelined function or loop are unrolled: they are expanded
+ * without loops there. A structure is set and copied field by field, without a loop, also elsewhere. The function is
+ * selected with --top-fname, and the testbench with --extra-cc-options=-DLP_MEM_<variant>. Testbench:
  * tb_loop_pipeline_memset.cpp. */
 
 /* pipelined function: the array zeroed with = {0} is set by stores, not by a loop */
 extern "C" int lp_mem_function(int x, unsigned c)
 {
-#pragma HLS pipeline II=8
+#pragma HLS pipeline II = 8
    unsigned short buf[8] = {0};
    buf[c & 7] = x;
    buf[(c + 3) & 7] += x;
@@ -19,7 +19,7 @@ extern "C" int lp_mem_loop(int n, unsigned c)
    int s = 0;
    for(int i = 0; i < n; ++i)
    {
-#pragma HLS pipeline II=6
+#pragma HLS pipeline II = 6
       unsigned short buf[8] = {0};
       buf[(i + c) & 7] = i;
       s += buf[(c + 1) & 7] + buf[i & 7];
