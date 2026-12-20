@@ -179,11 +179,13 @@ the iteration, from its user back to its producer; when there is none, a
 schedule at a given II can still violate the constraint. The scheduler then
 schedules the iteration again with the user starting no earlier than the first
 cycle where the value is ready: the rest of the iteration moves with it, so
-every dependence inside the iteration still holds. A PHI is postponed to a stage boundary; any other
-operation can start in any cycle. The start of an operation
-only grows and is bounded by the latency of an iteration, so the attempts end;
-when the bound is reached the II is given up as before. While an operation
-waits for its start it does not count as one that cannot be scheduled.
+every dependence inside the iteration still holds. A PHI is postponed to a
+stage boundary; any other operation can start in any cycle. The start of an
+operation only grows and is bounded by the latency of an iteration scheduled
+alone plus `II` (the modulo reservation can delay an operation beyond that
+latency), so the attempts end; when the bound is reached the II is given up as
+before. While an operation waits for its start it does not count as one that
+cannot be scheduled.
 A PHI may have several producers, for example the store and the loads that
 order a virtual PHI: besides the last one, every store among them is checked,
 so that the load of iteration i+1 still follows the store of iteration i.

@@ -836,8 +836,12 @@ bool parametric_list_based::compute_minmaxII(
                const auto previous = toBeScheduled.at(position);
                /// several feedback edges can enter one PHI, e.g. the store and the loads of a virtual PHI; the slot
                /// keeps the last one, and a store it displaces stays as a pair of its own, so that the load of
-               /// iteration i+1 is still checked against the store of iteration i (the other sources, such as calls
-               /// and channel accesses, order operations that cannot conflict through this PHI)
+               /// iteration i+1 is still checked against the store of iteration i. A displaced load or store that
+               /// only reads the PHI's value is already ordered inside its iteration before the writes that
+               /// iteration i+1 repeats II cycles later. The other sources that write through this PHI, calls and
+               /// channel accesses, are not kept: keeping them all costs II on stream code (a conv1d stream loop of
+               /// bambu2hls4ml loses II=1), and telling a call that writes the memory the loop reads from a channel
+               /// access is left to a finer check
                if(previous.first != OpGraph::null_vertex() && previous.first != operation &&
                   (flow_graph.CGetNodeInfo(previous.first).node_type & TYPE_STORE))
                {
@@ -2126,6 +2130,10 @@ bool parametric_list_based::exec(
          }
       }
 
+      /// the latest start a postponement may ask for: max_iteration_latency is the length of one iteration
+      /// scheduled alone, and the modulo reservation can delay an operation further, up to the same budget
+      /// update_Infeasible grants (max_iteration_latency + LP_II attempts); the bound keeps the retries finite
+      const auto max_tabu_start = initialCycle + max_iteration_latency + LP_II;
       auto moved_feedback_last_vertex = false;
       auto resched = [&](OpGraph::vertex_descriptor curr, unsigned cs) {
          auto old_cs = schedule.get_cstep(curr).second;
@@ -2180,9 +2188,9 @@ bool parametric_list_based::exec(
                   /// of iteration i+1 can use it
                   const auto ready_cs = cs_last_vertex + last_vertex_n_cycles - LP_II;
                   /// ask the next scheduling attempt not to start first_vertex before start; the start of a vertex
-                  /// only grows and is bounded by the latency of an iteration, so the attempts end
+                  /// only grows and is bounded by max_tabu_start, so the attempts end
                   const auto postpone = [&](unsigned start) {
-                     if(start > initialCycle + max_iteration_latency ||
+                     if(start > max_tabu_start ||
                         (tabu_table.count(first_vertex) && tabu_table.at(first_vertex) >= start))
                      {
                         return false;
@@ -2330,8 +2338,7 @@ bool parametric_list_based::exec(
             const auto n_cycles = 1 + end_step + body_start - schedule.get_cstep(last_vertex).second;
             const auto start = first_step + body_start + 1 - n_cycles;
             if((flow_graph.CGetNodeInfo(last_vertex).node_type & (TYPE_PHI | TYPE_VPHI)) == 0 &&
-               start <= initialCycle + max_iteration_latency &&
-               (!tabu_table.count(last_vertex) || tabu_table.at(last_vertex) < start))
+               start <= max_tabu_start && (!tabu_table.count(last_vertex) || tabu_table.at(last_vertex) < start))
             {
                INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
                               "tabu added " + flow_graph.CGetNodeInfo(last_vertex).vertex_name + " " + STR(start));
