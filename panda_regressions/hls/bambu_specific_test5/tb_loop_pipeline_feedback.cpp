@@ -3,6 +3,7 @@
 extern "C" int lp_fb_register(int a, int n);
 extern "C" int lp_fb_memory(int n, unsigned c, unsigned d);
 extern "C" int lp_fb_forward(int n);
+extern "C" int lp_fb_output(int n, unsigned c);
 
 static int check(const char* name, int got, int expected)
 {
@@ -58,6 +59,26 @@ int main()
          p = q;
       }
       errors += check("lp_fb_forward", lp_fb_forward(n), s + buf[5]);
+   }
+   /* c == 1: the late store of iteration i and the early store of iteration i+1 write the same slot; c == 0: both
+    * stores of an iteration write the same slot; c == 3: neither */
+   for(unsigned c : {1u, 0u, 3u})
+   {
+      const int n = 40;
+      unsigned short buf[8] = {0};
+      unsigned p = 0;
+      for(int i = 0; i < n; ++i)
+      {
+         buf[p] = (unsigned short)(i + 1);
+         buf[(p + c) & 7] = (unsigned short)(i * i * 7 + (i >> 2) + 3);
+         p = (p + 1) & 7;
+      }
+      int s = 0;
+      for(int k = 0; k < 8; ++k)
+      {
+         s += buf[k] * (k + 1);
+      }
+      errors += check("lp_fb_output", lp_fb_output(n, c), s);
    }
    return errors;
 }

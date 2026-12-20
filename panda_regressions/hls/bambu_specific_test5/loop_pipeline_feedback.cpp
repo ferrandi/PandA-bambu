@@ -22,10 +22,10 @@ extern "C" int lp_fb_register(int a, int n)
 }
 
 /* memory: the slot read at p takes a value ready late; when c == d at run time, iteration i+1 reads the slot that
- * iteration i stored, so the load of iteration i+1 must follow that store, which the compiler cannot see. II=2 holds
- * with clang 11 and 13, which this suite uses: there buf is in distributed RAM. With clang 16 and later its zero
- * initialization is written byte by byte, buf goes to a block RAM with a 2-cycle read, and the load-store-load chain
- * needs II=3 */
+ * iteration i stored, so the load of iteration i+1, a user that is not a PHI, must follow that store, which the
+ * compiler cannot see. II=2 holds with clang 11 and 13, which this suite uses: there buf is in distributed RAM. With
+ * clang 16 and later its zero initialization is written byte by byte, buf goes to a block RAM with a 2-cycle read,
+ * and the load-store-load chain needs II=3 */
 extern "C" int lp_fb_memory(int n, unsigned c, unsigned d)
 {
    unsigned short buf[8] = {0};
@@ -65,4 +65,30 @@ extern "C" int lp_fb_forward(int n)
       p = q;
    }
    return s + buf[5];
+}
+
+/* output: two stores to slots known only at run time; when c == 1 the late store of iteration i and the early store
+ * of iteration i+1 write the same slot, so the virtual PHI that orders the stores, and the early store with it, start
+ * later in their own iteration */
+extern "C" int lp_fb_output(int n, unsigned c)
+{
+   unsigned short buf[8] = {0};
+   unsigned p = 0;
+   for(int i = 0; i < n; ++i)
+   {
+#if defined(LP_II3)
+#pragma HLS pipeline II=3
+#else
+#pragma HLS pipeline II=2
+#endif
+      buf[p] = (unsigned short)(i + 1);
+      buf[(p + c) & 7] = (unsigned short)(i * i * 7 + (i >> 2) + 3);
+      p = (p + 1) & 7;
+   }
+   int s = 0;
+   for(int k = 0; k < 8; ++k)
+   {
+      s += buf[k] * (k + 1);
+   }
+   return s;
 }
