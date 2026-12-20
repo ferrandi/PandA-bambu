@@ -911,8 +911,8 @@ bool parametric_list_based::compute_minmaxII(
                   carried = " (" + op_info.vertex_name + ", " + op_info.GetOperation() + ")";
                }
             }
-            bound = "a recurrence: a value carried from one iteration to the next" + carried + " takes recMII=" +
-                    STR(recMII) +
+            bound = "a recurrence: a value carried from one iteration to the next" + carried +
+                    " takes recMII=" + STR(recMII) +
                     " cycles to compute; shorten that computation, or split it (several partial accumulators, "
                     "for example)";
          }
@@ -927,12 +927,12 @@ bool parametric_list_based::compute_minmaxII(
          }
          INDENT_OUT_MEX(OUTPUT_LEVEL_VERY_PEDANTIC, output_level,
                         "---    Loop (BB" + STR(bb_index) + ") not pipelined: " +
-                            (maxII <= 1 ? std::string("one iteration already takes a single cycle, so a pipeline "
-                                                      "cannot start iterations more often") :
-                                          "its minimum initiation interval minII=" + STR(minII) +
-                                              " is not below maxII=" + STR(maxII) +
-                                              ", the cycles of one iteration scheduled alone. minII comes from " +
-                                              bound));
+                            (maxII <= 1 ?
+                                 std::string("one iteration already takes a single cycle, so a pipeline "
+                                             "cannot start iterations more often") :
+                                 "its minimum initiation interval minII=" + STR(minII) +
+                                     " is not below maxII=" + STR(maxII) +
+                                     ", the cycles of one iteration scheduled alone. minII comes from " + bound));
       }
       return false;
    }
@@ -1576,8 +1576,9 @@ bool parametric_list_based::exec(
                const auto current_vertex_II = HLS->allocation_information->get_initiation_time(fu_type, current_vertex);
                auto local_unbounded = unbounded;
                auto local_unbounded_RW = unbounded_RW;
-               const bool capture_protected_result = LPBB_predicate &&
-                  HLS->allocation_information->is_capture_protected_result(flow_graph, current_vertex, fu_type);
+               const bool capture_protected_result =
+                   LPBB_predicate &&
+                   HLS->allocation_information->is_capture_protected_result(flow_graph, current_vertex, fu_type);
                if(LPBB_predicate && n_cycles > 1 && !capture_protected_result)
                {
                   for(auto it_current_cycle = current_cycle; it_current_cycle < current_cycle + n_cycles;
