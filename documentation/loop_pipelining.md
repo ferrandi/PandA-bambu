@@ -84,6 +84,7 @@ file and line of the pragma.
 | `… not possible: the nested loop (BBy) has the same request. Either the compiler turned the loop into a loop nest …; or the same pragma is in a nested loop that could not be fully unrolled …` | a loop nested in the pipelined loop carries the same request. Either the source loop has no nested loop, but an iteration can end on more than one path (for example a counter updated in both branches of an `if`), so the compiler split the loop into a nest and the request went to both loops; or the same pragma is also in a nested loop whose trip count is not a compile-time constant. The IR cannot tell the two apart | for a split loop, update the counters so that every iteration ends on the same path, for example with `?:` instead of `if`/`else`; otherwise as in the row above |
 | `… not possible: the loop is irreducible` | the loop has more than one entry (e.g. a `goto` into its body) | restructure it as a loop with a single entry |
 | `… not possible: the loop body has N basic blocks` | the body keeps control flow Bambu cannot if-convert (e.g. `break`, conditional calls to non-inlined functions) | simplify the body or let the callee be inlined |
+| `Loop pipelining with II=N requested by the user for loop (BBx) not possible: the II must be a multiple of M because the loop calls f (pipelined with II=M), not N` | the loop body calls a function pipelined with II=M, and N is not a multiple of M (see Calls of pipelined functions) | use a multiple of M |
 | `Loop pipelining with II=N requested by the user for loop (BBx) not possible: minII=M` | N is below the minimum II imposed by resources, multi-cycle operations or loop-carried dependencies | use `II>=M` |
 | `Loop pipelining with II=N requested by the user for loop (BBx) is not faster than the non-pipelined schedule (maxII=M)` | N is not shorter than the non-pipelined iteration: the hardware would be no faster than without the pragma | use `II<M` or the bare pragma |
 | `Loop pipelining with II=N requested by the user for loop (BBx) not possible` | no schedule with exactly II=N was found | try a larger II or the bare pragma |
@@ -97,6 +98,23 @@ The pragma is ignored with a warning when a tool option excludes that loop:
 When pipelining cannot beat the non-pipelined schedule (`minII >= maxII`), the
 loop keeps that schedule and a warning says the pragma is useless:
 `Useless loop pipelining requested by the user for loop (BBx): minII=X >= maxII=Y, the loop is not pipelined`.
+
+## Calls of pipelined functions
+
+A function pipelined with II=M (`#pragma HLS pipeline II=M` at function scope)
+takes a new call every M cycles: its controller runs the stages in a cycle of M
+states and accepts a start only in the first one. Two of its calls that run at
+the same time must therefore start a multiple of M cycles apart:
+
+- a loop that calls it is pipelined only with an II that is a multiple of M
+  (of the least common multiple, when it calls several pipelined functions).
+  Without a pragma, or with the bare pragma, the other II values are skipped;
+  an explicit `II=N` that is not a multiple is an error;
+- outside pipelined loops, a call is delayed to the next cycle in phase with the
+  calls of the same function that are still running.
+
+The operands of a call are held for the M cycles in which the function reads
+them, so a call may start in any cycle of a stage of the loop.
 
 ## Checking the result
 
@@ -263,6 +281,17 @@ The design decisions of the front-end stage:
   rejected there, when the loop already has `bambu.pipeline` metadata; on an
   unbraced body it follows the injected `else` and is recognised by its
   location.
+- **Calls of pipelined functions.** The caller holds the operands of every
+  bounded unit with an initiation time above 1 (`INPUT_HOLD` cells, bound in
+  `mux_connection_binding`), so the loop branch may close a stage while such a
+  unit is still in its initiation window (`check_if_is_live_in_next_cycle`).
+  For a function pipelined by bambu (a unit of the work library with an
+  initiation time M above 1) `parametric_list_based` also keeps the phase: in a
+  pipelined loop it tries only multiples of M and gives every call of the
+  function the same start cycle modulo M; elsewhere it forbids a start at a
+  cycle that is not a multiple of M after a call of the same function that is
+  still running. The latency of such a function is a multiple of M, so it is back
+  in its first state when the call ends.
 - **Scope flags before clang 6.** Clang 4 and 5 have no `CompoundStmtScope`,
   and the scope of an unbraced C99 loop body has the same flags as a block,
   hence the clang 4/5 limitation above.
@@ -280,3 +309,4 @@ groups one aspect, and each case is selected with `-DLP_<variant>`:
 | `loop_pipeline_position.cpp` | function vs loop pragma, rejected positions | `tb_loop_pipeline_sum.cpp` |
 | `loop_pipeline_binding.cpp` | innermost loop, two loops, outer loop with nested loops unrolled or not, the same request on an outer and a nested loop, perfect nest merged into one loop, loop split into a nest by the compiler, duplicate pragmas | `tb_loop_pipeline_binding.cpp` |
 | `loop_pipeline_scheduling.cpp` | scheduler errors, the useless-request and LP-BB-list warnings | `tb_loop_pipeline_sum.cpp`, inline values for `lp_short` |
+| `loop_pipeline_pipelined_callee.cpp` | calls of a function pipelined with II=3: loop II chosen by bambu, II=6, two calls per iteration, straight-line calls, II=4 rejected | `tb_loop_pipeline_callee.cpp` |

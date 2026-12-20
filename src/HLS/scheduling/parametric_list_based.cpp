@@ -59,11 +59,13 @@
 #include "schedule.hpp"
 #include "string_manipulation.hpp"
 #include "structural_objects.hpp"
+#include "technology_manager.hpp"
 #include "technology_node.hpp"
 #include "utility.hpp"
 #include "xml_document.hpp"
 
 #include <algorithm>
+#include <numeric>
 #include <utility>
 
 PrioritySorter::PrioritySorter(refcount<priority_data<int>> _priority, const OpGraph& _op_graph)
@@ -251,11 +253,14 @@ class edge_integer_order_by_map
    }
 };
 
+/// In a pipelined loop, a pipelined operation is live only while it is in its initiation window, and not even then
+/// when it is bounded with an initiation time above 1: mux_connection_binding gives that unit an INPUT_HOLD on every
+/// input, which keeps the operands of the operation for the whole window, so the stage may end during the window.
 static bool
 check_if_is_live_in_next_cycle(const std::set<OpGraph::vertex_descriptor, cs_ordering_functor>& live_vertices,
                                const unsigned int current_cycle, const vertex2float<>& starting_time,
                                const OpVertexMap<double>& ending_time, double clock_cycle, bool LPBB_predicate,
-                               hlsRef HLS)
+                               const OpGraph& flow_graph, hlsRef HLS)
 {
    auto live_vertex_it = live_vertices.begin();
    while(live_vertex_it != live_vertices.end())
@@ -263,10 +268,13 @@ check_if_is_live_in_next_cycle(const std::set<OpGraph::vertex_descriptor, cs_ord
       bool considerVertex = true;
       if(LPBB_predicate)
       {
-         const auto II =
-             HLS->allocation_information->get_initiation_time(HLS->Rfu->get_assign(*live_vertex_it), *live_vertex_it);
-         if(II == 0u || (current_cycle + 1) <
-                            (II + static_cast<unsigned int>(floor(starting_time.at(*live_vertex_it) / clock_cycle))))
+         const auto fu_type = HLS->Rfu->get_assign(*live_vertex_it);
+         const auto II = HLS->allocation_information->get_initiation_time(fu_type, *live_vertex_it);
+         const auto inputs_held =
+             II > 1u && HLS->allocation_information->is_operation_bounded(flow_graph, *live_vertex_it, fu_type);
+         if(II == 0u || (!inputs_held &&
+                         (current_cycle + 1) <
+                             (II + static_cast<unsigned int>(floor(starting_time.at(*live_vertex_it) / clock_cycle)))))
          {
             considerVertex = true;
          }
@@ -899,8 +907,8 @@ bool parametric_list_based::compute_minmaxII(
                   carried = " (" + op_info.vertex_name + ", " + op_info.GetOperation() + ")";
                }
             }
-            bound = "a recurrence: a value carried from one iteration to the next" + carried + " takes recMII=" +
-                    STR(recMII) +
+            bound = "a recurrence: a value carried from one iteration to the next" + carried +
+                    " takes recMII=" + STR(recMII) +
                     " cycles to compute; shorten that computation, or split it (several partial accumulators, "
                     "for example)";
          }
@@ -915,12 +923,12 @@ bool parametric_list_based::compute_minmaxII(
          }
          INDENT_OUT_MEX(OUTPUT_LEVEL_VERY_PEDANTIC, output_level,
                         "---    Loop (BB" + STR(bb_index) + ") not pipelined: " +
-                            (maxII <= 1 ? std::string("one iteration already takes a single cycle, so a pipeline "
-                                                      "cannot start iterations more often") :
-                                          "its minimum initiation interval minII=" + STR(minII) +
-                                              " is not below maxII=" + STR(maxII) +
-                                              ", the cycles of one iteration scheduled alone. minII comes from " +
-                                              bound));
+                            (maxII <= 1 ?
+                                 std::string("one iteration already takes a single cycle, so a pipeline "
+                                             "cannot start iterations more often") :
+                                 "its minimum initiation interval minII=" + STR(minII) +
+                                     " is not below maxII=" + STR(maxII) +
+                                     ", the cycles of one iteration scheduled alone. minII comes from " + bound));
       }
       return false;
    }
@@ -1090,6 +1098,8 @@ bool parametric_list_based::exec(
        n_resources, std::set<OpGraph::vertex_descriptor, PrioritySorter>(PrioritySorter(Priority, flow_graph)));
    unsigned int cstep_vuses_others = 0;
    bool cstep_has_RET_conflict = false;
+   /// phase (start cycle modulo its II) of the calls of each pipelined function scheduled in a pipelined loop
+   CustomMap<unsigned int, unsigned int> start_phase;
 
    for(const auto rv : ready_vertices)
    {
@@ -1134,6 +1144,7 @@ bool parametric_list_based::exec(
       CustomMap<unsigned int, OpVertexSet> black_list;
 
       /// Adding information about operation still live
+      std::set<unsigned int> out_of_phase_units;
       auto live_vertex_it = live_vertices.begin();
       PRINT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level, "         Considering live vertices...");
       while(live_vertex_it != live_vertices.end())
@@ -1224,13 +1235,23 @@ bool parametric_list_based::exec(
                   return false;
                }
             }
+            /// A pipelined function runs its stages in a cycle of II states and takes a new start only in the first
+            /// one: while this call is running, no other call of the same function may start at a cycle that is not a
+            /// multiple of II after it. Its latency is a multiple of II, so it is idle, back in its first state, once
+            /// the call has ended. Only the start is forbidden: the unit is not busy (see PipelinedFunctionII).
+            const auto live_start_cycle =
+                static_cast<unsigned int>(floor(starting_time[*live_vertex_it] / clock_cycle));
+            if(PipelinedFunctionII(*live_vertex_it, fu_name) > 1u && current_cycle >= II + live_start_cycle &&
+               (current_cycle - live_start_cycle) % II != 0)
+            {
+               out_of_phase_units.insert(fu_name);
+            }
             PRINT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
                           "            Vertex " + live_info.vertex_name + " lives until " +
                               STR(ending_time.find(*live_vertex_it)->second));
             ++live_vertex_it;
          }
       }
-
       for(unsigned int fu_type = 0; fu_type < n_resources; ++fu_type)
       {
          if(priority_queues[fu_type].size())
@@ -1318,6 +1339,21 @@ bool parametric_list_based::exec(
                   schedulable = false;
                   INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
                                  "---too early for " + current_info.vertex_name + " " + STR(current_cycle));
+               }
+               if(const auto phase_II = PipelinedFunctionII(current_vertex, fu_type); schedulable && phase_II > 1u)
+               {
+                  /// In a pipelined loop the II is a multiple of phase_II, so the starts of the next iterations keep
+                  /// the phase of the starts of this one: all the calls of the function must have the same phase.
+                  const auto phase_it = start_phase.find(fu_type);
+                  if(LPBB_predicate ? (phase_it != start_phase.end() && current_cycle % phase_II != phase_it->second) :
+                                      out_of_phase_units.count(fu_type) != 0)
+                  {
+                     schedulable = false;
+                     INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
+                                    "---" + current_info.vertex_name + " out of phase with the running calls of " +
+                                        HLS->allocation_information->get_fu_name(fu_type).first + " at cycle " +
+                                        STR(current_cycle));
+                  }
                }
 
                if(LPBB_predicate)
@@ -1411,9 +1447,9 @@ bool parametric_list_based::exec(
                    HLS->allocation_information->is_operation_bounded(flow_graph, current_vertex, fu_type);
 
                bool is_live = check_if_is_live_in_next_cycle(live_vertices, current_cycle, starting_time, ending_time,
-                                                             clock_cycle, LPBB_predicate, HLS);
+                                                             clock_cycle, LPBB_predicate, flow_graph, HLS);
                bool is_live_chaining = check_if_is_live_in_next_cycle(live_vertices, current_cycle, starting_time,
-                                                                      ending_time, clock_cycle, false, HLS);
+                                                                      ending_time, clock_cycle, false, flow_graph, HLS);
                /// put these type of operations as last operation scheduled for the basic block
                if((curr_vertex_type & (TYPE_RET | TYPE_GOTO)) &&
                   (unbounded_chaining || unbounded_RW_chaining || is_live_chaining))
@@ -1560,8 +1596,9 @@ bool parametric_list_based::exec(
                const auto current_vertex_II = HLS->allocation_information->get_initiation_time(fu_type, current_vertex);
                auto local_unbounded = unbounded;
                auto local_unbounded_RW = unbounded_RW;
-               const bool capture_protected_result = LPBB_predicate &&
-                  HLS->allocation_information->is_capture_protected_result(flow_graph, current_vertex, fu_type);
+               const bool capture_protected_result =
+                   LPBB_predicate &&
+                   HLS->allocation_information->is_capture_protected_result(flow_graph, current_vertex, fu_type);
                if(LPBB_predicate && n_cycles > 1 && !capture_protected_result)
                {
                   for(auto it_current_cycle = current_cycle; it_current_cycle < current_cycle + n_cycles;
@@ -1900,6 +1937,10 @@ bool parametric_list_based::exec(
                INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
                               "---" + current_info.vertex_name + " scheduled at " + STR(current_cycle_starting_time));
                schedule.set_execution(current_vertex, current_cycle);
+               if(const auto phase_II = PipelinedFunctionII(current_vertex, fu_type); phase_II > 1u)
+               {
+                  start_phase.emplace(fu_type, current_cycle % phase_II);
+               }
                starting_time[current_vertex] = current_starting_time;
                if(!is_current_vertex_bounded &&
                   (current_ending_time + setup_hold_time + phi_extra_time + scheduling_mux_margins >
@@ -2538,6 +2579,17 @@ void parametric_list_based::compute_exec_stage_time(const unsigned int fu_type, 
    INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level, "<--Execution time is " + STR(op_execution_time));
 }
 
+unsigned int parametric_list_based::PipelinedFunctionII(OpGraph::vertex_descriptor op, unsigned int fu_type) const
+{
+   if(!HLS->allocation_information->is_operation_bounded(flow_graph, op, fu_type) ||
+      HLS->allocation_information->get_fu_name(fu_type).second != WORK_LIBRARY)
+   {
+      return 0;
+   }
+   const auto II = HLS->allocation_information->get_initiation_time(fu_type, op);
+   return II > 1u ? II : 0u;
+}
+
 bool parametric_list_based::BB_update_resources_use(unsigned int& used_resources, const unsigned int fu_type) const
 {
    if(used_resources == HLS->allocation_information->get_number_fu(fu_type))
@@ -2805,6 +2857,11 @@ DesignFlowStep_Status parametric_list_based::InternalExec()
       }
       /// some simple checks to avoid waste of time
       unsigned minIIBC = 1;
+      /// The II of the loop must be a multiple of the II of each pipelined function called in the loop body. The
+      /// controller of such a function runs its stages in a cycle of II states and takes a new start only in the first
+      /// one: a start II_loop cycles after the previous one, while that one is still running, would be out of phase.
+      unsigned IIMultiple = 1;
+      std::string IIMultipleReason;
       if(isLPBB)
       {
          for(auto op : operations)
@@ -2813,6 +2870,14 @@ DesignFlowStep_Status parametric_list_based::InternalExec()
             if(HLS->allocation_information->is_operation_bounded(op_graph, op, fu_type))
             {
                const auto II = HLS->allocation_information->get_initiation_time(fu_type, op);
+               if(II > 1 && HLS->allocation_information->get_fu_name(fu_type).second == WORK_LIBRARY &&
+                  IIMultiple % II != 0)
+               {
+                  IIMultiple = std::lcm(IIMultiple, II);
+                  IIMultipleReason += std::string(IIMultipleReason.empty() ? "" : ", ") +
+                                      HLS->allocation_information->get_fu_name(fu_type).first +
+                                      " (pipelined with II=" + STR(II) + ")";
+               }
                auto latency = II == 0 ? HLS->allocation_information->get_cycles(fu_type, op, op_graph) : II;
                minIIBC = std::max(minIIBC, latency);
                if(latency > 1)
@@ -2840,6 +2905,15 @@ DesignFlowStep_Status parametric_list_based::InternalExec()
          {
             THROW_WARNING("Useless loop pipelining requested by the user for loop (BB" + STR(BBI.block->number) +
                           "): minII=" + STR(minII) + " >= maxII=" + STR(maxII) + ", the loop is not pipelined");
+         }
+         const auto IIMultipleError = [&](unsigned II) {
+            return " the II must be a multiple of " + STR(IIMultiple) + " because the loop calls " + IIMultipleReason +
+                   ", not " + STR(II);
+         };
+         if(FB->is_function_pipelined() && FB->get_initiation_time() % IIMultiple != 0)
+         {
+            THROW_ERROR("Function pipelining not possible with II=" + STR(FB->get_initiation_time()) + ":" +
+                        IIMultipleError(FB->get_initiation_time()));
          }
          if(FB->is_function_pipelined())
          {
@@ -2894,6 +2968,11 @@ DesignFlowStep_Status parametric_list_based::InternalExec()
             };
             if(LPMode == bloc::PipelineMode::Fixed)
             {
+               if(userII % IIMultiple != 0)
+               {
+                  THROW_ERROR("Loop pipelining with II=" + STR(userII) + " requested by the user for loop (BB" +
+                              STR(BBI.block->number) + ") not possible:" + IIMultipleError(userII));
+               }
                if(userII < minII)
                {
                   THROW_ERROR("Loop pipelining with II=" + STR(userII) + " requested by the user for loop (BB" +
@@ -2918,6 +2997,13 @@ DesignFlowStep_Status parametric_list_based::InternalExec()
             {
                for(unsigned II = minII; II < maxII && !doLP; ++II)
                {
+                  if(II % IIMultiple != 0)
+                  {
+                     INDENT_OUT_MEX(OUTPUT_LEVEL_VERY_PEDANTIC, output_level,
+                                    "---  II=" + STR(II) + " skipped for loop (BB" + STR(BBI.block->number) +
+                                        "):" + IIMultipleError(II));
+                     continue;
+                  }
                   doLP = try_II(II);
                }
             }
@@ -2929,7 +3015,12 @@ DesignFlowStep_Status parametric_list_based::InternalExec()
                }
                if(LPMode == bloc::PipelineMode::Auto)
                {
-                  THROW_ERROR("Loop pipelining not possible for loop (BB" + STR(BBI.block->number) + ")");
+                  THROW_ERROR("Loop pipelining not possible for loop (BB" + STR(BBI.block->number) + ")" +
+                              (IIMultiple > 1 ? ": only multiples of " + STR(IIMultiple) +
+                                                    " were tried, because the "
+                                                    "loop calls " +
+                                                    IIMultipleReason :
+                                                std::string()));
                }
                INDENT_OUT_MEX(OUTPUT_LEVEL_MINIMUM, output_level,
                               "---  Loop pipelining not possible for loop (BB" + STR(BBI.block->number) + ")");

@@ -178,6 +178,13 @@ class parametric_list_based : public SchedulingStep
    bool BB_update_resources_use(unsigned int& used_resources, const unsigned int fu_type) const;
 
    /**
+    * The initiation interval of op when it is a call to a function pipelined by bambu with an initiation interval
+    * above 1, 0 otherwise. The controller of such a function runs its stages in a cycle of II states and takes a new
+    * start only in the first one, so its calls must start at a multiple of II cycles from the calls still running.
+    */
+   unsigned int PipelinedFunctionII(OpGraph::vertex_descriptor op, unsigned int fu_type) const;
+
+   /**
     * Adds the vertex v to the priority queues
     * @param priority_queue stores ready operations ordered by priority
     * @param ready_resources is the set of resources which have at least one ready operation
