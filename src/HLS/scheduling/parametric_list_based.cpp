@@ -834,14 +834,15 @@ bool parametric_list_based::compute_minmaxII(
                             "unexpected condition " + op_info.vertex_name + "-" + tgt_info.vertex_name);
                const auto position = phi_curr - phi_to_position.at(tgt);
                const auto previous = toBeScheduled.at(position);
-               /// several feedback edges can enter one PHI, e.g. the store and the loads of a virtual PHI; the slot
-               /// keeps the last one, and a store it displaces stays as a pair of its own, so that the load of
-               /// iteration i+1 is still checked against the store of iteration i. A displaced load or store that
-               /// only reads the PHI's value is already ordered inside its iteration before the writes that
-               /// iteration i+1 repeats II cycles later. The other sources that write through this PHI, calls and
-               /// channel accesses, are not kept: keeping them all costs II on stream code (a conv1d stream loop of
-               /// bambu2hls4ml loses II=1), and telling a call that writes the memory the loop reads from a channel
-               /// access is left to a finer check
+               /// several feedback edges can enter one PHI, e.g. the stores, calls and loads that access the memory
+               /// of a virtual PHI; the slot keeps the last one, and a store it displaces stays as a pair of its own.
+               /// The other sources need no pair here: the data dependence analysis also adds a feedback edge from
+               /// a memory access of iteration i to each access of iteration i+1 that depends on it, e.g. from a
+               /// call that writes an array to the load that reads it, and that edge is a pair of its own (below),
+               /// checked by postponing the access of iteration i+1. A virtual PHI only merges the versions of the
+               /// memory, so it would also order accesses that do not conflict: checking every call against it
+               /// makes a conv1d stream loop of bambu2hls4ml lose II=1, for a call that writes the output stream
+               /// and the read of the input stream in the next iteration, which no edge connects
                if(previous.first != OpGraph::null_vertex() && previous.first != operation &&
                   (flow_graph.CGetNodeInfo(previous.first).node_type & TYPE_STORE))
                {

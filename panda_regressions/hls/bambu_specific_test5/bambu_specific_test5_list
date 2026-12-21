@@ -67,3 +67,5 @@ BENCHMARK_ENV=MANTIS_EXPECT_LOOP_II=3 loop_pipeline_feedback.cpp --generate-tb=B
 BENCHMARK_ENV=MANTIS_EXPECT_LOOP_II=2 loop_pipeline_feedback.cpp --generate-tb=BENCHMARKS_ROOT/tb_loop_pipeline_feedback.cpp --top-fname=lp_fb_early --benchmark-name=loop_pipeline_feedback_early_ii2
 BENCHMARK_ENV=MANTIS_EXPECT_LOOP_II=4 loop_pipeline_feedback.cpp --generate-tb=BENCHMARKS_ROOT/tb_loop_pipeline_feedback.cpp --top-fname=lp_fb_offset --benchmark-name=loop_pipeline_feedback_offset_ii4
 BENCHMARK_ENV=MANTIS_EXPECT_LOOP_II=5 loop_pipeline_feedback.cpp --generate-tb=BENCHMARKS_ROOT/tb_loop_pipeline_feedback.cpp --top-fname=lp_fb_offset --extra-cc-options=-DLP_II5 --benchmark-name=loop_pipeline_feedback_offset_ii5
+BENCHMARK_ENV=MANTIS_EXPECT_LOOP_II=6 loop_pipeline_feedback.cpp --generate-tb=BENCHMARKS_ROOT/tb_loop_pipeline_feedback.cpp --top-fname=lp_fb_call --benchmark-name=loop_pipeline_feedback_call_ii6
+BENCHMARK_ENV=MANTIS_EXPECT_LOOP_II=7 loop_pipeline_feedback.cpp --generate-tb=BENCHMARKS_ROOT/tb_loop_pipeline_feedback.cpp --top-fname=lp_fb_call --extra-cc-options=-DLP_CALL_READ --benchmark-name=loop_pipeline_feedback_call_read_ii7

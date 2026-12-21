@@ -189,9 +189,16 @@ alone plus `II` (the modulo reservation can delay an operation beyond that
 latency), so the attempts end; when the bound is reached the II is given up as
 before. While an operation waits for its start it does not count as one that
 cannot be scheduled.
-A PHI may have several producers, for example the store and the loads that
-order a virtual PHI: besides the last one, every store among them is checked,
-so that the load of iteration i+1 still follows the store of iteration i.
+A PHI may have several producers, for example the stores, calls and loads that
+access the memory of a virtual PHI: besides the last one, every store among
+them is checked against the PHI. The others need no check against it: the
+data dependence analysis also links a memory access of iteration i directly to
+each access of iteration i+1 that depends on it, for example a call that writes
+an array to the load of iteration i+1 that reads it, and that link is checked
+like any other user that is not a PHI. A virtual PHI merges every version of
+the memory, so checking each call against it would also order accesses that do
+not conflict, such as a call that writes an output stream and the read of an
+input stream in the next iteration.
 
 The FSM picks the pipeline copy of a PHI's value from the step where its
 producer ends, counted from the first step of the loop body. With the PHI at
@@ -316,4 +323,4 @@ groups one aspect, and each case is selected with `-DLP_<variant>`:
 | `loop_pipeline_position.cpp` | function vs loop pragma, rejected positions | `tb_loop_pipeline_sum.cpp` |
 | `loop_pipeline_binding.cpp` | innermost loop, two loops, outer loop with nested loops unrolled or not, the same request on an outer and a nested loop, perfect nest merged into one loop, loop split into a nest by the compiler, duplicate pragmas | `tb_loop_pipeline_binding.cpp` |
 | `loop_pipeline_scheduling.cpp` | scheduler errors, the useless-request and LP-BB-list warnings | `tb_loop_pipeline_sum.cpp`, inline values for `lp_short` |
-| `loop_pipeline_feedback.cpp` | a value ready too late for the next iteration, carried in a register, in memory with aliasing known only at run time (the load, a user that is not a PHI, is postponed), in memory forwarded to a register, and written by two stores whose slots are known only at run time (the virtual PHI is postponed), at II=2 and II=3; and, at II=2, produced from loads at addresses of the induction variable, so that once the PHI moves the value is ready before the stage of the PHI and its producer is postponed too; and, at II=4 and II=5, read by a PHI that starts off a stage boundary, with its producer ending in the next stage | `tb_loop_pipeline_feedback.cpp` |
+| `loop_pipeline_feedback.cpp` | a value ready too late for the next iteration, carried in a register, in memory with aliasing known only at run time (the load, a user that is not a PHI, is postponed), in memory forwarded to a register, and written by two stores whose slots are known only at run time (the virtual PHI is postponed), at II=2 and II=3; and, at II=2, produced from loads at addresses of the induction variable, so that once the PHI moves the value is ready before the stage of the PHI and its producer is postponed too; and, at II=4 and II=5, read by a PHI that starts off a stage boundary, with its producer ending in the next stage; and written by a call that ends late in its iteration and read in the next one by a load (II=6) or by another call (II=7), ordered only by the link between the two accesses | `tb_loop_pipeline_feedback.cpp` |

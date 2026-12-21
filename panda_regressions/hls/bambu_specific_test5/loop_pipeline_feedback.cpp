@@ -136,3 +136,48 @@ extern "C" int lp_fb_offset(int n, int m)
    }
    return s + x;
 }
+
+static void __attribute__((noinline)) lp_fb_put(int* a, int k, int v)
+{
+   a[k] = v;
+}
+
+static int __attribute__((noinline)) lp_fb_get(const int* a, int k)
+{
+   return a[k];
+}
+
+static inline __attribute__((always_inline)) int lp_fb_mix(int t, int i)
+{
+   t = t * t + i;
+   t = t * (t + 3) + 1;
+   t = t * (t ^ 5) + i;
+   t = t * (t + 7) + 2;
+   return t;
+}
+
+/* call: a call writes the slot of buf that the next iteration reads, with a load or, with LP_CALL_READ, through
+ * another call. The value written takes four products, so the call ends late in its iteration while the read starts
+ * early: the read of iteration i+1 is postponed after the call of iteration i. Only the feedback edge from the call to
+ * the read carries this order; the call is not the source the virtual PHI of buf keeps. II=6, II=7 with LP_CALL_READ */
+extern "C" int lp_fb_call(int n, int c)
+{
+   int buf[16];
+   for(int k = 0; k < 16; ++k)
+   {
+      buf[k] = k * c;
+   }
+   int s = 0;
+   for(int i = 0; i < n; ++i)
+   {
+#pragma HLS pipeline
+#if defined(LP_CALL_READ)
+      int v = lp_fb_get(buf, (i + 15) & 15);
+#else
+      int v = buf[(i + 15) & 15];
+#endif
+      lp_fb_put(buf, i & 15, v + lp_fb_mix(i * 13 + c, i));
+      s += lp_fb_mix(v, i);
+   }
+   return s;
+}

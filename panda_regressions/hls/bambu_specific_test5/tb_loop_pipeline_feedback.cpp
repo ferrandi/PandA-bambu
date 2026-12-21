@@ -1,11 +1,21 @@
 #include <iostream>
 
+static int mix(int t, int i)
+{
+   t = t * t + i;
+   t = t * (t + 3) + 1;
+   t = t * (t ^ 5) + i;
+   t = t * (t + 7) + 2;
+   return t;
+}
+
 extern "C" int lp_fb_register(int a, int n);
 extern "C" int lp_fb_memory(int n, unsigned c, unsigned d);
 extern "C" int lp_fb_forward(int n);
 extern "C" int lp_fb_output(int n, unsigned c);
 extern "C" int lp_fb_early(int n, int c);
 extern "C" int lp_fb_offset(int n, int m);
+extern "C" int lp_fb_call(int n, int c);
 
 static int check(const char* name, int got, int expected)
 {
@@ -113,6 +123,23 @@ int main()
          x = buf[buf[i & 15]] + i;
       }
       errors += check("lp_fb_offset", lp_fb_offset(n, m), s + x);
+   }
+   for(int c : {3, 5})
+   {
+      const int n = 40;
+      int buf[16];
+      for(int k = 0; k < 16; ++k)
+      {
+         buf[k] = k * c;
+      }
+      int s = 0;
+      for(int i = 0; i < n; ++i)
+      {
+         const int v = buf[(i + 15) & 15];
+         buf[i & 15] = v + mix(i * 13 + c, i);
+         s += mix(v, i);
+      }
+      errors += check("lp_fb_call", lp_fb_call(n, c), s);
    }
    return errors;
 }
