@@ -112,3 +112,27 @@ extern "C" int lp_fb_early(int n, int c)
    }
    return s + x;
 }
+
+/* offset: x reaches an add that waits for a product only through cheap logic, so its PHI starts with that add, off a
+ * stage boundary (step 3 at II=4 and II=5); the next x, two chained reads of buf, ends in the next stage, where the
+ * FSM takes the copy of the previous iteration */
+extern "C" int lp_fb_offset(int n, int m)
+{
+   int buf[16];
+   for(int k = 0; k < 16; ++k)
+   {
+      buf[k] = (k * m) & 15;
+   }
+   int x = 1, s = 0;
+   for(int i = 0; i < n; ++i)
+   {
+#if defined(LP_II5)
+#pragma HLS pipeline II=5
+#else
+#pragma HLS pipeline II=4
+#endif
+      s += (i * m) + (x | 1);
+      x = buf[buf[i & 15]] + i;
+   }
+   return s + x;
+}
