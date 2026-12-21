@@ -90,8 +90,28 @@ extern "C" int lp_sum(const int in[N], int a, int n)
       acc += fp_kernel(in + j, a, n - j) + slow(a + (j >> 2));
    }
    return acc;
+#elif defined(LP_CALLEE_WAIT_ARG)
+   /* the result of slow is an argument of the call: the waits freeze the calls of the previous iterations in the
+    * middle of a stage, at II=3 at step 2 */
+   int acc = 0;
+   for(int j = 0; j < N; j += CHUNK)
+   {
+#pragma HLS pipeline II=3
+      acc += fp_kernel(in + j, slow(a + (j >> 2)) + a, n - j);
+   }
+   return acc;
+#elif defined(LP_CALLEE_WAIT_AFTER)
+   /* slow waits for the result of the call: at II=14 the call has ended when the loop waits, so fp_kernel is not
+    * stalled */
+   int acc = 0;
+   for(int j = 0; j < N; j += CHUNK)
+   {
+#pragma HLS pipeline II=14
+      acc += slow(fp_kernel(in + j, a, n - j) + 1) * (a + j);
+   }
+   return acc;
 #elif defined(LP_CALLEE_WAIT_TWO)
-   /* two calls per iteration: the loop cannot stall fp_kernel, and it can wait for slow: an error */
+   /* two calls per iteration: the loop cannot stall fp_kernel in a pattern, but at II=6 it stalls it in the waits */
    int acc = 0;
    for(int j = 0; j < N; j += 2 * CHUNK)
    {

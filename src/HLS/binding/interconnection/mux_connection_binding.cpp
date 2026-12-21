@@ -1026,6 +1026,20 @@ void mux_connection_binding::create_connections()
       return !HLS->allocation_information->is_operation_bounded(data, op, fu_type) || has_start_port;
    };
 
+   // A caller freezes a function with a stall input only before the steps its scheduler recorded
+   // (FunctionBehavior::GetPipelineStallSteps): a result arrives while the function is frozen only when its operation
+   // starts before such a step and ends at it or after it.
+   const auto frozen_while_running = [&](FSMInfo::state_descriptor state, const auto op) {
+      if(!external_stall)
+      {
+         return false;
+      }
+      const auto& steps = FB->GetPipelineStallSteps();
+      const auto start = HLS->fsm_info->GetStepOp(data, state, op);
+      const auto end = start + HLS->Rsch->get_cstep_end(op).second - HLS->Rsch->get_cstep(op).second;
+      const auto freeze = steps.upper_bound(start);
+      return freeze != steps.end() && *freeze <= end;
+   };
    for(const auto state : HLS->fsm_info->vertices())
    {
       const auto& state_info = HLS->fsm_info->getState(state);
@@ -1037,8 +1051,9 @@ void mux_connection_binding::create_connections()
           std::any_of(state_info.startingOperations.begin(), state_info.startingOperations.end(), is_unbounded_command);
       for(const auto op : state_info.startingOperations)
       {
-         if(!external_stall && !co_starts_unbounded &&
-            pipelined_wait_bbs.find(data.CGetNodeInfo(op).bb_index) == pipelined_wait_bbs.end())
+         const auto waits =
+             co_starts_unbounded || pipelined_wait_bbs.find(data.CGetNodeInfo(op).bb_index) != pipelined_wait_bbs.end();
+         if(!waits && !frozen_while_running(state, op))
          {
             continue;
          }
@@ -1055,8 +1070,12 @@ void mux_connection_binding::create_connections()
          }
          const auto bitsize =
              static_cast<unsigned int>(object_bitsize(IRM, HLS_manager::io_binding_type(var_written, 0)));
-         // At most one result per scheduled cycle can complete after the FSM enters its wait state.
-         const auto capacity = latency + 1U;
+         // At most one result per scheduled cycle can complete after the FSM enters its wait state. A pipelined
+         // function with initiation time II launches the operation once every II steps, and a stall suppresses the
+         // launches.
+         const auto capacity = waits ?
+                                   latency + 1U :
+                                   std::max(1U, (latency + FB->get_initiation_time() - 1U) / FB->get_initiation_time());
          const bool new_adapter = !HLS->Rconn->get_timed_capture(op);
          const auto adapter =
              HLS->Rconn->bind_timed_capture(op, latency, capacity, bitsize, data.CGetNodeInfo(op).vertex_name);
@@ -1086,7 +1105,8 @@ void mux_connection_binding::create_connections()
       for(const auto op : state_info.startingOperations)
       {
          const auto bb_id = data.CGetNodeInfo(op).bb_index;
-         if(!external_stall && !co_starts_unbounded && pipelined_wait_bbs.find(bb_id) == pipelined_wait_bbs.end())
+         if(!co_starts_unbounded && pipelined_wait_bbs.find(bb_id) == pipelined_wait_bbs.end() &&
+            !frozen_while_running(state, op))
          {
             continue;
          }

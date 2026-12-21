@@ -204,6 +204,23 @@ class parametric_list_based : public SchedulingStep
    unsigned int StalledCycles(unsigned int fu_type, unsigned int cycles) const;
 
    /**
+    * The steps of a call of a pipelined function before which the caller may freeze the function, once the basic
+    * block of the call is scheduled. Step 0 is the start of the call; only steps of a call still running count.
+    * @param call is the call
+    * @param fu_type is its unit
+    * @param wait_ops are the operations of unbounded latency of the basic block: the caller waits for them in a wait
+    * state after the step in which they start
+    * @param loop_II is the II of the loop (0 outside loop pipelining)
+    * @param pattern_II is the II of the function when the loop stalls it in a pattern (0 otherwise)
+    * @param pattern_steps gets the steps of the pattern
+    * @param wait_steps gets the steps of the waits
+    */
+   void FreezeSteps(OpGraph::vertex_descriptor call, unsigned int fu_type,
+                    const std::vector<OpGraph::vertex_descriptor>& wait_ops, unsigned int loop_II,
+                    unsigned int pattern_II, std::set<unsigned int>& pattern_steps,
+                    std::set<unsigned int>& wait_steps) const;
+
+   /**
     * @return the function implemented by fu_type, when it is a function synthesized by bambu, 0 otherwise
     */
    unsigned int CalledFunction(unsigned int fu_type) const;

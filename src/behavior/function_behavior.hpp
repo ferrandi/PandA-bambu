@@ -44,6 +44,7 @@
 #include "refcount.hpp"
 #include <deque>
 #include <iosfwd>
+#include <set>
 #include <typeindex>
 
 class BasicBlocksGraphConstructor;
@@ -222,6 +223,9 @@ class FunctionBehavior
 
    /// true when a caller needs to stall the pipelined function, so its controller gets a stall input
    bool pipeline_stall_port;
+
+   /// the steps of a call before which a caller may freeze the pipelined function (step 0 is the start of the call)
+   std::set<unsigned int> pipeline_stall_steps;
 
    /// version of the requests that callers made on the hardware of this function (see pipeline_stall_port)
    unsigned int hls_version;
@@ -653,19 +657,33 @@ class FunctionBehavior
    }
 
    /**
-    * Ask for a stall input on the controller of the pipelined function. The HLS steps of the function are executed
-    * again, and so are those of its callers.
-    * @return true when the request is new
+    * Ask for a stall input on the controller of the pipelined function, and record the steps of a call before which
+    * the caller may freeze it. When something changes, the HLS steps of the function are executed again, and so are
+    * those of its callers.
+    * @param steps are the steps of a call (step 0 is the start of the call) before which the caller may freeze it
+    * @return true when the request adds something
     */
-   bool request_pipeline_stall_port()
+   bool request_pipeline_stall_port(const std::set<unsigned int>& steps)
    {
-      if(pipeline_stall_port)
-      {
-         return false;
-      }
+      auto changed = !pipeline_stall_port;
       pipeline_stall_port = true;
-      ++hls_version;
-      return true;
+      for(const auto step : steps)
+      {
+         changed = pipeline_stall_steps.insert(step).second || changed;
+      }
+      if(changed)
+      {
+         ++hls_version;
+      }
+      return changed;
+   }
+
+   /**
+    * @return the steps of a call before which a caller may freeze the pipelined function
+    */
+   const std::set<unsigned int>& GetPipelineStallSteps() const
+   {
+      return pipeline_stall_steps;
    }
 
    /**

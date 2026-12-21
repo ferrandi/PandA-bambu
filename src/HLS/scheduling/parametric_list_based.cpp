@@ -1957,10 +1957,6 @@ bool parametric_list_based::exec(
                if(const auto phase_II = PipelinedFunctionII(current_vertex, fu_type); phase_II > 1u)
                {
                   start_phase.emplace(fu_type, current_cycle % phase_II);
-                  if(LPBB_predicate && stalled_fu_types.count(fu_type))
-                  {
-                     schedule.AddStalledPipelinedCall(current_vertex, LP_II, phase_II);
-                  }
                }
                starting_time[current_vertex] = current_starting_time;
                if(!is_current_vertex_bounded &&
@@ -2625,6 +2621,44 @@ unsigned int parametric_list_based::StalledCycles(unsigned int fu_type, unsigned
    return ((cycles - 1) / active_cycles) * current_LP_II + (cycles - 1) % active_cycles + 1;
 }
 
+void parametric_list_based::FreezeSteps(OpGraph::vertex_descriptor call, unsigned int fu_type,
+                                        const std::vector<OpGraph::vertex_descriptor>& wait_ops, unsigned int loop_II,
+                                        unsigned int pattern_II, std::set<unsigned int>& pattern_steps,
+                                        std::set<unsigned int>& wait_steps) const
+{
+   const auto start = HLS->Rsch->get_cstep(call).second;
+   /// the function runs the steps 0..latency-1 of a call
+   const auto latency = HLS->allocation_information->get_cycles(fu_type, call, flow_graph);
+   /// out of every loop_II cycles of the caller, the function runs active_cycles of them
+   const auto active_cycles = pattern_II ? (loop_II / pattern_II) * pattern_II : 0U;
+   /// the step of the call reached after offset cycles of the caller
+   const auto step_after = [&](unsigned int offset) {
+      return active_cycles ? (offset / loop_II) * active_cycles + std::min(offset % loop_II, active_cycles) : offset;
+   };
+   for(auto step = active_cycles; active_cycles && step < latency; step += active_cycles)
+   {
+      pattern_steps.insert(step);
+   }
+   for(const auto wait_op : wait_ops)
+   {
+      /// the wait state follows the step in which the operation starts: the caller has run that step
+      const auto resume = HLS->Rsch->get_cstep(wait_op).second + 1U;
+      if(loop_II)
+      {
+         /// the calls of all the iterations in the pipeline are at the same offset modulo loop_II
+         auto offset = (resume + loop_II - start % loop_II) % loop_II;
+         for(offset = offset ? offset : loop_II; step_after(offset) < latency; offset += loop_II)
+         {
+            wait_steps.insert(step_after(offset));
+         }
+      }
+      else if(resume > start && resume - start < latency)
+      {
+         wait_steps.insert(resume - start);
+      }
+   }
+}
+
 unsigned int parametric_list_based::CalledFunction(unsigned int fu_type) const
 {
    const auto fu_name = HLS->allocation_information->get_fu_name(fu_type);
@@ -2983,10 +3017,12 @@ DesignFlowStep_Status parametric_list_based::InternalExec()
       /// IIMultiple is the lcm of the II of the functions that the loop cannot stall.
       unsigned IIMultiple = 1;
       std::string IIMultipleReason;
-      /// an operation of unbounded latency in the loop body, for which the loop can wait
-      std::string wait_reason;
-      /// the units of the functions that the loop can stall, with their II
+      /// the operations of unbounded latency of the basic block, for which it can wait
+      std::vector<OpGraph::vertex_descriptor> wait_ops;
+      /// the units of the functions that the loop can stall in a pattern, with their II
       std::map<unsigned int, unsigned int> stallable_fu_types;
+      /// why the loop cannot stall a function during its waits, for each unit of the functions it calls
+      std::map<unsigned int, std::string> wait_unstallable;
       if(isLPBB)
       {
          std::map<unsigned int, std::pair<unsigned int, unsigned int>> pipelined_calls;
@@ -3012,19 +3048,26 @@ DesignFlowStep_Status parametric_list_based::InternalExec()
                           ") due to multi-cycles operations: " + HLS->allocation_information->get_string_name(fu_type));
                }
             }
-            else if(wait_reason.empty())
+            else
             {
-               wait_reason = HLS->allocation_information->get_fu_name(fu_type).first;
+               wait_ops.push_back(op);
             }
          }
          for(const auto& [fu_type, calls] : pipelined_calls)
          {
             const auto [II, n_calls] = calls;
+            const auto function_reason = FB->is_function_pipelined() ?
+                                             std::string("the caller is a pipelined function") :
+                                             StallUnsupportedReason(CalledFunction(fu_type));
+            if(!function_reason.empty())
+            {
+               wait_unstallable[fu_type] = function_reason;
+            }
             /// with more calls per iteration their starts would need distinct slots in the cycles in which the
-            /// function runs
-            const auto reason = FB->is_function_pipelined() ? std::string("the caller is a pipelined function") :
-                                n_calls > 1                 ? std::string("the loop calls it more than once") :
-                                                              StallUnsupportedReason(CalledFunction(fu_type));
+            /// function runs in a pattern; a stall during the waits freezes all of them
+            const auto reason = !function_reason.empty() ? function_reason :
+                                n_calls > 1              ? std::string("the loop calls it more than once") :
+                                                           std::string();
             if(reason.empty())
             {
                stallable_fu_types[fu_type] = II;
@@ -3036,25 +3079,6 @@ DesignFlowStep_Status parametric_list_based::InternalExec()
                                    HLS->allocation_information->get_fu_name(fu_type).first +
                                    " (pipelined with II=" + STR(II) + ", which the loop cannot stall: " + reason + ")";
             }
-         }
-         /// While the loop waits for an operation of unbounded latency, the calls of a pipelined function still in the
-         /// pipeline go on, while the next call starts later: it would be out of phase. A function that the loop can
-         /// stall is stalled during the waits instead (see try_II).
-         if(IIMultiple > 1 && !wait_reason.empty())
-         {
-            const auto request =
-                LPMode == bloc::PipelineMode::Fixed ?
-                    "Loop pipelining with II=" + STR(userII) + " requested by the user" :
-                    std::string(FB->is_function_pipelined() ? "Function pipelining" : "Loop pipelining");
-            const auto reason = " not possible for loop (BB" + STR(BBI.block->number) + "): the loop calls " +
-                                IIMultipleReason + " and can wait for " + wait_reason +
-                                ", which would put the calls out of phase";
-            if(LPMode != bloc::PipelineMode::None || FB->is_function_pipelined())
-            {
-               THROW_ERROR(request + reason);
-            }
-            THROW_WARNING(request + reason + ": the loop is not pipelined");
-            isLPBB = false;
          }
       }
 
@@ -3110,8 +3134,11 @@ DesignFlowStep_Status parametric_list_based::InternalExec()
             CustomUnorderedMap<OpGraph::vertex_descriptor, unsigned> tabu_table;
             /// schedule with exactly this II, retrying while the tabu table changes; on failure no operation is left
             /// scheduled
+            /// why the last II tried was rejected after its schedule was found
+            std::string wait_conflict;
             const auto try_II = [&](unsigned II) {
                PRINT_DBG_MEX(DEBUG_LEVEL_VERBOSE, debug_level, "  .trying II=" + STR(II));
+               wait_conflict.clear();
                /// the functions whose II does not divide II are stalled
                stalled_fu_types.clear();
                for(const auto& [fu_type, function_II] : stallable_fu_types)
@@ -3140,33 +3167,77 @@ DesignFlowStep_Status parametric_list_based::InternalExec()
                    OUTPUT_LEVEL_MINIMUM, output_level,
                    "---  II=" + STR(II) + " solution found" +
                        (FB->is_function_pipelined() ? "" : (" for loop (BB" + STR(BBI.block->number) + ")")));
-               /// the functions stalled in a pattern, and when the loop can wait all the functions it can stall: they
-               /// are stalled during the waits
-               const auto& to_stall = wait_reason.empty() ? stalled_fu_types : stallable_fu_types;
-               for(const auto& [fu_type, function_II] : to_stall)
+               /// For each call of a pipelined function, the steps before which the loop freezes it: in the pattern,
+               /// and in the waits that fall while the call is running. A call that is never frozen needs no stall; a
+               /// function that the loop cannot stall must never be frozen while it runs.
+               std::map<unsigned int, std::set<unsigned int>> function_steps;
+               std::set<unsigned int> wait_stalled;
+               for(const auto op : operations)
                {
-                  const auto called = CalledFunction(fu_type);
+                  const auto fu_type = HLS->Rfu->get_assign(op);
+                  const auto function_II = PipelinedFunctionII(op, fu_type);
+                  if(function_II <= 1u)
+                  {
+                     continue;
+                  }
+                  const auto pattern_II = stalled_fu_types.count(fu_type) ? function_II : 0U;
+                  std::set<unsigned int> pattern_steps, wait_steps;
+                  FreezeSteps(op, fu_type, wait_ops, II, pattern_II, pattern_steps, wait_steps);
+                  if(pattern_steps.empty() && wait_steps.empty())
+                  {
+                     continue;
+                  }
+                  const auto unstallable = wait_unstallable.find(fu_type);
+                  if(unstallable != wait_unstallable.end())
+                  {
+                     wait_conflict = "the loop can wait while a call of " +
+                                     HLS->allocation_information->get_fu_name(fu_type).first +
+                                     " (pipelined with II=" + STR(function_II) +
+                                     ", which the loop cannot stall: " + unstallable->second +
+                                     ") is running, which would put the calls out of phase";
+                     INDENT_OUT_MEX(OUTPUT_LEVEL_MINIMUM, output_level,
+                                    "---  II=" + STR(II) + " rejected for loop (BB" + STR(BBI.block->number) +
+                                        "): " + wait_conflict);
+                     clean_sched();
+                     stalled_fu_types.clear();
+                     return false;
+                  }
+                  if(!pattern_steps.empty())
+                  {
+                     HLS->Rsch->AddStalledPipelinedCall(op, II, function_II);
+                  }
+                  if(!wait_steps.empty())
+                  {
+                     wait_stalled.insert(fu_type);
+                  }
+                  auto& steps = function_steps[CalledFunction(fu_type)];
+                  steps.insert(pattern_steps.begin(), pattern_steps.end());
+                  steps.insert(wait_steps.begin(), wait_steps.end());
+               }
+               for(const auto& [fu_type, function_II] : stalled_fu_types)
+               {
+                  INDENT_OUT_MEX(OUTPUT_LEVEL_MINIMUM, output_level,
+                                 "---  The loop (BB" + STR(BBI.block->number) + ") stalls " +
+                                     HLS->allocation_information->get_fu_name(fu_type).first +
+                                     " (pipelined with II=" + STR(function_II) + ") for " + STR(II % function_II) +
+                                     " cycles out of every " + STR(II));
+               }
+               for(const auto fu_type : wait_stalled)
+               {
+                  INDENT_OUT_MEX(OUTPUT_LEVEL_MINIMUM, output_level,
+                                 "---  The loop (BB" + STR(BBI.block->number) + ") stalls " +
+                                     HLS->allocation_information->get_fu_name(fu_type).first +
+                                     " while it waits for an operation of unbounded latency");
+               }
+               for(const auto& [called, steps] : function_steps)
+               {
                   THROW_ASSERT(called, "unexpected stalled unit");
-                  if(stalled_fu_types.count(fu_type))
+                  if(HLSMgr->GetFunctionBehavior(called)->request_pipeline_stall_port(steps))
                   {
-                     INDENT_OUT_MEX(OUTPUT_LEVEL_MINIMUM, output_level,
-                                    "---  The loop (BB" + STR(BBI.block->number) + ") stalls " +
-                                        HLS->allocation_information->get_fu_name(fu_type).first +
-                                        " (pipelined with II=" + STR(function_II) + ") for " + STR(II % function_II) +
-                                        " cycles out of every " + STR(II));
-                  }
-                  if(!wait_reason.empty())
-                  {
-                     INDENT_OUT_MEX(OUTPUT_LEVEL_MINIMUM, output_level,
-                                    "---  The loop (BB" + STR(BBI.block->number) + ") stalls " +
-                                        HLS->allocation_information->get_fu_name(fu_type).first +
-                                        " while it waits for " + wait_reason);
-                  }
-                  if(HLSMgr->GetFunctionBehavior(called)->request_pipeline_stall_port())
-                  {
-                     INDENT_OUT_MEX(OUTPUT_LEVEL_MINIMUM, output_level,
-                                    "---  " + HLS->allocation_information->get_fu_name(fu_type).first +
-                                        " is synthesized again with a stall input");
+                     INDENT_OUT_MEX(
+                         OUTPUT_LEVEL_MINIMUM, output_level,
+                         "---  " + HLSMgr->CGetFunctionBehavior(called)->CGetBehavioralHelper()->GetFunctionName() +
+                             " is synthesized again with a stall input");
                      stall_requests.insert(called);
                   }
                }
@@ -3198,7 +3269,8 @@ DesignFlowStep_Status parametric_list_based::InternalExec()
                if(!doLP)
                {
                   THROW_ERROR("Loop pipelining with II=" + STR(userII) + " requested by the user for loop (BB" +
-                              STR(BBI.block->number) + ") not possible");
+                              STR(BBI.block->number) + ") not possible" +
+                              (wait_conflict.empty() ? std::string() : ": " + wait_conflict));
                }
             }
             else
@@ -3228,7 +3300,8 @@ DesignFlowStep_Status parametric_list_based::InternalExec()
                                                     " were tried, because the "
                                                     "loop calls " +
                                                     IIMultipleReason :
-                                                std::string()));
+                                                std::string()) +
+                              (wait_conflict.empty() ? std::string() : "; " + wait_conflict));
                }
                INDENT_OUT_MEX(OUTPUT_LEVEL_MINIMUM, output_level,
                               "---  Loop pipelining not possible for loop (BB" + STR(BBI.block->number) + ")");
@@ -3247,6 +3320,39 @@ DesignFlowStep_Status parametric_list_based::InternalExec()
       else
       {
          exec<false>(operations, ctrl_steps, 0, emptyVector, 0, tabu_table_dummy);
+      }
+
+      if(!HLS->Rsch->IsLoopPipelined(BBI.block->number))
+      {
+         /// outside loop pipelining, the wait states freeze the functions with a stall input too, while their calls
+         /// run: they must know the steps
+         std::vector<OpGraph::vertex_descriptor> bb_wait_ops;
+         for(const auto op : operations)
+         {
+            if(!HLS->allocation_information->is_operation_bounded(op_graph, op, HLS->Rfu->get_assign(op)))
+            {
+               bb_wait_ops.push_back(op);
+            }
+         }
+         for(const auto op : operations)
+         {
+            const auto fu_type = HLS->Rfu->get_assign(op);
+            if(bb_wait_ops.empty() || PipelinedFunctionII(op, fu_type) <= 1u)
+            {
+               continue;
+            }
+            const auto called = CalledFunction(fu_type);
+            if(!called || !HLSMgr->CGetFunctionBehavior(called)->has_pipeline_stall_port())
+            {
+               continue;
+            }
+            std::set<unsigned int> pattern_steps, wait_steps;
+            FreezeSteps(op, fu_type, bb_wait_ops, 0, 0, pattern_steps, wait_steps);
+            if(!wait_steps.empty() && HLSMgr->GetFunctionBehavior(called)->request_pipeline_stall_port(wait_steps))
+            {
+               stall_requests.insert(called);
+            }
+         }
       }
 
       ctrl_steps = HLS->Rsch->get_csteps();

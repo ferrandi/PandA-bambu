@@ -142,6 +142,7 @@ FunctionBehavior::FunctionBehavior(const application_managerConstRef _AppM, cons
       pipeline_enabled(false),
       is_stallable_pipelined_function(false),
       pipeline_stall_port(false),
+      pipeline_stall_steps(),
       hls_version(1),
       initiation_time(1),
       _channels_number(

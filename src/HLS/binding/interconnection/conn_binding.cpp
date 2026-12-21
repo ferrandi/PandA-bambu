@@ -226,7 +226,7 @@ generic_objRef conn_binding::bind_selector_port(conn_binding::direction_type dir
 generic_objRef conn_binding::bind_timed_capture(gc_vertex_descriptor op, unsigned int latency, unsigned int capacity,
                                                 unsigned int bitsize, const std::string& operation_name)
 {
-   THROW_ASSERT(latency > 0 && capacity > latency, "Timed capture requires capacity greater than its scheduled delay");
+   THROW_ASSERT(latency > 0 && capacity > 0, "Timed capture requires a positive delay and capacity");
    const auto existing = timed_captures.find(op);
    if(existing != timed_captures.end())
    {
