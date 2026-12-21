@@ -122,6 +122,18 @@ class parametric_list_based : public SchedulingStep
                               const CustomUnorderedSet<OpGraph::vertex_descriptor>& feedback_last_vertices,
                               bool& moved_feedback_last_vertex);
 
+   /**
+    * Move an operation that ends in the step it starts to a later step, with its starting and ending times
+    * @param schedule is the schedule to change
+    * @param op is the operation to move
+    * @param cs is the new step; nothing changes when it is not after the current one
+    * @param feedback_last_vertices are the producers of the values carried to the next iteration
+    * @param moved_feedback_last_vertex is set when op is one of them
+    */
+   void move_later(Schedule& schedule, OpGraph::vertex_descriptor op, unsigned int cs,
+                   const CustomUnorderedSet<OpGraph::vertex_descriptor>& feedback_last_vertices,
+                   bool& moved_feedback_last_vertex) const;
+
    /// The used metric
    const ParametricListBased_Metric parametric_list_based_metric;
 

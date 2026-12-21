@@ -2135,31 +2135,6 @@ bool parametric_list_based::exec(
       /// update_Infeasible grants (max_iteration_latency + LP_II attempts); the bound keeps the retries finite
       const auto max_tabu_start = initialCycle + max_iteration_latency + LP_II;
       auto moved_feedback_last_vertex = false;
-      auto resched = [&](OpGraph::vertex_descriptor curr, unsigned cs) {
-         auto old_cs = schedule.get_cstep(curr).second;
-         if(cs <= old_cs)
-         {
-            return;
-         }
-         schedule.remove_sched(curr);
-         schedule.set_execution(curr, cs);
-         schedule.set_execution_end(curr, cs);
-         auto delta_time = (cs - old_cs) * clock_cycle;
-         auto current_statement = flow_graph.CGetNodeInfo(curr).GetNodeId();
-         auto curr_st = schedule.starting_times[current_statement];
-         auto curr_et = schedule.ending_times[current_statement];
-         schedule.starting_times[current_statement] = delta_time + curr_st;
-         schedule.ending_times[current_statement] = delta_time + curr_et;
-
-         INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
-                        "---vertex=" + flow_graph.CGetNodeInfo(curr).vertex_name + " rescheduled at pos=" + STR(cs));
-
-         if(feedback_last_vertices.find(curr) != feedback_last_vertices.end())
-         {
-            moved_feedback_last_vertex = true;
-         }
-      };
-
       bool restart_fb_check = false;
       do
       {
@@ -2244,7 +2219,7 @@ bool parametric_list_based::exec(
                   {
                      INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
                                     "rescheduling phi vertex=" + flow_graph.CGetNodeInfo(p).vertex_name);
-                     resched(p, latest_cs);
+                     move_later(schedule, p, latest_cs, feedback_last_vertices, moved_feedback_last_vertex);
                   }
 
                   if(moved_feedback_last_vertex)
@@ -2272,7 +2247,7 @@ bool parametric_list_based::exec(
                   INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level, "cs_first_vertex=" + STR(cs_first_vertex));
                   if(latest_cs > cs_first_vertex && (latest_cs + LP_II >= (cs_last_vertex + last_vertex_n_cycles)))
                   {
-                     resched(first_vertex, latest_cs);
+                     move_later(schedule, first_vertex, latest_cs, feedback_last_vertices, moved_feedback_last_vertex);
                   }
                   else if(origlatest_cs + LP_II >= cs_last_vertex + last_vertex_n_cycles)
                   {
@@ -2372,6 +2347,30 @@ bool parametric_list_based::exec(
    return true;
 }
 
+void parametric_list_based::move_later(Schedule& schedule, OpGraph::vertex_descriptor op, unsigned int cs,
+                                       const CustomUnorderedSet<OpGraph::vertex_descriptor>& feedback_last_vertices,
+                                       bool& moved_feedback_last_vertex) const
+{
+   const auto old_cs = schedule.get_cstep(op).second;
+   if(cs <= old_cs)
+   {
+      return;
+   }
+   schedule.remove_sched(op);
+   schedule.set_execution(op, cs);
+   schedule.set_execution_end(op, cs);
+   const auto statement = flow_graph.CGetNodeInfo(op).GetNodeId();
+   const auto delta_time = (cs - old_cs) * clock_cycle;
+   schedule.starting_times[statement] += delta_time;
+   schedule.ending_times[statement] += delta_time;
+   INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
+                  "---vertex=" + flow_graph.CGetNodeInfo(op).vertex_name + " rescheduled at pos=" + STR(cs));
+   if(feedback_last_vertices.count(op))
+   {
+      moved_feedback_last_vertex = true;
+   }
+}
+
 // approximate function. It works in most of the cases. A more complex function is needed.
 unsigned parametric_list_based::computeLatestStep(
     unsigned cs_last_vertex, const OpGraph& opDFG, OpGraph::vertex_descriptor first_vertex,
@@ -2425,15 +2424,7 @@ unsigned parametric_list_based::computeLatestStep(
                      {
                         phi_list.push_back(target);
                      }
-                     schedule.remove_sched(target);
-                     schedule.set_execution(target, latestCSTarget);
-                     schedule.set_execution_end(target, latestCSTarget);
-                     INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
-                                    "vertex=" + tgt_info.vertex_name + " rescheduled at pos=" + STR(latestCSTarget));
-                     if(feedback_last_vertices.find(target) != feedback_last_vertices.end())
-                     {
-                        moved_feedback_last_vertex = true;
-                     }
+                     move_later(schedule, target, latestCSTarget, feedback_last_vertices, moved_feedback_last_vertex);
                   }
                }
             }
