@@ -96,7 +96,7 @@ extern "C" int lp_sum(const int in[N], int a, int n)
    for(int j = 0; j < N; j += 2 * CHUNK)
    {
 #pragma HLS pipeline II=6
-      acc += fp_kernel(in + j, a, n - j) + fp_kernel(in + j + CHUNK, a, n - j - CHUNK) + slow(in[j] + j);
+      acc += fp_kernel(in + j, a, n - j) + fp_kernel(in + j + CHUNK, a, n - j - CHUNK) + slow(a + (j >> 3));
    }
    return acc;
 #else
