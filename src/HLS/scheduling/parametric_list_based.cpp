@@ -255,16 +255,16 @@ class edge_integer_order_by_map
    }
 };
 
-/// In a pipelined loop, a pipelined operation is live only while it is in its initiation window, and not even then
-/// when it is a call of a function pipelined by bambu with an initiation time above 1: mux_connection_binding gives
-/// that unit an INPUT_HOLD on every input, which keeps the operands of the call for the whole window, so the stage may
-/// end during the window. Library units with an initiation time above 1 get an INPUT_HOLD too, but their schedules
-/// keep the window.
+/// In a pipelined loop, a pipelined operation is live only while it is in its initiation window. With
+/// skip_held_windows it is not live even then when it is bounded with an initiation time above 1:
+/// mux_connection_binding gives that unit an INPUT_HOLD on every input, which keeps the operands of the operation for
+/// the whole window, so the stage may end during the window. The start of an unbounded operation still waits for the
+/// end of the window.
 static bool
 check_if_is_live_in_next_cycle(const std::set<OpGraph::vertex_descriptor, cs_ordering_functor>& live_vertices,
                                const unsigned int current_cycle, const vertex2float<>& starting_time,
                                const OpVertexMap<double>& ending_time, double clock_cycle, bool LPBB_predicate,
-                               const OpGraph& flow_graph, hlsRef HLS)
+                               const OpGraph& flow_graph, hlsRef HLS, bool skip_held_windows)
 {
    auto live_vertex_it = live_vertices.begin();
    while(live_vertex_it != live_vertices.end())
@@ -275,8 +275,8 @@ check_if_is_live_in_next_cycle(const std::set<OpGraph::vertex_descriptor, cs_ord
          const auto fu_type = HLS->Rfu->get_assign(*live_vertex_it);
          const auto II = HLS->allocation_information->get_initiation_time(fu_type, *live_vertex_it);
          const auto inputs_held =
-             II > 1u && HLS->allocation_information->is_operation_bounded(flow_graph, *live_vertex_it, fu_type) &&
-             HLS->allocation_information->get_fu_name(fu_type).second == WORK_LIBRARY;
+             skip_held_windows && II > 1u &&
+             HLS->allocation_information->is_operation_bounded(flow_graph, *live_vertex_it, fu_type);
          if(II == 0u || (!inputs_held &&
                          (current_cycle + 1) <
                              (II + static_cast<unsigned int>(floor(starting_time.at(*live_vertex_it) / clock_cycle)))))
@@ -1459,9 +1459,14 @@ bool parametric_list_based::exec(
                    HLS->allocation_information->is_operation_bounded(flow_graph, current_vertex, fu_type);
 
                bool is_live = check_if_is_live_in_next_cycle(live_vertices, current_cycle, starting_time, ending_time,
-                                                             clock_cycle, LPBB_predicate, flow_graph, HLS);
-               bool is_live_chaining = check_if_is_live_in_next_cycle(live_vertices, current_cycle, starting_time,
-                                                                      ending_time, clock_cycle, false, flow_graph, HLS);
+                                                             clock_cycle, LPBB_predicate, flow_graph, HLS, false);
+               /// the loop branch may close a stage while a unit with held inputs is in its initiation window
+               bool is_live_branch =
+                   check_if_is_live_in_next_cycle(live_vertices, current_cycle, starting_time, ending_time, clock_cycle,
+                                                  LPBB_predicate, flow_graph, HLS, true);
+               bool is_live_chaining =
+                   check_if_is_live_in_next_cycle(live_vertices, current_cycle, starting_time, ending_time, clock_cycle,
+                                                  false, flow_graph, HLS, false);
                /// put these type of operations as last operation scheduled for the basic block
                if((curr_vertex_type & (TYPE_RET | TYPE_GOTO)) &&
                   (unbounded_chaining || unbounded_RW_chaining || is_live_chaining))
@@ -1476,7 +1481,7 @@ bool parametric_list_based::exec(
                                     " postponed to the next cycle(1)");
                   continue;
                }
-               else if((curr_vertex_type & TYPE_MULTIIF) && is_live)
+               else if((curr_vertex_type & TYPE_MULTIIF) && is_live_branch)
                {
                   if(black_list.find(fu_type) == black_list.end())
                   {
@@ -2978,6 +2983,8 @@ DesignFlowStep_Status parametric_list_based::InternalExec()
       /// IIMultiple is the lcm of the II of the functions that the loop cannot stall.
       unsigned IIMultiple = 1;
       std::string IIMultipleReason;
+      /// an operation of unbounded latency in the loop body, for which the loop can wait
+      std::string wait_reason;
       /// the units of the functions that the loop can stall, with their II
       std::map<unsigned int, unsigned int> stallable_fu_types;
       if(isLPBB)
@@ -3005,6 +3012,10 @@ DesignFlowStep_Status parametric_list_based::InternalExec()
                           ") due to multi-cycles operations: " + HLS->allocation_information->get_string_name(fu_type));
                }
             }
+            else if(wait_reason.empty())
+            {
+               wait_reason = HLS->allocation_information->get_fu_name(fu_type).first;
+            }
          }
          for(const auto& [fu_type, calls] : pipelined_calls)
          {
@@ -3025,6 +3036,25 @@ DesignFlowStep_Status parametric_list_based::InternalExec()
                                    HLS->allocation_information->get_fu_name(fu_type).first +
                                    " (pipelined with II=" + STR(II) + ", which the loop cannot stall: " + reason + ")";
             }
+         }
+         /// While the loop waits for an operation of unbounded latency, the calls of a pipelined function still in the
+         /// pipeline go on, while the next call starts later: it would be out of phase. A function that the loop can
+         /// stall is stalled during the waits instead (see try_II).
+         if(IIMultiple > 1 && !wait_reason.empty())
+         {
+            const auto request =
+                LPMode == bloc::PipelineMode::Fixed ?
+                    "Loop pipelining with II=" + STR(userII) + " requested by the user" :
+                    std::string(FB->is_function_pipelined() ? "Function pipelining" : "Loop pipelining");
+            const auto reason = " not possible for loop (BB" + STR(BBI.block->number) + "): the loop calls " +
+                                IIMultipleReason + " and can wait for " + wait_reason +
+                                ", which would put the calls out of phase";
+            if(LPMode != bloc::PipelineMode::None || FB->is_function_pipelined())
+            {
+               THROW_ERROR(request + reason);
+            }
+            THROW_WARNING(request + reason + ": the loop is not pipelined");
+            isLPBB = false;
          }
       }
 
@@ -3110,15 +3140,28 @@ DesignFlowStep_Status parametric_list_based::InternalExec()
                    OUTPUT_LEVEL_MINIMUM, output_level,
                    "---  II=" + STR(II) + " solution found" +
                        (FB->is_function_pipelined() ? "" : (" for loop (BB" + STR(BBI.block->number) + ")")));
-               for(const auto& [fu_type, function_II] : stalled_fu_types)
+               /// the functions stalled in a pattern, and when the loop can wait all the functions it can stall: they
+               /// are stalled during the waits
+               const auto& to_stall = wait_reason.empty() ? stalled_fu_types : stallable_fu_types;
+               for(const auto& [fu_type, function_II] : to_stall)
                {
                   const auto called = CalledFunction(fu_type);
                   THROW_ASSERT(called, "unexpected stalled unit");
-                  INDENT_OUT_MEX(OUTPUT_LEVEL_MINIMUM, output_level,
-                                 "---  The loop (BB" + STR(BBI.block->number) + ") stalls " +
-                                     HLS->allocation_information->get_fu_name(fu_type).first +
-                                     " (pipelined with II=" + STR(function_II) + ") for " + STR(II % function_II) +
-                                     " cycles out of every " + STR(II));
+                  if(stalled_fu_types.count(fu_type))
+                  {
+                     INDENT_OUT_MEX(OUTPUT_LEVEL_MINIMUM, output_level,
+                                    "---  The loop (BB" + STR(BBI.block->number) + ") stalls " +
+                                        HLS->allocation_information->get_fu_name(fu_type).first +
+                                        " (pipelined with II=" + STR(function_II) + ") for " + STR(II % function_II) +
+                                        " cycles out of every " + STR(II));
+                  }
+                  if(!wait_reason.empty())
+                  {
+                     INDENT_OUT_MEX(OUTPUT_LEVEL_MINIMUM, output_level,
+                                    "---  The loop (BB" + STR(BBI.block->number) + ") stalls " +
+                                        HLS->allocation_information->get_fu_name(fu_type).first +
+                                        " while it waits for " + wait_reason);
+                  }
                   if(HLSMgr->GetFunctionBehavior(called)->request_pipeline_stall_port())
                   {
                      INDENT_OUT_MEX(OUTPUT_LEVEL_MINIMUM, output_level,

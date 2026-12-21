@@ -19,6 +19,17 @@ extern "C" __attribute__((noinline)) int fp_kernel(const int in[CHUNK], int a, i
    return acc;
 }
 
+/* Not inlined, with a latency that depends on x: a loop that calls it waits for it */
+extern "C" __attribute__((noinline)) int slow(int x)
+{
+   int r = 0;
+   for(int i = 0; i < (x & 3); ++i)
+   {
+      r += i ^ x;
+   }
+   return r;
+}
+
 extern "C" int lp_sum(const int in[N], int a, int n)
 {
 #if defined(LP_CALLEE_STRAIGHT)
@@ -62,6 +73,29 @@ extern "C" int lp_sum(const int in[N], int a, int n)
 #pragma HLS pipeline II=7
 #endif
       acc += fp_kernel(in + j, a, n - j) + fp_kernel(in + j + CHUNK, a, n - j - CHUNK);
+   }
+   return acc;
+#elif defined(LP_CALLEE_WAIT) || defined(LP_CALLEE_WAIT_II4) || defined(LP_CALLEE_WAIT_AUTO)
+   /* The loop waits for slow while the calls of fp_kernel of the previous iterations go on: without a stall the next
+    * call would start out of phase, so the loop stalls fp_kernel during the waits (and at II=4 also in a pattern) */
+   int acc = 0;
+   for(int j = 0; j < N; j += CHUNK)
+   {
+#if defined(LP_CALLEE_WAIT)
+#pragma HLS pipeline II=6
+#elif defined(LP_CALLEE_WAIT_II4)
+#pragma HLS pipeline II=4
+#endif
+      acc += fp_kernel(in + j, a, n - j) + slow(in[j] + j);
+   }
+   return acc;
+#elif defined(LP_CALLEE_WAIT_TWO)
+   /* two calls per iteration: the loop cannot stall fp_kernel, and it can wait for slow: an error */
+   int acc = 0;
+   for(int j = 0; j < N; j += 2 * CHUNK)
+   {
+#pragma HLS pipeline II=6
+      acc += fp_kernel(in + j, a, n - j) + fp_kernel(in + j + CHUNK, a, n - j - CHUNK) + slow(in[j] + j);
    }
    return acc;
 #else

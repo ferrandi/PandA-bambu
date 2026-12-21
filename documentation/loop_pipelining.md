@@ -85,6 +85,7 @@ file and line of the pragma.
 | `… not possible: the loop is irreducible` | the loop has more than one entry (e.g. a `goto` into its body) | restructure it as a loop with a single entry |
 | `… not possible: the loop body has N basic blocks` | the body keeps control flow Bambu cannot if-convert (e.g. `break`, conditional calls to non-inlined functions) | simplify the body or let the callee be inlined |
 | `Loop pipelining with II=N requested by the user for loop (BBx) not possible: the II must be a multiple of M because the loop calls f (pipelined with II=M, which the loop cannot stall: reason), not N` | the loop body calls a function pipelined with II=M that the loop cannot stall, and N is not a multiple of M (see Calls of pipelined functions) | use a multiple of M, or remove the reason |
+| `Loop pipelining … not possible for loop (BBx): the loop calls f (pipelined with II=M, which the loop cannot stall: reason) and can wait for g, which would put the calls out of phase` | the loop body calls a function pipelined with II=M that the loop cannot stall, and an operation of unbounded latency g (see Calls of pipelined functions); without a pragma this is a warning and the loop is not pipelined | move g out of the loop, or make its latency fixed |
 | `Loop pipelining with II=N requested by the user for loop (BBx) not possible: minII=M` | N is below the minimum II imposed by resources, multi-cycle operations or loop-carried dependencies | use `II>=M` |
 | `Loop pipelining with II=N requested by the user for loop (BBx) is not faster than the non-pipelined schedule (maxII=M)` | N is not shorter than the non-pipelined iteration: the hardware would be no faster than without the pragma | use `II<M` or the bare pragma |
 | `Loop pipelining with II=N requested by the user for loop (BBx) not possible` | no schedule with exactly II=N was found | try a larger II or the bare pragma |
@@ -110,14 +111,18 @@ the same time must therefore start a multiple of M cycles apart:
   calls of the same function that are still running;
 - a loop pipelined with an II that is a multiple of M calls the function as it
   is;
+- a loop that can wait for an operation of unbounded latency (a call of a
+  function whose latency is not fixed, a channel access) stalls the function
+  during the waits: otherwise the calls in the pipeline would go on during the
+  wait, and the next call would start out of phase;
 - a loop pipelined with an II=N that is not a multiple of M stalls the function:
   out of every N cycles, the function runs k·M of them (k = ⌊N/M⌋), starting
   with each call, and is frozen in the other N−k·M. A call whose latency is L
   cycles then takes ⌊(L−1)/(k·M)⌋·N + (L−1) mod (k·M) + 1 cycles.
 
 A function gets the stall input only when a loop needs it: when the scheduler
-picks for a loop an II that is not a multiple of M, the function is synthesized
-again with a `stall_port` input, and then the loop. The log reports it:
+picks for a loop an II that is not a multiple of M, or the loop can wait, the
+function is synthesized again with a `stall_port` input, and then the loop. The log reports it:
 
 ```
       II=4 solution found for loop (BB9)
@@ -134,7 +139,9 @@ values in increasing order, so it stalls a function only when no multiple of M
 below the chosen II can be scheduled.
 
 The loop cannot stall the function, and only multiples of M are possible (an
-explicit `II=N` that is not a multiple is an error), when:
+explicit `II=N` that is not a multiple is an error) and only when the loop
+cannot wait (otherwise it is an error with a pragma, and the loop is not
+pipelined without one), when:
 
 - the loop calls the function more than once per iteration;
 - the caller is itself a pipelined function;
@@ -312,11 +319,12 @@ The design decisions of the front-end stage:
   location.
 - **Calls of pipelined functions.** The caller holds the operands of every
   bounded unit with an initiation time above 1 (`INPUT_HOLD` cells, bound in
-  `mux_connection_binding`). For a function pipelined by bambu (a unit of the
-  work library with an initiation time M above 1) the loop branch may therefore
-  close a stage while the call is still in its initiation window
-  (`check_if_is_live_in_next_cycle`); library units keep the window. For such a
-  function `parametric_list_based` also keeps the phase: in a
+  `mux_connection_binding`), so the loop branch may close a stage while such a
+  unit is still in its initiation window (`check_if_is_live_in_next_cycle` with
+  `skip_held_windows`); the start of an operation of unbounded latency still
+  waits for the end of the window. For a function pipelined by bambu (a unit of
+  the work library with an initiation time M above 1)
+  `parametric_list_based` also keeps the phase: in a
   pipelined loop it tries only multiples of M and gives every call of the
   function the same start cycle modulo M; elsewhere it forbids a start at a
   cycle that is not a multiple of M after a call of the same function that is
@@ -324,8 +332,9 @@ The design decisions of the front-end stage:
   in its first state when the call ends.
 - **Stalled pipelined functions.** When `parametric_list_based` schedules a
   pipelined loop with an II that is not a multiple of the II of a called
-  function, it stretches the latency of the call (`StalledCycles`), records the
-  call in the schedule (`AddStalledPipelinedCall`) and, the first time, asks for a
+  function, it stretches the latency of the call (`StalledCycles`) and records the
+  call in the schedule (`AddStalledPipelinedCall`). For such a loop, and for a
+  loop that can wait, it asks the first time for a
   stall input on the function (`FunctionBehavior::request_pipeline_stall_port`):
   this bumps the HLS version of the function and invalidates its `ALLOCATION`
   step, so the function and then its callers are synthesized again. With the
@@ -335,11 +344,11 @@ The design decisions of the front-end stage:
   `present_state` and `present_stages` while it is high, and
   `mux_connection_binding` binds a timed capture, as in a loop with wait states,
   to every pipelined result whose operation crosses the start of a stage: a
-  caller stalls the function only there, so the other results never arrive
-  while it is frozen. In the caller, `mux_connection_binding` drives the
-  stall input with a selector of the unit, active in the states of the loop whose
-  step, counted from the start of the call modulo the loop II, is at least k·M
-  (`FSMInfo::stateData::lpStep`), and in the wait states.
+  caller stalls the function only at the start of a stage in a pattern. In the caller, `mux_connection_binding` drives the stall input of a
+  unit stalled in a pattern with a selector of the unit, active in the states of
+  the loop whose step, counted from the start of the call modulo the loop II, is
+  at least k·M (`FSMInfo::stateData::lpStep`), and in the wait states; the other
+  stallable units stall in the wait states.
 - **Scope flags before clang 6.** Clang 4 and 5 have no `CompoundStmtScope`,
   and the scope of an unbraced C99 loop body has the same flags as a block,
   hence the clang 4/5 limitation above.
@@ -357,4 +366,4 @@ groups one aspect, and each case is selected with `-DLP_<variant>`:
 | `loop_pipeline_position.cpp` | function vs loop pragma, rejected positions | `tb_loop_pipeline_sum.cpp` |
 | `loop_pipeline_binding.cpp` | innermost loop, two loops, outer loop with nested loops unrolled or not, the same request on an outer and a nested loop, perfect nest merged into one loop, loop split into a nest by the compiler, duplicate pragmas | `tb_loop_pipeline_binding.cpp` |
 | `loop_pipeline_scheduling.cpp` | scheduler errors, the useless-request and LP-BB-list warnings | `tb_loop_pipeline_sum.cpp`, inline values for `lp_short` |
-| `loop_pipeline_pipelined_callee.cpp` | calls of a function pipelined with II=3: loop II chosen by bambu, II=6, two calls per iteration, straight-line calls, II=4, 5 and 7 with the function stalled, a loop that stalls it next to one that does not, II=7 with the function stalled chosen by bambu, II=7 with two calls per iteration rejected | `tb_loop_pipeline_callee.cpp` |
+| `loop_pipeline_pipelined_callee.cpp` | calls of a function pipelined with II=3: loop II chosen by bambu, II=6, two calls per iteration, straight-line calls, II=4, 5 and 7 with the function stalled, a loop that stalls it next to one that does not, II=7 with the function stalled chosen by bambu, II=7 with two calls per iteration rejected, a loop that waits for a call of unbounded latency with the function stalled during the waits, with II=6 and II=4 and without pragma | `tb_loop_pipeline_callee.cpp` |
