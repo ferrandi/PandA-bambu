@@ -2284,9 +2284,9 @@ bool parametric_list_based::exec(
                      return false;
                   }
                   else if(postpone((first_info.node_type & TYPE_PHI) ?
-                                       /// a PHI goes to a stage boundary, where any producer ready in time gives
-                                       /// the right pipeline copy (check below); the FSM ignores a virtual PHI,
-                                       /// which only orders the memory operations
+                                       /// a PHI goes to a stage boundary, where a producer ready in time gives
+                                       /// the right pipeline copy unless it ends before the PHI (check below); the
+                                       /// FSM ignores a virtual PHI, which only orders the memory operations
                                        initialCycle + ((ready_cs - initialCycle + LP_II - 1) / LP_II) * LP_II :
                                        ready_cs))
                   {
@@ -2309,8 +2309,10 @@ bool parametric_list_based::exec(
       /// FSMInfo::GetStepPhiIn/Out pick the pipeline copy of a PHI's value from the step where its producer ends,
       /// counted, as in the FSM, from the first step of the loop body. With the PHI at step o of phase r = o % II, the
       /// copy is the one of the previous iteration only when the producer ends at a step s with
-      /// first <= s <= o + II - 1, where first is o for r = 0 and the next stage boundary after o otherwise; the upper
-      /// bound is the check above. A producer that ends too early is postponed and the iteration scheduled again.
+      /// first <= s <= o + II - 1, where first is o for r = 0 and the next stage boundary after o otherwise. A producer
+      /// that ends too early is postponed and the iteration scheduled again. The upper bound is the check above,
+      /// checked again here: moving a PHI there can make it end too late for a PHI it feeds whose pair was already
+      /// checked.
       auto body_start = std::numeric_limits<unsigned>::max();
       for(const auto op : Operations)
       {
@@ -2329,6 +2331,14 @@ bool parametric_list_based::exec(
          const auto phi_step = schedule.get_cstep(first_vertex).second - body_start;
          const auto first_step = phi_step % LP_II == 0 ? phi_step : (phi_step / LP_II + 1) * LP_II;
          const auto end_step = schedule.get_cstep_end(last_vertex).second - body_start;
+         if(end_step > phi_step + LP_II - 1)
+         {
+            INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
+                           "PHI " + flow_graph.CGetNodeInfo(first_vertex).vertex_name + " at step " + STR(phi_step) +
+                               ": its producer ends at step " + STR(end_step) + ", too late");
+            tabu_table.clear();
+            return false;
+         }
          if(end_step < first_step)
          {
             INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,

@@ -180,7 +180,10 @@ schedule at a given II can still violate the constraint. The scheduler then
 schedules the iteration again with the user starting no earlier than the first
 cycle where the value is ready: the rest of the iteration moves with it, so
 every dependence inside the iteration still holds. A PHI is postponed to a
-stage boundary; any other operation can start in any cycle. The start of an
+stage boundary; any other operation can start in any cycle. Before that, a PHI
+whose users start later in the iteration may move in place up to its first
+user, which leaves it off a stage boundary when that user is in the first
+stage. The start of an
 operation only grows and is bounded by the latency of an iteration scheduled
 alone plus `II` (the modulo reservation can delay an operation beyond that
 latency), so the attempts end; when the bound is reached the II is given up as
@@ -195,9 +198,12 @@ producer ends, counted from the first step of the loop body. With the PHI at
 step `o` of phase `r = o % II`, that copy belongs to the previous iteration
 only when the producer ends between `o` (for `r = 0`) or the next stage
 boundary after `o` (otherwise) and `o + II - 1`. After the checks above, the
-scheduler verifies this for every PHI, in every stage; a producer that ends too
-early is postponed and the iteration scheduled again, and the II is given up
-only when that is not possible.
+scheduler verifies both bounds for every PHI that carries a value, in every
+stage; a producer that ends too early is postponed and the iteration scheduled
+again, and the II is given up only when that is not possible. A producer that
+ends too late, which a PHI moved in place can be for the PHI it feeds, gives up
+the II. With a PHI off a stage boundary the lower bound is only a safeguard:
+the PHI moved there because its producer ends at the next boundary or later.
 
 The design decisions of the front-end stage:
 
@@ -310,4 +316,4 @@ groups one aspect, and each case is selected with `-DLP_<variant>`:
 | `loop_pipeline_position.cpp` | function vs loop pragma, rejected positions | `tb_loop_pipeline_sum.cpp` |
 | `loop_pipeline_binding.cpp` | innermost loop, two loops, outer loop with nested loops unrolled or not, the same request on an outer and a nested loop, perfect nest merged into one loop, loop split into a nest by the compiler, duplicate pragmas | `tb_loop_pipeline_binding.cpp` |
 | `loop_pipeline_scheduling.cpp` | scheduler errors, the useless-request and LP-BB-list warnings | `tb_loop_pipeline_sum.cpp`, inline values for `lp_short` |
-| `loop_pipeline_feedback.cpp` | a value ready too late for the next iteration, carried in a register, in memory with aliasing known only at run time (the load, a user that is not a PHI, is postponed), in memory forwarded to a register, and written by two stores whose slots are known only at run time (the virtual PHI is postponed), at II=2 and II=3; and, at II=2, produced from loads at addresses of the induction variable, so that once the PHI moves the value is ready before the stage of the PHI and its producer is postponed too | `tb_loop_pipeline_feedback.cpp` |
+| `loop_pipeline_feedback.cpp` | a value ready too late for the next iteration, carried in a register, in memory with aliasing known only at run time (the load, a user that is not a PHI, is postponed), in memory forwarded to a register, and written by two stores whose slots are known only at run time (the virtual PHI is postponed), at II=2 and II=3; and, at II=2, produced from loads at addresses of the induction variable, so that once the PHI moves the value is ready before the stage of the PHI and its producer is postponed too; and, at II=4 and II=5, read by a PHI that starts off a stage boundary, with its producer ending in the next stage | `tb_loop_pipeline_feedback.cpp` |
