@@ -511,6 +511,27 @@ void MdpiWrapperCWriter::InternalWriteFile()
                          "before the top-function call.\\n\");\n";
             args_init += "fflush(stderr);\n__m_sim_preflight_fail();\n}\n";
          }
+         if(is_pointer_type && arg_interface == "array" && !is_var_partitioned &&
+            parm_attrs.find(FunctionArchitecture::parm_size_in_bytes) != parm_attrs.end())
+         {
+            // The array interface addresses only the bytes fixed at synthesis: a larger size from m_param_alloc or
+            // --tb-param-size enlarges the testbench memory, not the interface.
+            const auto& interface_bytes = parm_attrs.at(FunctionArchitecture::parm_size_in_bytes);
+            const auto warned_flag = "__m_array_extent_warned_" + std::to_string(param_idx);
+            args_init += "static int " + warned_flag + " = 0;\n";
+            args_init += "if(!" + warned_flag + " && __m_param_size(" + std::to_string(param_idx) + ") > " +
+                         interface_bytes + "ULL)\n{\n";
+            args_init += warned_flag + " = 1;\n";
+            args_init += "fprintf(stderr, \"Warning: pointer parameter '" + parm_name + "' of function '" + top_fname +
+                         "' has an array interface of " + interface_bytes +
+                         " bytes, but m_param_alloc or --tb-param-size set %zu bytes: the design cannot reach the "
+                         "bytes beyond " +
+                         interface_bytes +
+                         ". Declare the parameter as an array with the number of elements the function "
+                         "accesses.\\n\", (size_t)__m_param_size(" +
+                         std::to_string(param_idx) + "));\n";
+            args_init += "fflush(stderr);\n}\n";
+         }
          if(is_banked)
          {
             banked_args_decl += "{" + arg_ptr + ", " + arg_align + ", m_map_" + iface_type + "(" + arg_ptr + ")},\n";
