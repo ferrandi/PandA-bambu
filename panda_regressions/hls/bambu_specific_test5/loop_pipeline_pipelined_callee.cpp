@@ -18,7 +18,8 @@ extern "C" __attribute__((noinline)) int fp_kernel(const int in[CHUNK], int a, i
    return acc;
 }
 
-/* Not inlined, with a latency that depends on x: a loop that calls it waits for it */
+/* Not inlined, with a latency that depends on x: a loop that calls it waits for it. Its argument does not come from
+ * memory, so that the loop does not access the memory that fp_kernel reads */
 extern "C" __attribute__((noinline)) int slow(int x)
 {
    int r = 0;
@@ -53,7 +54,7 @@ extern "C" int lp_sum(const int in[N], int a, int n)
 #if defined(LP_CALLEE_WAIT)
 #pragma HLS pipeline II=6
 #endif
-      acc += fp_kernel(in + j, a, n - j) + slow(in[j] + j);
+      acc += fp_kernel(in + j, a, n - j) + slow(a + (j >> 2));
    }
    return acc;
 #else
