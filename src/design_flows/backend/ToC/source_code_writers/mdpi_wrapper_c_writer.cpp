@@ -772,7 +772,7 @@ void MdpiWrapperCWriter::InternalWriteFile()
 
    if(global_use_banked)
    {
-      indented_output_stream->Append("__membankwb(bank_pointers, banked_args, banked_base_address);\n\n");
+      indented_output_stream->Append("__membankwb(bank_pointers);\n\n");
    }
 
    if(gold_cmp.size() || return_type)
@@ -1136,9 +1136,10 @@ void MdpiWrapperCWriter::WriteSimulatorBankedMemory(const unsigned int function_
 typedef struct
 {
 size_t size;
+size_t padding;
+size_t reserved;
 char* external_addr;
 ptr_t internal_addr;
-char* bank_addr;
 } __bankmap_t;
 
 typedef struct
@@ -1246,34 +1247,6 @@ __m_banked_reserve(memory_size, bi[bundle].banks, bi[bundle].size, WR_CHUNK_SIZE
    indented_output_stream->Append("};\n");
    indented_output_stream->Append("int error = 0;\n");
 
-   if(mem_vars.size())
-   {
-      indented_output_stream->Append(R"(for(unsigned int i = 0; i < WR_BANK_MEM_VAR_NUMBER; ++i)
-{
-size_t memory_size;
-if(i == 0)
-{
-memory_size = bank_map[i].internal_addr - base_addr + bank_map[i].size;
-}
-else
-{
-memory_size = bank_map[i].internal_addr - bank_map[i-1].internal_addr + bank_map[i].size - bank_map[i-1].size;
-}
-update_space_required(memory_size, i, last_chunk_space_used_on_bundles, last_bank_selector_on_bundles, chunk_required_on_banks_by_bundles);
-info("Considering mem_var: %u, size allocated = %zu\n", i, memory_size);
-}
-)");
-   }
-   indented_output_stream->Append(R"(for(unsigned int i = 0; i < args_count; ++i)
-{
-const size_t size = __m_param_size(banked_args_map[i]);
-size_t memory_size = size + (args[i].align - 1) - ((size - 1) % args[i].align);
-update_space_required(memory_size, (i + WR_BANK_MEM_VAR_NUMBER), last_chunk_space_used_on_bundles, last_bank_selector_on_bundles, chunk_required_on_banks_by_bundles);
-bank_map[i + WR_BANK_MEM_VAR_NUMBER].external_addr = (char*)args[i].addr;
-bank_map[i + WR_BANK_MEM_VAR_NUMBER].size = size;
-info("Space reserved for parameter: %u, size = %zu\n", banked_args_map[i], memory_size);
-}
-)");
    const auto external_bit = floor_log2(HLSMgr->base_address);
    const auto bank_number_bitsize = ceil_log2(bank_number);
    const auto bundle_number_bitsize = std::max(1U, ceil_log2(bundle_number));
@@ -1291,6 +1264,37 @@ info("Space reserved for parameter: %u, size = %zu\n", banked_args_map[i], memor
    indented_output_stream->Append(R"(info("bank_distance: " PTR_FORMAT "\n", bank_distance);
 info("bundle_distance: " PTR_FORMAT "\n", bundle_distance);
 info("bundle_distance_on_banks: " PTR_FORMAT "\n", bundle_distance_on_banks);
+
+// Keep one logical cursor per bundle. Reserve the gaps as well as the
+// objects so that setup and writeback use the same positions in each bank.
+ptr_t next_addr[WR_BUNDLE_NUMBER];
+for(unsigned int j = 0; j < WR_BUNDLE_NUMBER; ++j)
+{
+next_addr[j] = base_addr + j * bundle_distance;
+}
+for(unsigned int i = 0; i < WR_BANK_MEM_VAR_NUMBER + args_count; ++i)
+{
+__bankmap_t* obj = &bank_map[i];
+const unsigned int bundle = bundle_map[i];
+if(i < WR_BANK_MEM_VAR_NUMBER)
+{
+obj->padding = obj->internal_addr - next_addr[bundle];
+obj->reserved = obj->size;
+}
+else
+{
+const unsigned int arg = i - WR_BANK_MEM_VAR_NUMBER;
+const size_t align = args[arg].align;
+obj->padding = __m_banked_padding(next_addr[bundle], align);
+obj->internal_addr = next_addr[bundle] + obj->padding;
+obj->external_addr = (char*)args[arg].addr;
+obj->size = __m_param_size(banked_args_map[arg]);
+obj->reserved = obj->size + __m_banked_padding(obj->size, align);
+info("Parameter: %u has internal address " PTR_FORMAT "\n", banked_args_map[arg], obj->internal_addr);
+}
+next_addr[bundle] = obj->internal_addr + obj->reserved;
+update_space_required(obj->padding + obj->reserved, i, last_chunk_space_used_on_bundles, last_bank_selector_on_bundles, chunk_required_on_banks_by_bundles);
+}
 
 for(unsigned int j = 0; j < WR_BUNDLE_NUMBER; j++)
 {
@@ -1313,7 +1317,6 @@ abort();
 }
 bank_pointers[j*WR_BANK_NUMBER + i] = (char*)malloc(chunk_required_on_banks_by_bundles[j*WR_BANK_NUMBER + i] * WR_CHUNK_SIZE);
 info("bank %u: allocated %zu chunks for bundle %u\n", i, chunk_required_on_banks_by_bundles[j*WR_BANK_NUMBER + i], j);
-unsigned int* target_bundle = bi[j].banks;
 if(!WR_FULL_ADDRESS)
 error |= __m_memmap(base_addr + i * bank_distance + j*bundle_distance_on_banks, (void*) (bank_pointers[j*WR_BANK_NUMBER + i]), chunk_required_on_banks_by_bundles[j*WR_BANK_NUMBER + i] * WR_CHUNK_SIZE);
 info("Mapped %zu bytes for bank %u at bank address " PTR_FORMAT " to bank pointer " PTR_FORMAT " \n", chunk_required_on_banks_by_bundles[j*WR_BANK_NUMBER + i] * WR_CHUNK_SIZE, i, base_addr + i * bank_distance + j*bundle_distance_on_banks, (ptr_t)(bank_pointers[j*WR_BANK_NUMBER + i]));
@@ -1332,53 +1335,23 @@ abort();
 )");
 
    indented_output_stream->Append(R"(
-static void allocate_on_bank_memory(size_t memory_size, unsigned int index, size_t mem_diff, char** bank_pointers, unsigned int * last_chunk_space_used_on_bundles, unsigned int* last_bank_selector_on_bundles, size_t* space_used_on_banks_by_bundles,char* banked_args_map, ptr_t base_addr)
+static void transfer_bank_object(unsigned int index, char** bank_pointers, unsigned int* partial, unsigned int* selector, size_t* used, int writeback)
 {
-)");
-   indented_output_stream->Append("size_t bundle_distance = " + STR(1ULL << bundle_distance) + "ULL;\n");
-   indented_output_stream->Append(R"(
-unsigned int* target_bundle = bi[bundle_map[index]].banks;
-unsigned int bundle_size = bi[bundle_map[index]].size;
-unsigned int bank_base_addr_position = bundle_map[index] * WR_BANK_NUMBER + target_bundle[last_bank_selector_on_bundles[bundle_map[index]] % bundle_size];
-bank_map[index].bank_addr = bank_pointers[bank_base_addr_position] + space_used_on_banks_by_bundles[bank_base_addr_position];
-size_t space_used_on_bundle = 0;
-for(unsigned int i = 0; i < bundle_size; i++)
-{
-space_used_on_bundle += space_used_on_banks_by_bundles[bundle_map[index] * WR_BANK_NUMBER + target_bundle[i]];
-}
-if(index >= WR_BANK_MEM_VAR_NUMBER)
-{
-bank_map[index].internal_addr = base_addr + bundle_map[index] * bundle_distance + space_used_on_bundle;
-info("Parameter: %u has internal address " PTR_FORMAT "\n", banked_args_map[index - WR_BANK_MEM_VAR_NUMBER], bank_map[index].internal_addr);
-}
-else
-{
-info("Mem var: %u has internal address " PTR_FORMAT "\n", index, bank_map[index].internal_addr);
-}
-if(WR_FULL_ADDRESS &&
-   __m_memmap(bank_map[index].internal_addr, bank_map[index].external_addr, bank_map[index].size))
-   abort();
-const unsigned int bundle = bundle_map[index];
-__m_banked_transfer(memory_size, memory_size - mem_diff, bank_map[index].external_addr,
-                    bank_pointers + bundle * WR_BANK_NUMBER, target_bundle, bundle_size, WR_CHUNK_SIZE,
-                    &last_bank_selector_on_bundles[bundle], &last_chunk_space_used_on_bundles[bundle],
-                    space_used_on_banks_by_bundles + bundle * WR_BANK_NUMBER, 0);
-}
-)");
-   // Advance through aligned storage while copying back only the caller's valid bytes.
-   indented_output_stream->Append(R"(  
-static void copy_back_memory_from_banks(size_t memory_size, unsigned int index, size_t mem_diff, char** bank_pointers, unsigned int * last_chunk_space_used_on_bundles, unsigned int* last_bank_selector_on_bundles, size_t* space_used_on_banks_by_bundles)
-{
+const __bankmap_t* obj = &bank_map[index];
 if(WR_FULL_ADDRESS)
-   return;
-const unsigned int bundle = bundle_map[index];
-__m_banked_transfer(memory_size, memory_size - mem_diff, bank_map[index].external_addr,
-                    bank_pointers + bundle * WR_BANK_NUMBER, bi[bundle].banks, bi[bundle].size, WR_CHUNK_SIZE,
-                    &last_bank_selector_on_bundles[bundle], &last_chunk_space_used_on_bundles[bundle],
-                    space_used_on_banks_by_bundles + bundle * WR_BANK_NUMBER, 1);
+{
+if(!writeback && __m_memmap(obj->internal_addr, obj->external_addr, obj->size))
+   abort();
+return;
 }
-)");
-   indented_output_stream->Append(R"(
+const unsigned int bundle = bundle_map[index];
+const unsigned int offset = bundle * WR_BANK_NUMBER;
+__m_banked_transfer(obj->padding, 0, NULL, bank_pointers + offset, bi[bundle].banks, bi[bundle].size,
+                    WR_CHUNK_SIZE, &selector[bundle], &partial[bundle], used + offset, writeback);
+__m_banked_transfer(obj->reserved, obj->size, obj->external_addr, bank_pointers + offset, bi[bundle].banks,
+                    bi[bundle].size, WR_CHUNK_SIZE, &selector[bundle], &partial[bundle], used + offset, writeback);
+}
+
 static void get_bank_map_internal_addr(char* ext_addr, ptr_t* int_addr)
 {
 for(int i = 0; i < WR_BANK_OBJ_NUMBER; i++)
@@ -1484,24 +1457,14 @@ perror("Unable to open memory variable initialization file");
 error |= 2;
 continue;
 }
-size_t memory_offset = 0;
 if(memmap_init[i].addr == NULL)
 {
-if(i == 0)
-{
-memmap_init[i].addr = malloc(memmap_init[i].addrmap - base_addr + memmap_init[i].size);
-memory_offset = memmap_init[i].addrmap - base_addr;
-}
-else
-{
-memmap_init[i].addr = malloc(memmap_init[i].addrmap - memmap_init[i-1].addrmap + memmap_init[i].size);
-memory_offset = memmap_init[i].addrmap - memmap_init[i-1].addrmap;
-}
+memmap_init[i].addr = malloc(memmap_init[i].size);
 }
 bank_map[i].external_addr = (char*)memmap_init[i].addr;
 bank_map[i].internal_addr = memmap_init[i].addrmap;
 bank_map[i].size = memmap_init[i].size;
-size_t nbytes = fread((char*)memmap_init[i].addr + memory_offset, 1, memmap_init[i].size, fp);
+size_t nbytes = fread(memmap_init[i].addr, 1, memmap_init[i].size, fp);
 info("Allocated memory variable %zu at internal address " PTR_FORMAT " with size %zu\n", i, memmap_init[i].addrmap, memmap_init[i].size);
 if(nbytes != memmap_init[i].size)
 {
@@ -1549,26 +1512,9 @@ if(error)
    indented_output_stream->Append(
        "compute_space_required(base_addr, bank_pointers, args, args_count, banked_args_map);\n");
    InitilizedBMDataStructure(bundle_number, bank_number, true);
-   indented_output_stream->Append(R"(for(i = 0; i <WR_BANK_OBJ_NUMBER; ++i)
+   indented_output_stream->Append(R"(for(i = 0; i < WR_BANK_OBJ_NUMBER; ++i)
 {
-size_t memory_size;
-size_t aligned_memory;
-if(i == 0 && WR_BANK_MEM_VAR_NUMBER > 0)
-{
-memory_size = bank_map[i].internal_addr - base_addr + bank_map[i].size;
-aligned_memory = memory_size;
-}
-else if(i < WR_BANK_MEM_VAR_NUMBER)
-{
-memory_size = bank_map[i].internal_addr - bank_map[i-1].internal_addr + bank_map[i].size - bank_map[i-1].size;
-aligned_memory = memory_size;
-}
-else
-{
-memory_size = bank_map[i].size;
-aligned_memory = memory_size + (args[i - WR_BANK_MEM_VAR_NUMBER].align - 1) - ((memory_size - 1) % args[i - WR_BANK_MEM_VAR_NUMBER].align);
-}
-allocate_on_bank_memory(aligned_memory, i, aligned_memory - memory_size, bank_pointers, last_chunk_space_used_on_bundles, last_bank_selector_on_bundles, space_used_on_banks_by_bundles, banked_args_map, base_addr);
+transfer_bank_object(i, bank_pointers, last_chunk_space_used_on_bundles, last_bank_selector_on_bundles, space_used_on_banks_by_bundles, 0);
 }
 }
 )");
@@ -1584,32 +1530,14 @@ void MdpiWrapperCWriter::WriteBankedMemoryWritebackValue(const unsigned int func
    const auto ifaces = HLSMgr->module_arch->GetArchitecture(fname)->ifaces.at("bus");
    const auto bank_number = static_cast<unsigned int>(std::stoul((ifaces.at(FunctionArchitecture::iface_bank_number))));
    indented_output_stream->Append(R"(
-static void __membankwb(char** bank_pointers, __m_argmap_t args[], ptr_t base_addr)
+static void __membankwb(char** bank_pointers)
 {
 )");
    InitilizedBMDataStructure(bundle_number, bank_number, true);
    indented_output_stream->Append("info(\"Writing back banked memory\\n\");\n");
-   indented_output_stream->Append(R"(for(unsigned int i = 0; i <WR_BANK_OBJ_NUMBER; ++i)
+   indented_output_stream->Append(R"(for(unsigned int i = 0; i < WR_BANK_OBJ_NUMBER; ++i)
 {
-size_t memory_size;
-size_t aligned_memory;
-if(i == 0 && WR_BANK_MEM_VAR_NUMBER > 0)
-{
-memory_size = bank_map[i].internal_addr - base_addr + bank_map[i].size;
-aligned_memory = memory_size;
-}
-else if(i < WR_BANK_MEM_VAR_NUMBER)
-{
-memory_size = bank_map[i].internal_addr - bank_map[i-1].internal_addr + bank_map[i].size - bank_map[i-1].size;
-aligned_memory = memory_size;
-}
-else
-{
-memory_size = bank_map[i].size;
-aligned_memory = memory_size + (args[i - WR_BANK_MEM_VAR_NUMBER].align - 1) - ((memory_size - 1) % args[i - WR_BANK_MEM_VAR_NUMBER].align);
-}
-info("Copying back %zu bytes for parameter %u\n", memory_size, i);
-copy_back_memory_from_banks(aligned_memory, i, aligned_memory - memory_size, bank_pointers, last_chunk_space_used_on_bundles, last_bank_selector_on_bundles, space_used_on_banks_by_bundles);
+transfer_bank_object(i, bank_pointers, last_chunk_space_used_on_bundles, last_bank_selector_on_bundles, space_used_on_banks_by_bundles, 1);
 }
 for(unsigned int j = 0; j < WR_BUNDLE_NUMBER; j++)
 {
