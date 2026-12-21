@@ -50,6 +50,41 @@ class Schedule;
 REF_FORWARD_DECL(fu_binding);
 REF_FORWARD_DECL(hls);
 
+/**
+ * The steps where the producer of a PHI of a pipelined loop may end, so that FSMInfo::GetStepPhiIn/Out give the PHI
+ * the value of the previous iteration; steps are counted from the first step of the loop body
+ */
+struct PhiFeedbackWindow
+{
+   /// the first step, included: the step of the PHI when it is on a stage boundary, the next boundary otherwise
+   unsigned first;
+
+   /// the last step, included: the step before the PHI of the next iteration
+   unsigned last;
+
+   /**
+    * Constructor
+    * @param phi_step is the step of the PHI
+    * @param ii is the initiation interval, greater than zero
+    */
+   constexpr PhiFeedbackWindow(unsigned phi_step, unsigned ii)
+       : first(phi_step % ii == 0 ? phi_step : (phi_step / ii + 1) * ii), last(phi_step + ii - 1)
+   {
+   }
+
+   /// @return true when a producer that ends at step end gives the PHI an older copy
+   constexpr bool tooEarly(unsigned end) const
+   {
+      return end < first;
+   }
+
+   /// @return true when a producer that ends at step end is not ready for the PHI of the next iteration
+   constexpr bool tooLate(unsigned end) const
+   {
+      return end > last;
+   }
+};
+
 /// Sorter for connection
 struct PrioritySorter
 {
@@ -121,6 +156,18 @@ class parametric_list_based : public SchedulingStep
                               std::list<OpGraph::vertex_descriptor>& phi_list, double connectionOffset,
                               const CustomUnorderedSet<OpGraph::vertex_descriptor>& feedback_last_vertices,
                               bool& moved_feedback_last_vertex);
+
+   /**
+    * Move an operation that ends in the step it starts to a later step, with its starting and ending times
+    * @param schedule is the schedule to change
+    * @param op is the operation to move
+    * @param cs is the new step; nothing changes when it is not after the current one
+    * @param feedback_last_vertices are the producers of the values carried to the next iteration
+    * @param moved_feedback_last_vertex is set when op is one of them
+    */
+   void move_later(Schedule& schedule, OpGraph::vertex_descriptor op, unsigned int cs,
+                   const CustomUnorderedSet<OpGraph::vertex_descriptor>& feedback_last_vertices,
+                   bool& moved_feedback_last_vertex) const;
 
    /// The used metric
    const ParametricListBased_Metric parametric_list_based_metric;

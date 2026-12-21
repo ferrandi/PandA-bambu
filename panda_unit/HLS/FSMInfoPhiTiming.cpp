@@ -11,6 +11,7 @@
 #include "HLS/hls_manager.hpp"
 #include "HLS/memory/memory.hpp"
 #include "HLS/memory/memory_allocation.hpp"
+#include "HLS/scheduling/parametric_list_based.hpp"
 #include "HLS/scheduling/schedule.hpp"
 #include "HLS/simulation/SimulationInformation.hpp"
 
@@ -127,4 +128,32 @@ BOOST_AUTO_TEST_CASE(fsm_phi_timing_accounts_for_dummy_source_state)
    BOOST_CHECK_EQUAL(fixture.evaluate(false), 7U);
    BOOST_CHECK_EQUAL(fixture.evaluate(true), 8U);
    BOOST_CHECK_EQUAL(fixture.evaluate(false, 3, 4), 8U);
+}
+
+BOOST_AUTO_TEST_CASE(loop_phi_feedback_window_boundaries)
+{
+   const auto check = [](unsigned phi, unsigned ii, unsigned first, unsigned last) {
+      BOOST_TEST_CONTEXT("PHI step " << phi << ", II " << ii)
+      {
+         const PhiFeedbackWindow window(phi, ii);
+         BOOST_CHECK_EQUAL(window.first, first);
+         BOOST_CHECK_EQUAL(window.last, last);
+         for(unsigned end = 0; end <= last + 1; ++end)
+         {
+            BOOST_TEST_CONTEXT("producer end " << end)
+            {
+               BOOST_CHECK_EQUAL(window.tooEarly(end), end < first);
+               BOOST_CHECK_EQUAL(window.tooLate(end), end > last);
+            }
+         }
+      }
+   };
+   check(0, 4, 0, 3);
+   check(1, 4, 4, 4);
+   check(3, 4, 4, 6);
+   check(4, 4, 4, 7);
+   check(5, 4, 8, 8);
+   check(7, 4, 8, 10);
+   check(3, 5, 5, 7);
+   check(2, 1, 2, 2);
 }
