@@ -1954,7 +1954,7 @@ namespace llvm
                         }
                         else
                         {
-                           LoadInst* newLoad = Builder.CreateLoad((*It)->getType(), *It, (*It)->getName() + ".val");
+                           LoadInst* newLoad = Builder.CreateLoad(AgTy, *It, (*It)->getName() + ".val");
                            Args.push_back(newLoad);
                         }
                      }

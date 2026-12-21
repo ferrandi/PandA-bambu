@@ -536,6 +536,14 @@ if(BUILD_TESTING AND TARGET clang_plugin_19_opt_openmp_task AND TARGET clang_plu
    set_tests_properties(openmp_task_passes PROPERTIES LABELS "frontend;openmp" TIMEOUT 120)
 endif()
 
+if(BUILD_TESTING AND TARGET clang_plugin_16_opt_openmp AND PANDA_CLANG16_EXE AND PANDA_CLANG16_LLVMOPT)
+   add_test(NAME openmp_captures_clang16
+      COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/panda_regressions/clang_plugins/openmp_parallel/test_captures.py"
+              --clang "${PANDA_CLANG16_EXE}" --opt "${PANDA_CLANG16_LLVMOPT}"
+              --plugin "$<TARGET_FILE:clang_plugin_16_opt_openmp>")
+   set_tests_properties(openmp_captures_clang16 PROPERTIES LABELS "frontend;openmp" TIMEOUT 60)
+endif()
+
 if(BUILD_TESTING AND TARGET clang_plugin_19_opt_openmp AND PANDA_CLANG19_EXE AND PANDA_CLANG19_LLVMOPT)
    add_test(NAME openmp_parallel_passes
       COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/panda_regressions/clang_plugins/openmp_parallel/test_openmp_parallel.py"
