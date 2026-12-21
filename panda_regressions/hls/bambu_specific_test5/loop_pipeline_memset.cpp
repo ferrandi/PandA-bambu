@@ -1,6 +1,6 @@
-/* memset and memcpy are expanded after the loops of a pipelined function or loop are unrolled: they are expanded
- * without loops there. A structure is set and copied field by field, without a loop, also elsewhere. The function is
- * selected with --top-fname, and the testbench with --extra-cc-options=-DLP_MEM_<variant>. Testbench:
+/* memset, memcpy and memmove are expanded after the loops of a pipelined function or loop are unrolled: they are
+ * expanded without loops there. A structure is set and copied field by field, without a loop, also elsewhere. The
+ * function is selected with --top-fname, and the testbench with --extra-cc-options=-DLP_MEM_<variant>. Testbench:
  * tb_loop_pipeline_memset.cpp. */
 
 /* pipelined function: the array zeroed with = {0} is set by stores, not by a loop */
@@ -42,4 +42,29 @@ extern "C" int lp_mem_struct(int x, struct lp_mem_record* out)
    s.b = x;
    *out = s;
    return s.a + s.c[(x + 1) & 3];
+}
+
+/* a structure copied into an element of a pointer argument: the interface takes accesses of one size, so it is not
+ * copied field by field */
+extern "C" int lp_mem_interface(struct lp_mem_record out[4], int i, int x)
+{
+   struct lp_mem_record s = {0};
+   s.c[x & 3] = x;
+   s.b = x;
+   out[i & 3] = s;
+   return s.a + s.b;
+}
+
+/* pipelined function: an overlapping memmove is expanded without a loop too */
+extern "C" int lp_mem_move(int x, unsigned c)
+{
+#pragma HLS pipeline II = 8
+   int buf[4];
+   for(int k = 0; k < 4; ++k)
+   {
+      buf[k] = x + k;
+   }
+   buf[c & 3] = c;
+   __builtin_memmove(buf + 1, buf, 3 * sizeof(int));
+   return buf[(c + 1) & 3] + buf[x & 3];
 }
