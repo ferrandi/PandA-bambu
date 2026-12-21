@@ -959,7 +959,27 @@ static void UnrollLoopsNestedInPipelinedLoops(ASTContext& ctx, Stmt* S, const Fu
 /**
  * @brief #pragma HLS pipeline [II=N] ...: function pipelining at function scope, loop pipelining inside a loop body.
  *
- * Design notes (documentation/loop_pipelining.md, "Implementation notes", has the full rationale):
+ * The loop form asks to pipeline the innermost for, while, do or range-based for loop whose body contains it: at
+ * exactly II=N (N > 0) or, bare or with II=0, at the smallest II the scheduler finds. Without the pragma the scheduler
+ * already tries every innermost loop whose body is one basic block after if-conversion and silently keeps the plain
+ * schedule when it fails; with it, a loop that cannot be pipelined is an error (parametric_list_based). The prefix
+ * may be HLS, hls or bambu, II is case-insensitive and may have spaces around '='; any other token, style, off and a
+ * second II included, is an "Unexpected token" error in the loop form. The pragma may be anywhere directly in a braced
+ * loop body or right before the single statement of an unbraced one. The loops nested in a pipelined loop are fully
+ * unrolled (UnrollLoopsNestedInPipelinedLoops). The next stages: plugin_loopPipelineBambu.cpp binds the annotation to
+ * its loop as bambu.pipeline metadata, dumpBambuIr.cpp writes it as pipeline_II on the blocks of the loop,
+ * and parametric_list_based schedules the loop. Tests: loop_pipeline_*.cpp in bambu_specific_test5.
+ *
+ * Limitations:
+ * - a loop that LLVM fully unrolls before scheduling loses the pragma silently;
+ * - in a member function defined inside its class the loop form is rejected (its tokens are read at class scope);
+ * - clang 8 and older take a function-scope pragma right after a loop whose last statement comes from a macro
+ *   expansion as a loop pragma (PrevTokenKind), and clang 4 and 5 also one right after an unbraced loop body
+ *   (IsBlockScope): compilation then stops with "Cannot bind pipeline annotation to loop";
+ * - clang 8 and older, C89/gnu89 only: a pragma in the unbraced body of an if that is itself the unbraced body of a
+ *   loop is taken as a loop pragma instead of being rejected (no token watcher to see the if before the ')').
+ *
+ * Design notes:
  *
  * - The decision is taken in HandlePragma, while the preprocessor reads the pragma, because the loop form must inject
  *   tokens there. At that point the parser is one token ahead: it is consuming the token just before the pragma, so

@@ -46,6 +46,14 @@ using namespace llvm;
       report_fatal_error(CREATE_FATAL_INFO(msg)); \
    } while(false)
 
+/*
+ * Second stage of the loop form of #pragma HLS pipeline (the first is PipelineHLSPragmaHandler in
+ * plugin_ASTAnalyzer.cpp). At the start of the optimization pipeline, each llvm.annotation call injected by the
+ * front-end is bound to the innermost loop that contains it as bambu.pipeline / bambu.pipeline.ii loop metadata and
+ * erased; a second pragma on a loop that already has the metadata is an error. The loop flattening of
+ * plugin_dumpBambuIrSSA.cpp keeps the metadata on a merged loop (PipelineKeepingLoopFlattenPass), and dumpBambuIr.cpp
+ * writes it as pipeline_II on the blocks of the loop.
+ */
 namespace
 {
    /// Returns false, leaving the loop unchanged, when the loop already has a pipeline hint

@@ -2782,7 +2782,10 @@ DesignFlowStep_Status parametric_list_based::InternalExec()
          }
       }
    }
-   /// a loop the user asked to pipeline (#pragma HLS pipeline in its body) must not be silently left out of LPBB
+   /// a loop the user asked to pipeline (#pragma HLS pipeline in its body) must not be silently left out of LPBB.
+   /// Without a request an innermost single-block loop gets the smallest feasible II, or silently the plain schedule;
+   /// a bare request gets the smallest feasible II, an II=N request exactly N, and failing either is an error. The II
+   /// found is logged ("II=N solution found for loop (BBx)") and written as a loop_<BB> node of bambu_results.xml
    for(const auto& loop : FB->getLoops()->getList())
    {
       if(loop->isReducible() && LPBB.count(loop->getHeader()))
