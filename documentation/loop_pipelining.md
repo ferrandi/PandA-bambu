@@ -85,6 +85,7 @@ file and line of the pragma.
 | `… not possible: the loop is irreducible` | the loop has more than one entry (e.g. a `goto` into its body) | restructure it as a loop with a single entry |
 | `… not possible: the loop body has N basic blocks` | the body keeps control flow Bambu cannot if-convert (e.g. `break`, conditional calls to non-inlined functions) | simplify the body or let the callee be inlined |
 | `Loop pipelining with II=N requested by the user for loop (BBx) not possible: the II must be a multiple of M because the loop calls f (pipelined with II=M), not N` | the loop body calls a function pipelined with II=M, and N is not a multiple of M (see Calls of pipelined functions) | use a multiple of M |
+| `Loop pipelining … not possible for loop (BBx): the loop calls f (pipelined with II=M) and can wait for g, which would put the calls out of phase` | the loop body calls a function pipelined with II=M and an operation of unbounded latency g (see Calls of pipelined functions); without a pragma this is a warning and the loop is not pipelined | move g out of the loop, or make its latency fixed |
 | `Loop pipelining with II=N requested by the user for loop (BBx) not possible: minII=M` | N is below the minimum II imposed by resources, multi-cycle operations or loop-carried dependencies | use `II>=M` |
 | `Loop pipelining with II=N requested by the user for loop (BBx) is not faster than the non-pipelined schedule (maxII=M)` | N is not shorter than the non-pipelined iteration: the hardware would be no faster than without the pragma | use `II<M` or the bare pragma |
 | `Loop pipelining with II=N requested by the user for loop (BBx) not possible` | no schedule with exactly II=N was found | try a larger II or the bare pragma |
@@ -111,7 +112,11 @@ the same time must therefore start a multiple of M cycles apart:
   Without a pragma, or with the bare pragma, the other II values are skipped;
   an explicit `II=N` that is not a multiple is an error;
 - outside pipelined loops, a call is delayed to the next cycle in phase with the
-  calls of the same function that are still running.
+  calls of the same function that are still running;
+- a loop that can wait for an operation of unbounded latency (a call of a
+  function whose latency is not fixed, a channel access) is not pipelined: the
+  calls in the pipeline would go on during the wait, and the next call would
+  start out of phase. With a pragma it is an error.
 
 The operands of a call are held for the M cycles in which the function reads
 them, so a call may start in any cycle of a stage of the loop.
@@ -283,11 +288,12 @@ The design decisions of the front-end stage:
   location.
 - **Calls of pipelined functions.** The caller holds the operands of every
   bounded unit with an initiation time above 1 (`INPUT_HOLD` cells, bound in
-  `mux_connection_binding`). For a function pipelined by bambu (a unit of the
-  work library with an initiation time M above 1) the loop branch may therefore
-  close a stage while the call is still in its initiation window
-  (`check_if_is_live_in_next_cycle`); library units keep the window. For such a
-  function `parametric_list_based` also keeps the phase: in a
+  `mux_connection_binding`), so the loop branch may close a stage while such a
+  unit is still in its initiation window (`check_if_is_live_in_next_cycle` with
+  `skip_held_windows`); the start of an operation of unbounded latency still
+  waits for the end of the window. For a function pipelined by bambu (a unit of
+  the work library with an initiation time M above 1)
+  `parametric_list_based` also keeps the phase: in a
   pipelined loop it tries only multiples of M and gives every call of the
   function the same start cycle modulo M; elsewhere it forbids a start at a
   cycle that is not a multiple of M after a call of the same function that is
@@ -310,4 +316,4 @@ groups one aspect, and each case is selected with `-DLP_<variant>`:
 | `loop_pipeline_position.cpp` | function vs loop pragma, rejected positions | `tb_loop_pipeline_sum.cpp` |
 | `loop_pipeline_binding.cpp` | innermost loop, two loops, outer loop with nested loops unrolled or not, the same request on an outer and a nested loop, perfect nest merged into one loop, loop split into a nest by the compiler, duplicate pragmas | `tb_loop_pipeline_binding.cpp` |
 | `loop_pipeline_scheduling.cpp` | scheduler errors, the useless-request and LP-BB-list warnings | `tb_loop_pipeline_sum.cpp`, inline values for `lp_short` |
-| `loop_pipeline_pipelined_callee.cpp` | calls of a function pipelined with II=3: loop II chosen by bambu, II=6, two calls per iteration, straight-line calls, II=4 rejected | `tb_loop_pipeline_callee.cpp` |
+| `loop_pipeline_pipelined_callee.cpp` | calls of a function pipelined with II=3: loop II chosen by bambu, II=6, two calls per iteration, straight-line calls, II=4 rejected, a loop that waits for a call of unbounded latency rejected with the pragma and not pipelined without | `tb_loop_pipeline_callee.cpp` |
