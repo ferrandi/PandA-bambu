@@ -132,8 +132,8 @@ function is synthesized again with a `stall_port` input, and then the loop. The 
 
 A stall freezes the state and the stages of the function and suppresses its
 register writes, memory requests and starts; its stallable units stall with it,
-and the results of its pipelined units that can arrive while it is frozen (those
-of operations that cross the start of a stage) are kept until it consumes them. These costs are paid only by a function that a loop
+and the results of its pipelined units that arrive while it is frozen are kept
+until it consumes them. These costs are paid only by a function that a loop
 stalls. Without a pragma, or with the bare pragma, the scheduler tries the II
 values in increasing order, so it stalls a function only when no multiple of M
 below the chosen II can be scheduled.
@@ -342,9 +342,9 @@ The design decisions of the front-end stage:
   fields to the stage table (the output that stalls the stallable units, and the
   outputs that a stall forces to zero), the Verilog and VHDL writers hold
   `present_state` and `present_stages` while it is high, and
-  `mux_connection_binding` binds a timed capture, as in a loop with wait states,
-  to every pipelined result whose operation crosses the start of a stage: a
-  caller stalls the function only at the start of a stage in a pattern. In the caller, `mux_connection_binding` drives the stall input of a
+  `mux_connection_binding` binds a timed capture to every pipelined result, as
+  in a loop with wait states: a caller that waits freezes the function in any of
+  its states. In the caller, `mux_connection_binding` drives the stall input of a
   unit stalled in a pattern with a selector of the unit, active in the states of
   the loop whose step, counted from the start of the call modulo the loop II, is
   at least k·M (`FSMInfo::stateData::lpStep`), and in the wait states; the other

@@ -1025,32 +1025,6 @@ void mux_connection_binding::create_connections()
       const bool has_start_port = fu_module && fu_module->find_member(START_PORT_NAME, port_o_K, fu_module);
       return !HLS->allocation_information->is_operation_bounded(data, op, fu_type) || has_start_port;
    };
-   // A caller stalls the function only between two stages, when the controller enters its first state: a result can
-   // arrive while the function is frozen only when its operation crosses the start of a stage.
-   std::map<unsigned int, unsigned int> bb_first_step;
-   if(external_stall)
-   {
-      for(const auto op : HLS->operations)
-      {
-         const auto bb_index = data.CGetNodeInfo(op).bb_index;
-         const auto step = HLS->Rsch->get_cstep(op).second;
-         const auto it = bb_first_step.find(bb_index);
-         if(it == bb_first_step.end() || step < it->second)
-         {
-            bb_first_step[bb_index] = step;
-         }
-      }
-   }
-   const auto crosses_stall = [&](const auto op) {
-      if(!external_stall)
-      {
-         return false;
-      }
-      const auto function_II = FB->get_initiation_time();
-      const auto start = HLS->Rsch->get_cstep(op).second;
-      const auto latency = HLS->Rsch->get_cstep_end(op).second - start;
-      return (start - bb_first_step.at(data.CGetNodeInfo(op).bb_index)) % function_II + latency >= function_II;
-   };
 
    for(const auto state : HLS->fsm_info->vertices())
    {
@@ -1063,7 +1037,7 @@ void mux_connection_binding::create_connections()
           std::any_of(state_info.startingOperations.begin(), state_info.startingOperations.end(), is_unbounded_command);
       for(const auto op : state_info.startingOperations)
       {
-         if(!crosses_stall(op) && !co_starts_unbounded &&
+         if(!external_stall && !co_starts_unbounded &&
             pipelined_wait_bbs.find(data.CGetNodeInfo(op).bb_index) == pipelined_wait_bbs.end())
          {
             continue;
@@ -1112,7 +1086,7 @@ void mux_connection_binding::create_connections()
       for(const auto op : state_info.startingOperations)
       {
          const auto bb_id = data.CGetNodeInfo(op).bb_index;
-         if(!crosses_stall(op) && !co_starts_unbounded && pipelined_wait_bbs.find(bb_id) == pipelined_wait_bbs.end())
+         if(!external_stall && !co_starts_unbounded && pipelined_wait_bbs.find(bb_id) == pipelined_wait_bbs.end())
          {
             continue;
          }
