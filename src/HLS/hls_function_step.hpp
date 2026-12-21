@@ -55,6 +55,9 @@ class HLSFunctionStep : public HLS_step
    /// The version of memory representation on which this step was applied
    unsigned int memory_version;
 
+   /// The version of the hardware requests of the callers on which this step was applied
+   unsigned int hls_version;
+
    void ComputeRelationships(DesignFlowStepSet& design_flow_step_set,
                              const DesignFlowStep::RelationshipType relationship_type) override;
 

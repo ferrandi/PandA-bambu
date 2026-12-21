@@ -220,6 +220,12 @@ class FunctionBehavior
    /// true when functional pipelining uses STP style
    bool is_stallable_pipelined_function;
 
+   /// true when a caller needs to stall the pipelined function, so its controller gets a stall input
+   bool pipeline_stall_port;
+
+   /// version of the requests that callers made on the hardware of this function (see pipeline_stall_port)
+   unsigned int hls_version;
+
    /// initiation time of the pipelined function
    unsigned initiation_time;
 
@@ -636,6 +642,38 @@ class FunctionBehavior
    bool is_stp() const
    {
       return is_stallable_pipelined_function;
+   }
+
+   /**
+    * @return true when the controller of the pipelined function has a stall input
+    */
+   bool has_pipeline_stall_port() const
+   {
+      return pipeline_stall_port;
+   }
+
+   /**
+    * Ask for a stall input on the controller of the pipelined function. The HLS steps of the function are executed
+    * again, and so are those of its callers.
+    * @return true when the request is new
+    */
+   bool request_pipeline_stall_port()
+   {
+      if(pipeline_stall_port)
+      {
+         return false;
+      }
+      pipeline_stall_port = true;
+      ++hls_version;
+      return true;
+   }
+
+   /**
+    * @return the version of the requests that callers made on the hardware of this function
+    */
+   unsigned int GetHLSVersion() const
+   {
+      return hls_version;
    }
 
    unsigned int get_initiation_time() const

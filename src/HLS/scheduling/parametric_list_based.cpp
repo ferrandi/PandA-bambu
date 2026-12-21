@@ -32,6 +32,7 @@
 
 #include "ASLAP.hpp"
 #include "DAG_SSSP.hpp"
+#include "FSMInfo.hpp"
 #include "Parameter.hpp"
 #include "allocation.hpp"
 #include "allocation_information.hpp"
@@ -58,6 +59,7 @@
 #include "memory.hpp"
 #include "schedule.hpp"
 #include "string_manipulation.hpp"
+#include "structural_manager.hpp"
 #include "structural_objects.hpp"
 #include "technology_manager.hpp"
 #include "technology_node.hpp"
@@ -341,7 +343,8 @@ parametric_list_based::parametric_list_based(const ParameterConstRef _parameters
       flow_graph(_HLSMgr->CGetFunctionBehavior(_funId)->GetOpGraph(FunctionBehavior::FLSAODG)),
       flow_graph_with_feedbacks(_HLSMgr->CGetFunctionBehavior(_funId)->GetOpGraph(FunctionBehavior::FFLSAODG)),
       ending_time(&_HLSMgr->CGetFunctionBehavior(_funId)->GetOpGraphsCollection()),
-      clock_cycle(0.0)
+      clock_cycle(0.0),
+      current_LP_II(0)
 {
    debug_level = parameters->get_class_debug_level(GET_CLASS(*this));
 }
@@ -351,6 +354,9 @@ void parametric_list_based::Initialize()
    SchedulingStep::Initialize();
    const auto FB = HLSMgr->CGetFunctionBehavior(funId);
    ending_time = OpVertexMap<double>(&FB->GetOpGraphsCollection());
+   current_LP_II = 0;
+   stalled_fu_types.clear();
+   stall_requests.clear();
 }
 
 static bool has_element_in_common(const std::set<std::string>& set1, const std::set<std::string>& set2)
@@ -967,6 +973,9 @@ bool parametric_list_based::exec(
 
    /// The scheduling
    auto& schedule = *HLS->Rsch;
+
+   /// the stalled calls (see StalledCycles) depend on the II of the loop
+   current_LP_II = LPBB_predicate ? LP_II : 0U;
 
    /// Current ASAP
    vertex2obj<unsigned int> current_ASAP;
@@ -1943,6 +1952,10 @@ bool parametric_list_based::exec(
                if(const auto phase_II = PipelinedFunctionII(current_vertex, fu_type); phase_II > 1u)
                {
                   start_phase.emplace(fu_type, current_cycle % phase_II);
+                  if(LPBB_predicate && stalled_fu_types.count(fu_type))
+                  {
+                     schedule.AddStalledPipelinedCall(current_vertex, LP_II, phase_II);
+                  }
                }
                starting_time[current_vertex] = current_starting_time;
                if(!is_current_vertex_bounded &&
@@ -2514,7 +2527,8 @@ void parametric_list_based::compute_exec_stage_time(const unsigned int fu_type, 
        parameters->getOption<double>(OPT_scheduling_mux_margins) * HLS->allocation_information->mux_time_unit(32);
 
    /// corrections for the memory controllers
-   unsigned int n_cycles = std::max(1u, HLS->allocation_information->get_cycles(fu_type, v, flow_graph));
+   unsigned int n_cycles =
+       std::max(1u, StalledCycles(fu_type, HLS->allocation_information->get_cycles(fu_type, v, flow_graph)));
    if((HLS->allocation_information->is_indirect_access_memory_unit(fu_type)) &&
       op_execution_time + setup_hold_time >= clock_cycle * n_cycles)
    {
@@ -2591,6 +2605,103 @@ unsigned int parametric_list_based::PipelinedFunctionII(OpGraph::vertex_descript
    }
    const auto II = HLS->allocation_information->get_initiation_time(fu_type, op);
    return II > 1u ? II : 0u;
+}
+
+unsigned int parametric_list_based::StalledCycles(unsigned int fu_type, unsigned int cycles) const
+{
+   const auto stalled = stalled_fu_types.find(fu_type);
+   if(stalled == stalled_fu_types.end() || cycles == 0 || current_LP_II == 0)
+   {
+      return cycles;
+   }
+   const auto active_cycles = (current_LP_II / stalled->second) * stalled->second;
+   THROW_ASSERT(active_cycles, "the II of the loop is below the II of the function");
+   /// the last cycle of the call is its (cycles-1)-th active cycle
+   return ((cycles - 1) / active_cycles) * current_LP_II + (cycles - 1) % active_cycles + 1;
+}
+
+unsigned int parametric_list_based::CalledFunction(unsigned int fu_type) const
+{
+   const auto fu_name = HLS->allocation_information->get_fu_name(fu_type);
+   if(fu_name.second != WORK_LIBRARY)
+   {
+      return 0;
+   }
+   for(const auto called : HLSMgr->CGetCallGraphManager().get_called_by(funId))
+   {
+      const auto called_HLS = HLSMgr->get_HLS(called);
+      if(called_HLS && called_HLS->top && called_HLS->top->get_circ() &&
+         called_HLS->top->get_circ()->get_typeRef()->id_type == fu_name.first)
+      {
+         return called;
+      }
+   }
+   return 0;
+}
+
+std::string parametric_list_based::StallUnsupportedReason(unsigned int function_id) const
+{
+   if(!function_id)
+   {
+      return "the function is not known";
+   }
+   const auto called_FB = HLSMgr->CGetFunctionBehavior(function_id);
+   const auto called_HLS = HLSMgr->get_HLS(function_id);
+   if(!called_FB->is_function_pipelined() || called_FB->is_stp())
+   {
+      return "it is not a free-running pipeline";
+   }
+   if(called_FB->GetOMPInfo() && called_FB->GetOMPInfo()->context_count > 1U)
+   {
+      return "it has more than one context";
+   }
+   if(!called_HLS || !called_HLS->fsm_info || !called_HLS->Rfu || !called_HLS->allocation_information)
+   {
+      return "it is not synthesized yet";
+   }
+   if(called_HLS->fsm_info->hasDummyState)
+   {
+      return "it waits for operations of unbounded latency";
+   }
+   const auto called_graph = called_FB->GetOpGraph(FunctionBehavior::CFG);
+   for(const auto op : called_HLS->operations)
+   {
+      const auto fu_type = called_HLS->Rfu->get_assign(op);
+      const auto fu_name = called_HLS->allocation_information->get_fu_name(fu_type);
+      if(fu_name.second == WORK_LIBRARY)
+      {
+         return "it calls " + fu_name.first;
+      }
+      /// a multi-cycle unit with a start port of its own keeps running while the function is frozen
+      const auto fu = GetPointer<functional_unit>(called_HLS->allocation_information->get_fu(fu_type));
+      const auto fu_module = fu && fu->CM ? fu->CM->get_circ() : structural_objectRef();
+      if(fu_module && fu_module->find_member(START_PORT_NAME, port_o_K, fu_module) &&
+         called_HLS->allocation_information->get_initiation_time(fu_type, op) == 0 &&
+         called_HLS->allocation_information->get_cycles(fu_type, op, called_graph) > 1 &&
+         !called_HLS->allocation_information->is_stallable(fu_type))
+      {
+         return "it uses " + fu_name.first + ", which cannot be stalled";
+      }
+   }
+   return "";
+}
+
+void parametric_list_based::ComputeRelationships(DesignFlowStepSet& relationship,
+                                                 const DesignFlowStep::RelationshipType relationship_type)
+{
+   if(relationship_type == INVALIDATION_RELATIONSHIP)
+   {
+      /// the HLS of each function that got a stall input is executed again, and then the one of this function
+      const auto design_flow_graph = design_flow_manager.CGetDesignFlowGraph();
+      for(const auto function_id : stall_requests)
+      {
+         const auto step = design_flow_manager.GetDesignFlowStep(HLSFunctionStep::ComputeSignature(
+             HLSFlowStep_Type::ALLOCATION, HLSFlowStepSpecializationConstRef(), function_id));
+         THROW_ASSERT(step != DesignFlowGraph::null_vertex(), "the allocation of the stalled function is missing");
+         relationship.insert(design_flow_graph->CGetNodeInfo(step)->design_flow_step);
+      }
+   }
+   SchedulingStep::ComputeRelationships(relationship, relationship_type);
 }
 
 bool parametric_list_based::BB_update_resources_use(unsigned int& used_resources, const unsigned int fu_type) const
@@ -2860,26 +2971,29 @@ DesignFlowStep_Status parametric_list_based::InternalExec()
       }
       /// some simple checks to avoid waste of time
       unsigned minIIBC = 1;
-      /// The II of the loop must be a multiple of the II of each pipelined function called in the loop body. The
-      /// controller of such a function runs its stages in a cycle of II states and takes a new start only in the first
-      /// one: a start II_loop cycles after the previous one, while that one is still running, would be out of phase.
+      /// The controller of a pipelined function called in the loop body runs its stages in a cycle of II states and
+      /// takes a new start only in the first one: a start II_loop cycles after the previous one, while that one is
+      /// still running, would be out of phase. Either II_loop is a multiple of the II of the function, or the loop
+      /// stalls the function in the cycles in excess: then the function gets a stall input (see StalledCycles).
+      /// IIMultiple is the lcm of the II of the functions that the loop cannot stall.
       unsigned IIMultiple = 1;
       std::string IIMultipleReason;
+      /// the units of the functions that the loop can stall, with their II
+      std::map<unsigned int, unsigned int> stallable_fu_types;
       if(isLPBB)
       {
+         std::map<unsigned int, std::pair<unsigned int, unsigned int>> pipelined_calls;
          for(auto op : operations)
          {
             unsigned int fu_type = HLS->allocation_information->GetFuType(op);
             if(HLS->allocation_information->is_operation_bounded(op_graph, op, fu_type))
             {
                const auto II = HLS->allocation_information->get_initiation_time(fu_type, op);
-               if(II > 1 && HLS->allocation_information->get_fu_name(fu_type).second == WORK_LIBRARY &&
-                  IIMultiple % II != 0)
+               if(II > 1 && HLS->allocation_information->get_fu_name(fu_type).second == WORK_LIBRARY)
                {
-                  IIMultiple = std::lcm(IIMultiple, II);
-                  IIMultipleReason += std::string(IIMultipleReason.empty() ? "" : ", ") +
-                                      HLS->allocation_information->get_fu_name(fu_type).first +
-                                      " (pipelined with II=" + STR(II) + ")";
+                  auto& calls = pipelined_calls[fu_type];
+                  calls.first = II;
+                  ++calls.second;
                }
                auto latency = II == 0 ? HLS->allocation_information->get_cycles(fu_type, op, op_graph) : II;
                minIIBC = std::max(minIIBC, latency);
@@ -2890,6 +3004,26 @@ DesignFlowStep_Status parametric_list_based::InternalExec()
                       "---  Minimum II=" + STR(latency) + " for (BB" + STR(BBI.block->number) +
                           ") due to multi-cycles operations: " + HLS->allocation_information->get_string_name(fu_type));
                }
+            }
+         }
+         for(const auto& [fu_type, calls] : pipelined_calls)
+         {
+            const auto [II, n_calls] = calls;
+            /// with more calls per iteration their starts would need distinct slots in the cycles in which the
+            /// function runs
+            const auto reason = FB->is_function_pipelined() ? std::string("the caller is a pipelined function") :
+                                n_calls > 1                 ? std::string("the loop calls it more than once") :
+                                                              StallUnsupportedReason(CalledFunction(fu_type));
+            if(reason.empty())
+            {
+               stallable_fu_types[fu_type] = II;
+            }
+            else if(IIMultiple % II != 0)
+            {
+               IIMultiple = std::lcm(IIMultiple, II);
+               IIMultipleReason += std::string(IIMultipleReason.empty() ? "" : ", ") +
+                                   HLS->allocation_information->get_fu_name(fu_type).first +
+                                   " (pipelined with II=" + STR(II) + ", which the loop cannot stall: " + reason + ")";
             }
          }
       }
@@ -2948,6 +3082,15 @@ DesignFlowStep_Status parametric_list_based::InternalExec()
             /// scheduled
             const auto try_II = [&](unsigned II) {
                PRINT_DBG_MEX(DEBUG_LEVEL_VERBOSE, debug_level, "  .trying II=" + STR(II));
+               /// the functions whose II does not divide II are stalled
+               stalled_fu_types.clear();
+               for(const auto& [fu_type, function_II] : stallable_fu_types)
+               {
+                  if(II % function_II != 0)
+                  {
+                     stalled_fu_types[fu_type] = function_II;
+                  }
+               }
                bool res_sched = false;
                do
                {
@@ -2960,12 +3103,31 @@ DesignFlowStep_Status parametric_list_based::InternalExec()
                if(!res_sched)
                {
                   clean_sched();
+                  stalled_fu_types.clear();
                   return false;
                }
                INDENT_OUT_MEX(
                    OUTPUT_LEVEL_MINIMUM, output_level,
                    "---  II=" + STR(II) + " solution found" +
                        (FB->is_function_pipelined() ? "" : (" for loop (BB" + STR(BBI.block->number) + ")")));
+               for(const auto& [fu_type, function_II] : stalled_fu_types)
+               {
+                  const auto called = CalledFunction(fu_type);
+                  THROW_ASSERT(called, "unexpected stalled unit");
+                  INDENT_OUT_MEX(OUTPUT_LEVEL_MINIMUM, output_level,
+                                 "---  The loop (BB" + STR(BBI.block->number) + ") stalls " +
+                                     HLS->allocation_information->get_fu_name(fu_type).first +
+                                     " (pipelined with II=" + STR(function_II) + ") for " + STR(II % function_II) +
+                                     " cycles out of every " + STR(II));
+                  if(HLSMgr->GetFunctionBehavior(called)->request_pipeline_stall_port())
+                  {
+                     INDENT_OUT_MEX(OUTPUT_LEVEL_MINIMUM, output_level,
+                                    "---  " + HLS->allocation_information->get_fu_name(fu_type).first +
+                                        " is synthesized again with a stall input");
+                     stall_requests.insert(called);
+                  }
+               }
+               stalled_fu_types.clear();
                HLS->Rsch->AddLoopPipelinedInfor(BBI.block->number, II);
                return true;
             };

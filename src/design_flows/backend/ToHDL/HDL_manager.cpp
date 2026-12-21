@@ -1104,7 +1104,7 @@ void HDL_manager::write_fsm(const language_writerRef writer, const structural_ob
    {
       PRINT_DBG_MEX(DEBUG_LEVEL_VERBOSE, debug_level, "write stage declaration");
       const auto StageVec = string_to_container<std::vector<std::string>>(fsm_stage_i, "|", false);
-      THROW_ASSERT(StageVec.size() == 4, "unexpected stage format");
+      THROW_ASSERT(StageVec.size() == 4 || StageVec.size() == 6, "unexpected stage format");
       writer->write_stage_declaration(cir, std::stoi(StageVec.at(0)));
    }
 
@@ -1122,7 +1122,7 @@ void HDL_manager::write_fsm(const language_writerRef writer, const structural_ob
    {
       PRINT_DBG_MEX(DEBUG_LEVEL_VERBOSE, debug_level, "write the present_stages update");
       const auto StageVec = string_to_container<std::vector<std::string>>(fsm_stage_i, "|", false);
-      THROW_ASSERT(StageVec.size() == 4, "unexpected stage format");
+      THROW_ASSERT(StageVec.size() == 4 || StageVec.size() == 6, "unexpected stage format");
       writer->write_present_stages_update(cir, reset_port, clock_port,
                                           parameters->getOption<std::string>(OPT_reset_type), start_port,
                                           std::stoi(StageVec.at(0)));

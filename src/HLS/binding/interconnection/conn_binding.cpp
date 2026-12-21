@@ -286,6 +286,38 @@ generic_objRef conn_binding::bind_stallable_fu_input(const generic_objRef fu_uni
    return stallable_selector;
 }
 
+generic_objRef conn_binding::bind_own_stall_selector(const generic_objRef fu_unit)
+{
+   THROW_ASSERT(fu_unit, "Stallable FU binding requires a unit");
+   const auto own = own_stall_selectors.find(fu_unit);
+   if(own != own_stall_selectors.end())
+   {
+      return own->second;
+   }
+   const auto group =
+       generic_objRef(new generic_obj(generic_obj::CONNECTION_ELEMENT, "stall_" + fu_unit->get_string()));
+   const auto selector = bind_selector_port(IN, commandport_obj::SELECTOR, group, 0);
+   own_stall_selectors.emplace(fu_unit, selector);
+   if(std::find(stallable_fu_units.begin(), stallable_fu_units.end(), fu_unit) == stallable_fu_units.end())
+   {
+      stallable_fu_units.push_back(fu_unit);
+   }
+   return selector;
+}
+
+bool conn_binding::is_launch_element(const generic_objRef& elem) const
+{
+   for(const auto& capture : timed_captures)
+   {
+      if(capture.second == elem)
+      {
+         return true;
+      }
+   }
+   return std::any_of(input_hold_groups.begin(), input_hold_groups.end(),
+                      [&](const InputHoldGroup& group) { return group.selector == elem; });
+}
+
 bool conn_binding::is_stallable_fu_bound(const generic_objRef fu_unit) const
 {
    return std::find(stallable_fu_units.begin(), stallable_fu_units.end(), fu_unit) != stallable_fu_units.end();
@@ -569,12 +601,14 @@ void conn_binding::connect_stallable_fu_inputs(const structural_managerRef SM)
    {
       return;
    }
-   THROW_ASSERT(stallable_selector, "Stallable FU inputs have no shared selector");
-   const auto selector = stallable_selector->get_structural_obj();
-   THROW_ASSERT(selector, "Stallable FU selector was not materialized");
    std::set<structural_objectRef> connected_stall_inputs;
    for(const auto& fu_unit : stallable_fu_units)
    {
+      const auto own = own_stall_selectors.find(fu_unit);
+      const auto selector_obj = own != own_stall_selectors.end() ? own->second : stallable_selector;
+      THROW_ASSERT(selector_obj, "Stallable FU " + fu_unit->get_string() + " has no stall selector");
+      const auto selector = selector_obj->get_structural_obj();
+      THROW_ASSERT(selector, "Stallable FU selector was not materialized");
       const auto fu_module_ref = fu_unit->get_structural_obj();
       const auto fu_module = GetPointer<module_o>(fu_module_ref);
       if(!fu_module)

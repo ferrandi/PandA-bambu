@@ -197,6 +197,13 @@ DesignFlowStep_Status top_entity::InternalExec()
    }
    PRINT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level, "\tStart signal added!");
 
+   /// stall input of a pipelined function that a caller stalls
+   if(const auto controller_stall = controller_circuit->find_member(STALL_PORT_NAME, port_o_K, controller_circuit))
+   {
+      const auto stall_obj = SM->add_port(STALL_PORT_NAME, port_o::IN, circuit, bool_type);
+      SM->add_connection(stall_obj, controller_stall);
+   }
+
    PRINT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level, "\tStart adding Done signal...");
    /// add done port
    const auto done_obj = SM->add_port(DONE_PORT_NAME, port_o::OUT, circuit, bool_type);

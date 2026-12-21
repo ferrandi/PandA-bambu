@@ -184,6 +184,35 @@ class parametric_list_based : public SchedulingStep
     */
    unsigned int PipelinedFunctionII(OpGraph::vertex_descriptor op, unsigned int fu_type) const;
 
+   /// II of the pipelined loop being scheduled (0 outside loop pipelining)
+   unsigned int current_LP_II;
+
+   /// units running a call of a pipelined function that the loop being scheduled stalls, with the II of the function:
+   /// the II of the loop is not a multiple of it
+   std::map<unsigned int, unsigned int> stalled_fu_types;
+
+   /// functions that get a stall input because of this schedule: their HLS steps are executed again
+   CustomOrderedSet<unsigned int> stall_requests;
+
+   /**
+    * The latency of a call on fu_type when the loop being scheduled stalls the function. Out of every current_LP_II
+    * cycles, the function runs k*II cycles (k = floor(current_LP_II/II)) and is frozen in the others.
+    * @param fu_type is the unit of the call
+    * @param cycles is the latency of the function
+    * @return the latency of the call
+    */
+   unsigned int StalledCycles(unsigned int fu_type, unsigned int cycles) const;
+
+   /**
+    * @return the function implemented by fu_type, when it is a function synthesized by bambu, 0 otherwise
+    */
+   unsigned int CalledFunction(unsigned int fu_type) const;
+
+   /**
+    * @return why a pipelined loop cannot stall the pipelined function function_id, empty when it can
+    */
+   std::string StallUnsupportedReason(unsigned int function_id) const;
+
    /**
     * Adds the vertex v to the priority queues
     * @param priority_queue stores ready operations ordered by priority
@@ -233,6 +262,12 @@ class parametric_list_based : public SchedulingStep
        bool unbounded_RW, bool seeMulticycle, bool capture_protected_result, bool is_current_vertex_bounded);
 
    HLSRelationships ComputeHLSRelationships(const DesignFlowStep::RelationshipType relationship_type) const override;
+
+   /**
+    * Invalidate the HLS of the functions in stall_requests, so that they are synthesized again with a stall input
+    */
+   void ComputeRelationships(DesignFlowStepSet& relationship,
+                             const DesignFlowStep::RelationshipType relationship_type) override;
 
    /**
     * @brief compute_function_topological_order compute reachable function topological order

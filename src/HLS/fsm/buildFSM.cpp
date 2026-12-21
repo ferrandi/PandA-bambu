@@ -619,6 +619,7 @@ DesignFlowStep_Status buildFSM::InternalExec()
                {
                   auto& state_data = fsm_info->getState(s_cur.at(ids));
                   state_data.isPrologue = is_prologue;
+                  state_data.lpStep = l - min_cstep;
                }
             }
 

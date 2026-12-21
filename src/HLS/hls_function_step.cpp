@@ -56,7 +56,8 @@ HLSFunctionStep::HLSFunctionStep(const ParameterConstRef _Param, const HLS_manag
       funId(_funId),
       bb_version(0),
       bitvalue_version(0),
-      memory_version(0)
+      memory_version(0),
+      hls_version(0)
 {
    THROW_ASSERT(funId, "unexpected case");
 }
@@ -85,7 +86,8 @@ bool HLSFunctionStep::HasToBeExecuted() const
    }
    const auto FB = HLSMgr->GetFunctionBehavior(funId);
    if(!bb_version || !bitvalue_version || !memory_version || bb_version != FB->GetBBVersion() ||
-      bitvalue_version != FB->GetBitValueVersion() || memory_version != HLSMgr->GetMemVersion())
+      bitvalue_version != FB->GetBitValueVersion() || memory_version != HLSMgr->GetMemVersion() ||
+      hls_version != FB->GetHLSVersion())
    {
       return true;
    }
@@ -193,7 +195,8 @@ DesignFlowStep_Status HLSFunctionStep::Exec()
    const auto FB = HLSMgr->GetFunctionBehavior(funId);
    bb_version = FB->GetBBVersion();
    bitvalue_version = FB->GetBitValueVersion();
-   curr_ver[funId] = bb_version + bitvalue_version;
+   hls_version = FB->GetHLSVersion();
+   curr_ver[funId] = bb_version + bitvalue_version + hls_version;
    memory_version = HLSMgr->GetMemVersion();
    const auto called_functions = HLSMgr->CGetCallGraphManager().GetReachedFunctionsFrom(funId);
    last_ver_sum = compute_sum(curr_ver, called_functions);

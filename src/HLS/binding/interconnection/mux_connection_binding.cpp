@@ -868,11 +868,56 @@ void mux_connection_binding::create_connections()
    const auto bus_addr_bitsize = HLSMgr->get_address_bitsize();
    HLS->Rconn = conn_bindingRef(conn_binding::create_conn_binding(HLSMgr, HLS, BH, parameters));
 
-   // FRP advances pipeline stages outside the dummy-state FSM selector.
-   const bool fsm_stall_supported = !FB->is_function_pipelined() || FB->is_stp();
+   // FRP advances pipeline stages outside the dummy-state FSM selector, unless a caller stalls the function: then a
+   // stall freezes the whole pipeline, and the stallable units stall with it.
+   const bool external_stall = FB->is_function_pipelined() && !FB->is_stp() && FB->has_pipeline_stall_port();
+   const bool fsm_stall_supported = !FB->is_function_pipelined() || FB->is_stp() || external_stall;
    generic_objRef stall_selector;
    if(fsm_stall_supported)
    {
+      /// the units running a call of a pipelined function that a pipelined loop stalls: they stall in a pattern of
+      /// their own, so they get a stall selector of their own
+      std::map<generic_objRef, std::set<FSMInfo::state_descriptor>> stall_patterns;
+      const auto& stalled_calls = HLS->Rsch->CGetStalledPipelinedCalls();
+      if(!stalled_calls.empty())
+      {
+         /// the window step at which each stalled call starts
+         std::map<OpGraph::vertex_descriptor, unsigned> start_step;
+         for(const auto state : HLS->fsm_info->vertices())
+         {
+            const auto& state_info = HLS->fsm_info->getState(state);
+            for(const auto op : state_info.startingOperations)
+            {
+               if(stalled_calls.count(op) && !state_info.isDummy)
+               {
+                  start_step[op] = state_info.stepIn.at(op);
+               }
+            }
+         }
+         for(const auto& [op, IIs] : stalled_calls)
+         {
+            const auto [loop_II, function_II] = IIs;
+            THROW_ASSERT(start_step.count(op), "stalled call is never started");
+            /// the function runs k*function_II cycles out of every loop_II, starting with the call, and is frozen in
+            /// the others; all the calls in the pipeline have the same phase
+            const auto active_cycles = (loop_II / function_II) * function_II;
+            const auto bb_index = data.CGetNodeInfo(op).bb_index;
+            auto& pattern = stall_patterns[HLS->Rfu->get(op)];
+            for(const auto state : HLS->fsm_info->vertices())
+            {
+               const auto& state_info = HLS->fsm_info->getState(state);
+               if(state_info.isDummy || !state_info.isPipelinedState || state_info.bbId != bb_index)
+               {
+                  continue;
+               }
+               const auto offset = (state_info.lpStep + loop_II - start_step.at(op) % loop_II) % loop_II;
+               if(offset >= active_cycles)
+               {
+                  pattern.insert(state);
+               }
+            }
+         }
+      }
       for(const auto fu_type : HLS->Rfu->get_allocation_list())
       {
          if(!HLS->allocation_information->is_stallable(fu_type))
@@ -882,6 +927,22 @@ void mux_connection_binding::create_connections()
          for(unsigned int fu_num = 0; fu_num < HLS->Rfu->get_number(fu_type); ++fu_num)
          {
             const auto fu_unit = HLS->Rfu->get(fu_type, fu_num);
+            const auto pattern = stall_patterns.find(fu_unit);
+            if(pattern != stall_patterns.end())
+            {
+               const auto own_selector = HLS->Rconn->bind_own_stall_selector(fu_unit);
+               for(const auto state : HLS->fsm_info->vertices())
+               {
+                  if(HLS->fsm_info->getState(state).isDummy || pattern->second.count(state))
+                  {
+                     GetPointer<commandport_obj>(own_selector)
+                         ->add_activation(commandport_obj::transition(
+                             state, FSMInfo::invalidState,
+                             commandport_obj::data_operation_pair(0, OpGraph::null_vertex())));
+                  }
+               }
+               continue;
+            }
             const auto fu_stall_selector = HLS->Rconn->bind_stallable_fu_input(fu_unit);
             THROW_ASSERT(!stall_selector || stall_selector == fu_stall_selector,
                          "Stallable functional units must share one pipeline-stall selector");
@@ -964,6 +1025,32 @@ void mux_connection_binding::create_connections()
       const bool has_start_port = fu_module && fu_module->find_member(START_PORT_NAME, port_o_K, fu_module);
       return !HLS->allocation_information->is_operation_bounded(data, op, fu_type) || has_start_port;
    };
+   // A caller stalls the function only between two stages, when the controller enters its first state: a result can
+   // arrive while the function is frozen only when its operation crosses the start of a stage.
+   std::map<unsigned int, unsigned int> bb_first_step;
+   if(external_stall)
+   {
+      for(const auto op : HLS->operations)
+      {
+         const auto bb_index = data.CGetNodeInfo(op).bb_index;
+         const auto step = HLS->Rsch->get_cstep(op).second;
+         const auto it = bb_first_step.find(bb_index);
+         if(it == bb_first_step.end() || step < it->second)
+         {
+            bb_first_step[bb_index] = step;
+         }
+      }
+   }
+   const auto crosses_stall = [&](const auto op) {
+      if(!external_stall)
+      {
+         return false;
+      }
+      const auto function_II = FB->get_initiation_time();
+      const auto start = HLS->Rsch->get_cstep(op).second;
+      const auto latency = HLS->Rsch->get_cstep_end(op).second - start;
+      return (start - bb_first_step.at(data.CGetNodeInfo(op).bb_index)) % function_II + latency >= function_II;
+   };
 
    for(const auto state : HLS->fsm_info->vertices())
    {
@@ -976,7 +1063,8 @@ void mux_connection_binding::create_connections()
           std::any_of(state_info.startingOperations.begin(), state_info.startingOperations.end(), is_unbounded_command);
       for(const auto op : state_info.startingOperations)
       {
-         if(!co_starts_unbounded && pipelined_wait_bbs.find(data.CGetNodeInfo(op).bb_index) == pipelined_wait_bbs.end())
+         if(!crosses_stall(op) && !co_starts_unbounded &&
+            pipelined_wait_bbs.find(data.CGetNodeInfo(op).bb_index) == pipelined_wait_bbs.end())
          {
             continue;
          }
@@ -1024,7 +1112,7 @@ void mux_connection_binding::create_connections()
       for(const auto op : state_info.startingOperations)
       {
          const auto bb_id = data.CGetNodeInfo(op).bb_index;
-         if(!co_starts_unbounded && pipelined_wait_bbs.find(bb_id) == pipelined_wait_bbs.end())
+         if(!crosses_stall(op) && !co_starts_unbounded && pipelined_wait_bbs.find(bb_id) == pipelined_wait_bbs.end())
          {
             continue;
          }
