@@ -2136,6 +2136,9 @@ bool parametric_list_based::exec(
       /// update_Infeasible grants (max_iteration_latency + LP_II attempts); the bound keeps the retries finite
       const auto max_tabu_start = initialCycle + max_iteration_latency + LP_II;
       auto moved_feedback_last_vertex = false;
+      /// every value carried from iteration i to iteration i+1 must be ready when its user starts, LP_II cycles
+      /// later; minII counts such a value only through a path, inside the iteration, from its user back to its
+      /// producer, so without one a schedule at LP_II can still violate it: check every pair here
       bool restart_fb_check = false;
       do
       {
@@ -2288,7 +2291,8 @@ bool parametric_list_based::exec(
       /// first <= s <= o + II - 1, where first is o for r = 0 and the next stage boundary after o otherwise. A producer
       /// that ends too early is postponed and the iteration scheduled again. The upper bound is the check above,
       /// checked again here: moving a PHI there can make it end too late for a PHI it feeds whose pair was already
-      /// checked.
+      /// checked. A PHI moved in place up to its first user can be off a stage boundary; it moved there because its
+      /// producer ends at the next boundary or later, so for it the lower bound is a safeguard.
       auto body_start = std::numeric_limits<unsigned>::max();
       for(const auto op : Operations)
       {
@@ -2305,9 +2309,9 @@ bool parametric_list_based::exec(
             continue;
          }
          const auto phi_step = schedule.get_cstep(first_vertex).second - body_start;
-         const auto first_step = phi_step % LP_II == 0 ? phi_step : (phi_step / LP_II + 1) * LP_II;
+         const PhiFeedbackWindow window(phi_step, LP_II);
          const auto end_step = schedule.get_cstep_end(last_vertex).second - body_start;
-         if(end_step > phi_step + LP_II - 1)
+         if(window.tooLate(end_step))
          {
             INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
                            "PHI " + flow_graph.CGetNodeInfo(first_vertex).vertex_name + " at step " + STR(phi_step) +
@@ -2315,14 +2319,14 @@ bool parametric_list_based::exec(
             tabu_table.clear();
             return false;
          }
-         if(end_step < first_step)
+         if(window.tooEarly(end_step))
          {
             INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
                            "PHI " + flow_graph.CGetNodeInfo(first_vertex).vertex_name + " at step " + STR(phi_step) +
-                               ": its producer ends at step " + STR(end_step) + ", before step " + STR(first_step));
+                               ": its producer ends at step " + STR(end_step) + ", before step " + STR(window.first));
             /// a PHI producer is left alone, since its own step decides which copy it reads
             const auto n_cycles = 1 + end_step + body_start - schedule.get_cstep(last_vertex).second;
-            const auto start = first_step + body_start + 1 - n_cycles;
+            const auto start = window.first + body_start + 1 - n_cycles;
             if((flow_graph.CGetNodeInfo(last_vertex).node_type & (TYPE_PHI | TYPE_VPHI)) == 0 &&
                start <= max_tabu_start && (!tabu_table.count(last_vertex) || tabu_table.at(last_vertex) < start))
             {
