@@ -232,7 +232,10 @@ class parametric_list_based : public SchedulingStep
     *   calls several of these functions), and all the calls of one function start at the same cycle modulo its II.
     *   Without a pragma, or with the bare one, the other loop IIs are skipped; an explicit II=N that is not a multiple
     *   is an error;
-    * - outside pipelined loops, a call is delayed to the next cycle in phase with the running calls of the function.
+    * - outside pipelined loops, a call is delayed to the next cycle in phase with the running calls of the function;
+    * - a loop that calls it and can wait for an operation of unbounded latency (a call of a function whose latency is
+    *   not fixed, a channel access) is not pipelined, and with a pragma it is an error: the calls in the pipeline would
+    *   go on during the wait, and the next call would start out of phase.
     * The caller holds the operands of a call for the II cycles in which the function reads them (the INPUT_HOLD cells
     * of mux_connection_binding), so a call may start in any cycle of a stage of the loop.
     *
