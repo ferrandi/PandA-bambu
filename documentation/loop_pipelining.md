@@ -283,10 +283,11 @@ The design decisions of the front-end stage:
   location.
 - **Calls of pipelined functions.** The caller holds the operands of every
   bounded unit with an initiation time above 1 (`INPUT_HOLD` cells, bound in
-  `mux_connection_binding`), so the loop branch may close a stage while such a
-  unit is still in its initiation window (`check_if_is_live_in_next_cycle`).
-  For a function pipelined by bambu (a unit of the work library with an
-  initiation time M above 1) `parametric_list_based` also keeps the phase: in a
+  `mux_connection_binding`). For a function pipelined by bambu (a unit of the
+  work library with an initiation time M above 1) the loop branch may therefore
+  close a stage while the call is still in its initiation window
+  (`check_if_is_live_in_next_cycle`); library units keep the window. For such a
+  function `parametric_list_based` also keeps the phase: in a
   pipelined loop it tries only multiples of M and gives every call of the
   function the same start cycle modulo M; elsewhere it forbids a start at a
   cycle that is not a multiple of M after a call of the same function that is
