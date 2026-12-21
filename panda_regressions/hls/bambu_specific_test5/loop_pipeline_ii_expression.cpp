@@ -16,6 +16,19 @@ struct config2
 
 constexpr int K1 = 1;
 
+/* Templates that are instantiated only when their value is needed */
+template <int A, int B>
+struct sum_of
+{
+   static constexpr int value = A + B;
+};
+
+template <class T>
+constexpr T half(T x)
+{
+   return x / 2;
+}
+
 /* Loop form in a function template */
 template <class CONFIG_T, int K>
 int lp_kernel(const int in[N], int a, int n)
@@ -27,6 +40,10 @@ int lp_kernel(const int in[N], int a, int n)
 #pragma HLS PIPELINE II=CONFIG_T::reuse_factor
 #elif defined(LP_LOOP_TEMPLATE_MUL)
 #pragma HLS pipeline II = 2 * K
+#elif defined(LP_LOOP_TEMPLATE_MEMBER)
+#pragma HLS pipeline II = sum_of<K, 1>::value
+#elif defined(LP_LOOP_TEMPLATE_CALL)
+#pragma HLS pipeline II = half(K + 5)
 #elif defined(LP_LOOP_NEGATIVE)
       /* -1 in lp_kernel<config3, 1>: an error */
 #pragma HLS pipeline II = K - 2
@@ -48,6 +65,11 @@ __attribute__((noinline)) int fp_kernel(const int in[CHUNK], int a, int n)
 {
 #if defined(LP_FN_TEMPLATE)
 #pragma HLS PIPELINE II=CONFIG_T::reuse_factor
+#elif defined(LP_FN_TEMPLATE_CALL)
+#pragma HLS pipeline II = half(sum_of<K, 3>::value)
+#elif defined(LP_FN_STYLE)
+   /* the value ends before style */
+#pragma HLS pipeline II = int{K + 1} style = frp
 #elif defined(LP_FN_NEGATIVE)
    /* -1 in fp_kernel<config2, 1>: an error */
 #pragma HLS pipeline II = K - 2
@@ -74,7 +96,7 @@ extern "C" __attribute__((noinline)) int fp_plain(const int in[CHUNK], int a, in
 
 extern "C" int lp_sum(const int in[N], int a, int n)
 {
-#if defined(LP_FN_TEMPLATE) || defined(LP_FN_NEGATIVE) || defined(LP_FN_PLAIN)
+#if defined(LP_FN_TEMPLATE) || defined(LP_FN_TEMPLATE_CALL) || defined(LP_FN_STYLE) || defined(LP_FN_NEGATIVE) || defined(LP_FN_PLAIN)
    int acc = 0;
    for(int j = 0; j < N; j += CHUNK)
    {
@@ -92,6 +114,25 @@ extern "C" int lp_sum(const int in[N], int a, int n)
 #pragma HLS pipeline II = (K1 * 2)
       acc += in[i] * a + 3;
    return acc;
+#elif defined(LP_LOOP_COMMA)
+   /* two values: an error */
+   int acc = 0;
+   for(int i = 0; i < n; ++i)
+#pragma HLS pipeline II = 2, 3
+      acc += in[i] * a + 3;
+   return acc;
+#elif defined(LP_LOOP_GENERIC_LAMBDA)
+   /* The II is known only in the instantiation of the lambda */
+   const auto kernel = [=](auto config) -> int {
+      int acc = 0;
+      for(int i = 0; i < n; ++i)
+      {
+#pragma HLS pipeline II = decltype(config)::reuse_factor
+         acc += in[i] * a + 3;
+      }
+      return acc;
+   };
+   return kernel(config3());
 #else
    return lp_kernel<config3, 1>(in, a, n);
 #endif

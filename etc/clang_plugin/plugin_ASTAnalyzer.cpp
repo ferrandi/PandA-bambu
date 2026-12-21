@@ -936,9 +936,10 @@ enum class PipelineIIValue
 };
 
 /// Value of II=<expression> in the annotation call of #pragma HLS pipeline, in [minII, 4294967295]
-static PipelineIIValue EvaluatePipelineII(DiagnosticsEngine& D, const CallExpr* call, const FunctionDecl* FD,
+static PipelineIIValue EvaluatePipelineII(CompilerInstance& CI, const CallExpr* call, const FunctionDecl* FD,
                                           std::uint32_t minII, std::uint32_t& II)
 {
+   auto& D = CI.getDiagnostics();
    const auto* E = PipelineIIExpression(call);
    if(!E)
    {
@@ -965,8 +966,17 @@ static PipelineIIValue EvaluatePipelineII(DiagnosticsEngine& D, const CallExpr* 
       os << "'";
       os.flush();
    }
+   // clang does not instantiate the constexpr templates that an unevaluated operand names: without their definitions
+   // the expression would not be a constant
+   if(CI.hasSema())
+   {
+      CI.getSema().MarkDeclarationsReferencedInExpr(const_cast<Expr*>(E), /*SkipLocalVariables=*/true);
+   }
+   // II=2,3 is a mistake, not a comma operator whose value is 3
+   const auto* binary = dyn_cast<clang::BinaryOperator>(E);
+   const bool isComma = binary && binary->getOpcode() == BO_Comma;
    int64_t value = 0;
-   if(!E->getType()->isIntegralOrEnumerationType() || !EvaluateInteger(E, FD->getASTContext(), value))
+   if(isComma || !E->getType()->isIntegralOrEnumerationType() || !EvaluateInteger(E, FD->getASTContext(), value))
    {
       Report(D, loc, DiagnosticsEngine::Error,
              "#pragma HLS pipeline: II must be an integer constant expression" + where);
@@ -983,61 +993,56 @@ static PipelineIIValue EvaluatePipelineII(DiagnosticsEngine& D, const CallExpr* 
    return PipelineIIValue::Known;
 }
 
-/// The annotation call of #pragma HLS pipeline II=<expression> below S whose annotation string is marker and, when
-/// loc is valid, whose location is loc
-static const CallExpr* FindPipelineIIAnnotation(const Stmt* S, StringRef marker, SourceLocation loc)
+/// Appends to calls the annotation calls of #pragma HLS pipeline II=<expression> below S whose annotation string is
+/// marker
+static void CollectPipelineIIAnnotations(const Stmt* S, StringRef marker, llvm::SmallVectorImpl<const CallExpr*>& calls)
 {
    if(!S)
    {
-      return nullptr;
+      return;
    }
    if(const auto* E = dyn_cast<Expr>(S))
    {
       const auto* str = AnnotationString(E);
-      if(str && str->getString() == marker && (loc.isInvalid() || E->getExprLoc() == loc))
+      if(str && str->getString() == marker)
       {
-         return cast<CallExpr>(E->IgnoreParenImpCasts());
+         calls.push_back(cast<CallExpr>(E->IgnoreParenImpCasts()));
+         return;
       }
+   }
+   // The children of the body of an OpenMP region are only its captures
+   if(const auto* captured = dyn_cast<CapturedStmt>(S))
+   {
+      CollectPipelineIIAnnotations(captured->getCapturedStmt(), marker, calls);
+      return;
    }
    for(const auto* child : S->children())
    {
-      if(const auto* call = FindPipelineIIAnnotation(child, marker, loc))
-      {
-         return call;
-      }
+      CollectPipelineIIAnnotations(child, marker, calls);
    }
-   return nullptr;
 }
 
 /// Evaluates II=<expression> in every loop form of #pragma HLS pipeline in the body of FD, which is not a template
-/// pattern, and replaces the annotation string with "pipeline;II=" and the value on 10 digits. An expression that is
-/// not valid is reported here and its annotation is left as it is (the error stops the compilation).
-/// The expression is a dependent argument of the call in a template, so each instantiation has a call of its own:
-/// only a call whose arguments are not dependent may be shared with the template, and then its value is the same.
-static void ResolvePipelineIIExpressions(DiagnosticsEngine& D, Stmt* body, FunctionDecl* FD)
+/// pattern, and replaces the annotation string with "pipeline;II=" and the value on 10 digits. The other annotations
+/// are left as they are: an expression that is not valid is reported here (the error stops the compilation), and one
+/// that is still dependent belongs to a generic lambda, whose instantiations are resolved on their own. The expression
+/// is a dependent argument of the call in a template, so each instantiation has a call of its own: only a call whose
+/// arguments are not dependent may be shared with the template, and then its value is the same.
+static void ResolvePipelineIIExpressions(CompilerInstance& CI, Stmt* body, FunctionDecl* FD)
 {
-   for(;;)
+   llvm::SmallVector<const CallExpr*, 4> calls;
+   CollectPipelineIIAnnotations(body, LoopPipelineIIExpression, calls);
+   for(const auto* found : calls)
    {
-      const auto* found = FindPipelineIIAnnotation(body, LoopPipelineIIExpression, SourceLocation());
-      if(!found)
+      std::uint32_t II = 0;
+      if(EvaluatePipelineII(CI, found, FD, 0, II) != PipelineIIValue::Known)
       {
-         return;
+         continue;
       }
       auto* call = const_cast<CallExpr*>(found);
       const auto* str = AnnotationString(call);
-      std::uint32_t II = 0;
-      std::string text(str->getString().str());
-      if(EvaluatePipelineII(D, call, FD, 0, II) == PipelineIIValue::Known)
-      {
-         const auto digits = std::to_string(II);
-         text = "pipeline;II=" + std::string(10 - digits.size(), '0') + digits;
-      }
-      else
-      {
-         // Not the marker any more, so that the search moves on; the error stops the compilation anyway
-         text = "pipeline;II=unresolved";
-         text.resize(str->getLength(), ' ');
-      }
+      const auto digits = std::to_string(II);
+      const auto text = "pipeline;II=" + std::string(10 - digits.size(), '0') + digits;
       auto* replacement = clang::StringLiteral::Create(FD->getASTContext(), text, str->getKind(), str->isPascal(),
                                                        str->getType(), str->getStrTokenLoc(0));
       auto* arg = call->getArg(1);
@@ -1048,10 +1053,6 @@ static void ResolvePipelineIIExpressions(DiagnosticsEngine& D, Stmt* body, Funct
       else if(auto* decay = dyn_cast<CastExpr>(arg))
       {
          decay->setSubExpr(replacement);
-      }
-      else
-      {
-         return;
       }
    }
 }
@@ -1125,12 +1126,13 @@ static void UnrollLoopsNestedInPipelinedLoops(ASTContext& ctx, Stmt* S, const Fu
  * may depend on the template parameters, and each instantiation gets its own II. The same holds for the function form,
  * where the value must be at least 1. Without the pragma the scheduler already tries every innermost loop whose body is
  * one basic block after if-conversion and silently keeps the plain schedule when it fails; with it, a loop that cannot
- * be pipelined is an error (parametric_list_based). The prefix may be HLS, hls or bambu, II is case-insensitive and may have spaces around '='; any other token, style, off and a
- * second II included, is an "Unexpected token" error in the loop form. The pragma may be anywhere directly in a braced
- * loop body or right before the single statement of an unbraced one. The loops nested in a pipelined loop are fully
- * unrolled (UnrollLoopsNestedInPipelinedLoops). The next stages: plugin_loopPipelineBambu.cpp binds the annotation to
- * its loop as bambu.pipeline metadata, dumpBambuIr.cpp writes it as pipeline_II on the blocks of the loop,
- * and parametric_list_based schedules the loop. Tests: loop_pipeline_*.cpp in bambu_specific_test5.
+ * be pipelined is an error (parametric_list_based). The prefix may be HLS, hls or bambu, II is case-insensitive and may
+ * have spaces around '='; any other token, style, off and a second II included, is an "Unexpected token" error in the
+ * loop form. The pragma may be anywhere directly in a braced loop body or right before the single statement of an
+ * unbraced one. The loops nested in a pipelined loop are fully unrolled (UnrollLoopsNestedInPipelinedLoops). The next
+ * stages: plugin_loopPipelineBambu.cpp binds the annotation to its loop as bambu.pipeline metadata, dumpBambuIr.cpp
+ * writes it as pipeline_II on the blocks of the loop, and parametric_list_based schedules the loop. Tests:
+ * loop_pipeline_*.cpp in bambu_specific_test5.
  *
  * Limitations:
  * - a loop that LLVM fully unrolls before scheduling loses the pragma silently;
@@ -1487,31 +1489,38 @@ class PipelineHLSPragmaHandler : public HLSPragmaAnalyzer, public HLSPragmaParse
    }
 
    /// The value of an attribute, starting at line[begin], is an expression: it ends at the end of the line or at the
-   /// next attribute, i.e. outside parentheses and brackets, after the end of an operand, an identifier followed by
-   /// '=' or one of the attributes without a value. On success end is the index of the token that follows the value,
-   /// otherwise the one of a parenthesis or bracket that is not balanced.
+   /// next attribute outside parentheses, brackets and braces, i.e. an identifier followed by '=' (an assignment is
+   /// never a constant expression) or, after the end of an operand, one of the attributes without a value. On success
+   /// end is the index of the token that follows the value, otherwise the one of a parenthesis, bracket or brace that
+   /// is not balanced.
    static bool ValueEnd(const llvm::SmallVectorImpl<Token>& line, size_t begin, size_t& end)
    {
       std::vector<size_t> open;
+      const auto closes = [&](const Token& T) {
+         return !open.empty() && T.is(line[open.back()].is(tok::l_paren)  ? tok::r_paren :
+                                      line[open.back()].is(tok::l_square) ? tok::r_square :
+                                                                            tok::r_brace);
+      };
       for(end = begin; line[end].isNot(tok::eod); ++end)
       {
          const auto& T = line[end];
-         if(T.isOneOf(tok::l_paren, tok::l_square))
+         if(T.isOneOf(tok::l_paren, tok::l_square, tok::l_brace))
          {
             open.push_back(end);
          }
-         else if(T.isOneOf(tok::r_paren, tok::r_square))
+         else if(T.isOneOf(tok::r_paren, tok::r_square, tok::r_brace))
          {
-            if(open.empty() || line[open.back()].is(tok::l_paren) != T.is(tok::r_paren))
+            if(!closes(T))
             {
                return false;
             }
             open.pop_back();
          }
          else if(open.empty() && end > begin && T.is(tok::identifier) &&
-                 line[end - 1].isOneOf(tok::identifier, tok::numeric_constant, tok::r_paren, tok::r_square) &&
-                 (line[end + 1].is(tok::equal) || IsAttribute(T, "off") || IsAttribute(T, "II") ||
-                  IsAttribute(T, "style")))
+                 (line[end + 1].is(tok::equal) ||
+                  (line[end - 1].isOneOf(tok::identifier, tok::numeric_constant, tok::r_paren, tok::r_square,
+                                         tok::r_brace) &&
+                   (IsAttribute(T, "off") || IsAttribute(T, "II") || IsAttribute(T, "style")))))
          {
             return true;
          }
@@ -1584,7 +1593,7 @@ class PipelineHLSPragmaHandler : public HLSPragmaAnalyzer, public HLSPragmaParse
       const auto* S = _CI.getSema().getCurScope();
       if(!S || !(S->getFnParent() || S->isClassScope()))
       {
-         ReportError(PragmaTok.getLocation(), PositionError);
+         ReportError(PragmaTok.getLocation(), "#pragma HLS pipeline with an II expression must be in a function body");
          return true;
       }
       const auto loc = line[ii].getLocation();
@@ -1756,13 +1765,18 @@ class PipelineHLSPragmaHandler : public HLSPragmaAnalyzer, public HLSPragmaParse
             {
                // The expression is evaluated in each instantiation, not on the template pattern. Without the
                // injected statement, clang has already reported why the expression could not be parsed.
-               const auto* call = FindPipelineIIAnnotation(FD->getBody(), FunctionPipelineIIExpression, attr.first.loc);
-               if(!call)
+               llvm::SmallVector<const CallExpr*, 1> calls;
+               CollectPipelineIIAnnotations(FD->getBody(), FunctionPipelineIIExpression, calls);
+               const auto call = std::find_if(calls.begin(), calls.end(), [&](const CallExpr* candidate) {
+                  return candidate->getExprLoc() == attr.first.loc;
+               });
+               if(call == calls.end())
                {
-                  ReportError(attr.first.loc, "#pragma HLS pipeline: the II expression is not valid");
+                  ReportError(attr.first.loc,
+                              "#pragma HLS pipeline: the II expression is not valid, or it is not in a function body");
                   continue;
                }
-               if(EvaluatePipelineII(_CI.getDiagnostics(), call, FD, 1, ii) != PipelineIIValue::Known)
+               if(EvaluatePipelineII(_CI, *call, FD, 1, ii) != PipelineIIValue::Known)
                {
                   continue;
                }
@@ -4564,7 +4578,7 @@ class HLSASTConsumer : public ASTConsumer
       // every function that is code-generated, including the ones in system headers.
       if((_parseAction & ParseAction_Optimize) && FD->hasBody() && !FD->isDependentContext())
       {
-         ResolvePipelineIIExpressions(_D, FD->getBody(), FD);
+         ResolvePipelineIIExpressions(_CI, FD->getBody(), FD);
       }
       if(_SM.isInSystemHeader(fd_end) || FD->isImplicit() || FD->isInStdNamespace())
       {
