@@ -45,6 +45,7 @@
 #include "priority.hpp"
 #include "refcount.hpp"
 
+class AllocationInformation;
 class resource_ordering_functor;
 class Schedule;
 REF_FORWARD_DECL(fu_binding);
@@ -353,6 +354,35 @@ class parametric_list_based : public SchedulingStep
     * @return the maximum double when the inputs are always registered, 0 when they never are
     */
    double RegisteredInputsSlack() const;
+
+   /**
+    * The cycles, counted from its start, in which the call op may drive the memory bus that the functions called by
+    * this one share with its memory operations: the cycles of PipelinedCallBusSteps, delayed when the current loop
+    * stalls the function (see StalledCycles), or every cycle of the latency when they are not known. This function
+    * waits for an unbounded call, so only the cycle of its start counts.
+    * @param op is a call to a function that accesses memory
+    * @param fu_type is the functional unit of op
+    */
+   std::vector<unsigned int> CallBusCycles(OpGraph::vertex_descriptor op, unsigned int fu_type) const;
+
+   /**
+    * The steps in which a pipelined function drives the memory bus: those of its memory operations and of its calls
+    * that access memory
+    * @param op is the call
+    * @param latency is the latency of the function
+    * @param steps is where the steps are added, counted from the start of the call
+    * @return false when the called function is not pipelined, or its steps are not known
+    */
+   bool PipelinedCallBusSteps(OpGraph::vertex_descriptor op, unsigned int latency, std::set<unsigned int>& steps) const;
+
+   /**
+    * Return true when the memory operations run by the unit fu_type may use the memory bus: all of them but those on a
+    * memory that only the function containing it accesses
+    */
+   bool UsesMemoryBus(const AllocationInformation& allocation_information, unsigned int fu_type) const;
+
+   /// The steps in which the calls run by each functional unit drive the memory bus, before any stall
+   mutable std::map<unsigned int, std::set<unsigned int>> call_bus_steps;
 
    /**
     * Adds the vertex v to the priority queues

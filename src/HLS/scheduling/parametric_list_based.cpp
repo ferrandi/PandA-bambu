@@ -376,6 +376,7 @@ void parametric_list_based::Initialize()
    ending_time = OpVertexMap<double>(&FB->GetOpGraphsCollection());
    current_LP_II = 0;
    stalled_fu_types.clear();
+   call_bus_steps.clear();
    stall_requests.clear();
 }
 
@@ -494,7 +495,7 @@ void parametric_list_based::CheckSchedulabilityConditions(
    const auto fid = curr_node.called.empty() ? 0U : *curr_node.called.begin();
    if(!HLSMgr->CGetCallGraphManager().GetRootFunctions().count(fid) && !HLSMgr->isOmpLambdaFunction(fid))
    {
-      LoadStoreFunctionConflict = (curr_vertex_type & (TYPE_LOAD | TYPE_STORE)) && RWFunctions;
+      LoadStoreFunctionConflict = (curr_vertex_type & (TYPE_LOAD | TYPE_STORE | TYPE_MEMCPY)) && RWFunctions;
       if(LoadStoreFunctionConflict)
       {
          return;
@@ -1163,6 +1164,41 @@ bool parametric_list_based::exec(
    unsigned int already_sch = schedule.num_scheduled();
    auto initialCycle = current_cycle;
    CustomUnorderedMap<OpGraph::vertex_descriptor, unsigned> infeasable_counter;
+   /// The memory accesses of this function and those of the functions it calls share the memory bus, so they cannot be
+   /// in the same cycle, and in a pipelined loop not even in the same cycle modulo II. For each cycle (modulo II) these
+   /// are the memory operations scheduled in it and the calls that drive the bus in it (see CallBusCycles), each one
+   /// with its functional unit and the cycle (modulo II) of its start.
+   std::set<unsigned int> bus_memory_ops;
+   std::map<unsigned int, std::set<std::pair<unsigned int, unsigned int>>> bus_calls;
+   const auto bus_slot = [&](unsigned int cycle) -> unsigned int {
+      return LPBB_predicate ? (cycle - initialCycle) % LP_II : cycle;
+   };
+   const auto is_bus_call = [&](OpGraph::vertex_descriptor v) -> bool {
+      const auto type = flow_graph.CGetNodeInfo(v).node_type;
+      return (type & TYPE_EXTERNAL) && (type & TYPE_RW) && RW_stmts.find(v) == RW_stmts.end();
+   };
+   /// A call that drives the bus only in some of its cycles: bus_calls replaces the RW_F attribute, which keeps every
+   /// memory operation out of the cycles in which the unit is busy
+   const auto is_pipelined_bus_call = [&](OpGraph::vertex_descriptor v, unsigned int fu) -> bool {
+      return is_bus_call(v) && HLS->allocation_information->is_operation_bounded(flow_graph, v, fu) &&
+             IsPipelinedFunction(flow_graph.CGetNodeInfo(v).GetOperation());
+   };
+   const auto has_bus_conflict = [&](OpGraph::vertex_descriptor call, unsigned int fu) -> bool {
+      const auto start_slot = bus_slot(current_cycle);
+      /// the calls of a pipelined function that start in different cycles overlap as the iterations of its pipeline,
+      /// whose schedule keeps their accesses apart, also when different instances of the function run them
+      const auto may_overlap = is_pipelined_bus_call(call, fu);
+      const auto cycles = CallBusCycles(call, fu);
+      return std::any_of(cycles.begin(), cycles.end(), [&](unsigned int offset) {
+         const auto slot = bus_slot(current_cycle + offset);
+         const auto calls = bus_calls.find(slot);
+         return bus_memory_ops.count(slot) ||
+                (calls != bus_calls.end() &&
+                 std::any_of(calls->second.begin(), calls->second.end(), [&](const auto& other) {
+                    return !may_overlap || other.first != fu || other.second == start_slot;
+                 }));
+      });
+   };
    while((schedule.num_scheduled() - already_sch) != operations_number)
    {
       used_resources.init(current_cycle - initialCycle, LP_II);
@@ -1261,7 +1297,8 @@ bool parametric_list_based::exec(
                    BB_update_resources_use(used_resources.getRefResource(res_binding->get_assign(*live_vertex_it)),
                                            res_binding->get_assign(*live_vertex_it));
                auto is_a_RWFunctions = (live_vertex_type & TYPE_EXTERNAL) && (live_vertex_type & TYPE_RW) &&
-                                       RW_stmts.find(*live_vertex_it) == RW_stmts.end();
+                                       RW_stmts.find(*live_vertex_it) == RW_stmts.end() &&
+                                       !is_pipelined_bus_call(*live_vertex_it, fu_name);
                auto& attrib = used_resources.getRefAttribute();
                if((attrib & ResourceAttribute::RW_F) && is_a_RWFunctions)
                {
@@ -1672,8 +1709,18 @@ bool parametric_list_based::exec(
                     FunctionLoadStoreConflict = false, proxyFunCond = false;
 
                const auto attrib = used_resources.getRefAttribute();
-               const bool RWFunctions = attrib & ResourceAttribute::RW_F;
-               const auto LoadStoreOp = attrib & ResourceAttribute::LOAD_STORE_OP;
+               bool RWFunctions = attrib & ResourceAttribute::RW_F;
+               bool LoadStoreOp = attrib & ResourceAttribute::LOAD_STORE_OP;
+               if(current_info.node_type & (TYPE_LOAD | TYPE_STORE | TYPE_MEMCPY))
+               {
+                  RWFunctions = RWFunctions || (bus_calls.count(bus_slot(current_cycle)) &&
+                                                UsesMemoryBus(*HLS->allocation_information, fu_type));
+               }
+               else if(is_bus_call(current_vertex))
+               {
+                  LoadStoreOp = has_bus_conflict(current_vertex, fu_type) ||
+                                (LoadStoreOp && !is_pipelined_bus_call(current_vertex, fu_type));
+               }
                const auto n_cycles = HLS->allocation_information->get_cycles(fu_type, current_vertex, flow_graph);
                const auto current_vertex_II = HLS->allocation_information->get_initiation_time(fu_type, current_vertex);
                auto local_unbounded = unbounded;
@@ -1925,9 +1972,21 @@ bool parametric_list_based::exec(
                auto is_a_RWFunctions = (curr_vertex_type & TYPE_EXTERNAL) && (curr_vertex_type & TYPE_RW) &&
                                        RW_stmts.find(current_vertex) == RW_stmts.end();
                auto& attrib_update = used_resources.getRefAttribute();
-               if(is_a_RWFunctions)
+               if(is_a_RWFunctions && !is_pipelined_bus_call(current_vertex, fu_type))
                {
                   attrib_update = attrib_update | ResourceAttribute::RW_F;
+               }
+               if(is_bus_call(current_vertex))
+               {
+                  for(const auto offset : CallBusCycles(current_vertex, fu_type))
+                  {
+                     bus_calls[bus_slot(current_cycle + offset)].emplace(fu_type, bus_slot(current_cycle));
+                  }
+               }
+               else if((curr_vertex_type & (TYPE_LOAD | TYPE_STORE | TYPE_MEMCPY)) &&
+                       UsesMemoryBus(*HLS->allocation_information, fu_type))
+               {
+                  bus_memory_ops.insert(bus_slot(current_cycle));
                }
 
                if((curr_vertex_type & TYPE_EXTERNAL))
@@ -2998,6 +3057,111 @@ void parametric_list_based::ComputeRelationships(DesignFlowStepSet& relationship
       }
    }
    SchedulingStep::ComputeRelationships(relationship, relationship_type);
+}
+
+bool parametric_list_based::UsesMemoryBus(const AllocationInformation& allocation_information,
+                                          unsigned int fu_type) const
+{
+   if(!allocation_information.is_direct_access_memory_unit(fu_type) || !allocation_information.is_memory_unit(fu_type))
+   {
+      return true;
+   }
+   const auto var = allocation_information.get_memory_var(fu_type);
+   return !HLSMgr->Rmem->is_private_memory(var) || HLSMgr->Rmem->is_a_proxied_variable(var);
+}
+
+std::vector<unsigned int> parametric_list_based::CallBusCycles(OpGraph::vertex_descriptor op,
+                                                               unsigned int fu_type) const
+{
+   if(!HLS->allocation_information->is_operation_bounded(flow_graph, op, fu_type))
+   {
+      return {0U};
+   }
+   auto steps_it = call_bus_steps.find(fu_type);
+   if(steps_it == call_bus_steps.end())
+   {
+      const auto latency = std::max(1U, HLS->allocation_information->get_cycles(fu_type, op, flow_graph));
+      std::set<unsigned int> steps;
+      if(!PipelinedCallBusSteps(op, latency, steps))
+      {
+         for(auto step = 0U; step < latency; ++step)
+         {
+            steps.insert(step);
+         }
+      }
+      steps_it = call_bus_steps.emplace(fu_type, std::move(steps)).first;
+   }
+   std::vector<unsigned int> cycles;
+   for(const auto step : steps_it->second)
+   {
+      /// a loop that stalls the function delays its steps
+      cycles.push_back(StalledCycles(fu_type, step + 1U) - 1U);
+   }
+   return cycles;
+}
+
+bool parametric_list_based::PipelinedCallBusSteps(OpGraph::vertex_descriptor op, unsigned int latency,
+                                                  std::set<unsigned int>& steps) const
+{
+   const auto& info = flow_graph.CGetNodeInfo(op);
+   if(info.called.size() != 1U || !IsPipelinedFunction(info.GetOperation()))
+   {
+      return false;
+   }
+   const auto called_id = *info.called.begin();
+   const auto called_HLS = HLSMgr->get_HLS(called_id);
+   if(!called_HLS || !called_HLS->Rsch || !called_HLS->Rfu || !called_HLS->allocation_information)
+   {
+      return false;
+   }
+   const auto called_graph = HLSMgr->CGetFunctionBehavior(called_id)->GetOpGraph(FunctionBehavior::CFG);
+   auto first_step = std::numeric_limits<unsigned int>::max();
+   auto last_step = 0U;
+   std::set<unsigned int> bus_steps;
+   for(const auto called_op : called_HLS->operations)
+   {
+      const auto& called_info = called_graph.CGetNodeInfo(called_op);
+      /// the entry and the exit have control steps of their own, in which the function does not run
+      if(called_info.GetNodeId() == ENTRY_ID || called_info.GetNodeId() == EXIT_ID)
+      {
+         continue;
+      }
+      if(!called_HLS->Rsch->is_scheduled(called_op))
+      {
+         return false;
+      }
+      const auto start = called_HLS->Rsch->get_cstep(called_op).second;
+      const auto end = called_HLS->Rsch->get_cstep_end(called_op).second;
+      first_step = std::min(first_step, start);
+      last_step = std::max(last_step, end);
+      const auto node_type = called_info.node_type;
+      if(node_type & (TYPE_LOAD | TYPE_STORE))
+      {
+         if(UsesMemoryBus(*called_HLS->allocation_information, called_HLS->Rfu->get_assign(called_op)))
+         {
+            bus_steps.insert(start);
+         }
+      }
+      else if((node_type & TYPE_MEMCPY) || ((node_type & TYPE_EXTERNAL) && (node_type & TYPE_RW)))
+      {
+         for(auto step = start; step <= end; ++step)
+         {
+            bus_steps.insert(step);
+         }
+      }
+   }
+   /// the step that registers the inputs comes before the first one of the schedule. If the schedule does not span the
+   /// latency of the call, the cycle in which its first step runs is not known
+   const auto input_steps = called_HLS->input_steps;
+   if(first_step > last_step || last_step - first_step + 1U + input_steps != latency)
+   {
+      return false;
+   }
+   for(const auto step : bus_steps)
+   {
+      steps.insert(step - first_step + input_steps);
+   }
+   return true;
 }
 
 bool parametric_list_based::BB_update_resources_use(unsigned int& used_resources, const unsigned int fu_type) const

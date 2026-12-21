@@ -74,6 +74,15 @@ extern "C" __attribute__((noinline)) int two_kernel(const int in[CHUNK], int a, 
 }
 #endif
 
+#if defined(LP_CALLEE_SHARED_TWO)
+/* Another pipelined function that reads memory */
+extern "C" __attribute__((noinline)) int fp_pair(const int in[CHUNK], int a)
+{
+#pragma HLS pipeline II=3
+   return (in[0] ^ a) * in[1];
+}
+#endif
+
 extern "C" int lp_sum(const int in[N], int a, int n)
 {
 #if defined(LP_CALLEE_STRAIGHT)
@@ -217,6 +226,47 @@ extern "C" int lp_sum(const int in[N], int a, int n)
    {
 #pragma HLS pipeline II=6
       acc += fp_kernel(in + j, a, n - j) + fp_kernel(in + j + CHUNK, a, n - j - CHUNK) + slow(a + (j >> 3));
+   }
+   return acc;
+#elif defined(LP_CALLEE_SHARED_READ)
+   /* The loop reads in[] while fp_kernel reads it through the same memory bus: the load of the loop must not fall in
+    * the same cycle modulo II as those of fp_kernel, which a stall (LP_CALLEE_II4) and the step that registers the
+    * inputs delay. With LP_CALLEE_WAIT the loop also waits for slow */
+   int acc = 0;
+   for(int j = 0; j < N; j += CHUNK)
+   {
+#if defined(LP_CALLEE_II4)
+#pragma HLS pipeline II=4
+#endif
+      acc += fp_kernel(in + j, a, n - j) + (in[j] + j);
+#if defined(LP_CALLEE_WAIT)
+      acc += slow(a + (j >> 2));
+#endif
+   }
+   return acc;
+#elif defined(LP_CALLEE_SHARED_TWO)
+   /* fp_kernel and fp_pair read in[] through the same memory bus: their loads must not fall in the same cycle modulo
+    * II */
+   int acc = 0;
+   for(int j = 0; j < N; j += CHUNK)
+   {
+      acc += fp_kernel(in + j, a, n - j) ^ fp_pair(in + j, a);
+   }
+   return acc;
+#elif defined(LP_CALLEE_SHARED_STRAIGHT)
+   /* outside loops, each load gives the address of the next one, so they are spread over the cycles of the call */
+   const int acc = fp_kernel(in, a, n);
+   const int x = in[a & (N - 1)];
+   const int y = in[(x + a) & (N - 1)];
+   const int z = in[(y + a) & (N - 1)];
+   return acc ^ (x + 3 * y + 5 * z);
+#elif defined(LP_CALLEE_PRIVATE_READ)
+   /* t[] has a memory of its own, not on the bus: its load may be in any cycle, so the II stays 3 */
+   static const int t[N / CHUNK] = {3, -7, 12, 5, -1, 9, -20, 4};
+   int acc = 0;
+   for(int j = 0; j < N; j += CHUNK)
+   {
+      acc += fp_kernel(in + j, t[((j >> 2) ^ a) & (N / CHUNK - 1)], n - j);
    }
    return acc;
 #else
