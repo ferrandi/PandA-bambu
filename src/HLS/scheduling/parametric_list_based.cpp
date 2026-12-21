@@ -255,8 +255,10 @@ class edge_integer_order_by_map
 };
 
 /// In a pipelined loop, a pipelined operation is live only while it is in its initiation window, and not even then
-/// when it is bounded with an initiation time above 1: mux_connection_binding gives that unit an INPUT_HOLD on every
-/// input, which keeps the operands of the operation for the whole window, so the stage may end during the window.
+/// when it is a call of a function pipelined by bambu with an initiation time above 1: mux_connection_binding gives
+/// that unit an INPUT_HOLD on every input, which keeps the operands of the call for the whole window, so the stage may
+/// end during the window. Library units with an initiation time above 1 get an INPUT_HOLD too, but their schedules
+/// keep the window.
 static bool
 check_if_is_live_in_next_cycle(const std::set<OpGraph::vertex_descriptor, cs_ordering_functor>& live_vertices,
                                const unsigned int current_cycle, const vertex2float<>& starting_time,
@@ -272,7 +274,8 @@ check_if_is_live_in_next_cycle(const std::set<OpGraph::vertex_descriptor, cs_ord
          const auto fu_type = HLS->Rfu->get_assign(*live_vertex_it);
          const auto II = HLS->allocation_information->get_initiation_time(fu_type, *live_vertex_it);
          const auto inputs_held =
-             II > 1u && HLS->allocation_information->is_operation_bounded(flow_graph, *live_vertex_it, fu_type);
+             II > 1u && HLS->allocation_information->is_operation_bounded(flow_graph, *live_vertex_it, fu_type) &&
+             HLS->allocation_information->get_fu_name(fu_type).second == WORK_LIBRARY;
          if(II == 0u || (!inputs_held &&
                          (current_cycle + 1) <
                              (II + static_cast<unsigned int>(floor(starting_time.at(*live_vertex_it) / clock_cycle)))))
