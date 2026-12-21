@@ -185,6 +185,19 @@ class parametric_list_based : public SchedulingStep
    unsigned int PipelinedFunctionII(OpGraph::vertex_descriptor op, unsigned int fu_type) const;
 
    /**
+    * The cycles, counted from its start, in which the bounded call op may drive the memory bus that it shares with the
+    * memory operations of this function. For a function pipelined by bambu they are the cycles of its memory
+    * operations and of its calls that access memory; for any other call every cycle of its latency.
+    * @param op is a call to a function that accesses memory
+    * @param fu_type is the functional unit of op
+    * @return the sorted cycles
+    */
+   const std::vector<unsigned int>& CallBusCycles(OpGraph::vertex_descriptor op, unsigned int fu_type) const;
+
+   /// The cycles returned by CallBusCycles for each functional unit
+   mutable CustomMap<unsigned int, std::vector<unsigned int>> call_bus_cycles;
+
+   /**
     * Adds the vertex v to the priority queues
     * @param priority_queue stores ready operations ordered by priority
     * @param ready_resources is the set of resources which have at least one ready operation

@@ -57,6 +57,15 @@ extern "C" int lp_sum(const int in[N], int a, int n)
       acc += fp_kernel(in + j, a, n - j) + slow(a + (j >> 2));
    }
    return acc;
+#elif defined(LP_CALLEE_SHARED_READ)
+   /* The loop reads in[] while fp_kernel reads it through the same memory bus: fp_kernel issues its loads in the cycles
+    * after its start, so the load of the loop must not fall in the same cycles modulo II as those loads */
+   int acc = 0;
+   for(int j = 0; j < N; j += CHUNK)
+   {
+      acc += fp_kernel(in + j, a, n - j) + (in[j] + j);
+   }
+   return acc;
 #else
    int acc = 0;
    for(int j = 0; j < N; j += CHUNK)
