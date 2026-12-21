@@ -17,5 +17,5 @@ int main()
 #ifdef __BAMBU_SIM__
    m_param_alloc(0, sizeof(A));
 #endif
-   return sum(A, &n);
+   return sum(A, &n) != 190;
 }
