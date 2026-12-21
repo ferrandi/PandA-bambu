@@ -8,6 +8,34 @@ extern void consume(signed char);
 void kernel(signed char n) {
 #pragma omp parallel num_threads(2)
   consume(n);
+#pragma omp parallel num_threads(2)
+  consume(n);
+}
+"""
+
+
+ALIASED = """
+int out;
+void kernel(void) {
+  int n = 0;
+  int *p = &n;
+#pragma omp parallel num_threads(1)
+  {
+    *p = 1;
+    out = n;
+  }
+}
+"""
+
+
+OTHER_FORK = """
+extern void publish(int *);
+extern void consume(int);
+void kernel(int n) {
+#pragma omp parallel num_threads(1)
+  publish(&n);
+#pragma omp parallel num_threads(1)
+  consume(n);
 }
 """
 
@@ -52,11 +80,25 @@ def main():
     ir = subprocess.check_output(transform, input=raw, text=True)
     # The LLVM verifier can accept a load whose type disagrees with the typed pointer.
     subprocess.run([*opt, '-disable-output'], input=ir, text=True, check=True)
-    if not re.search(r'call .*@__kmp_bambu_fork_call\(.*?, i8 %[^,)]+\)', ir):
-        raise RuntimeError(f'Expected the captured byte by value at the fork call\n{ir}')
+    if len(re.findall(r'call .*@__kmp_bambu_fork_call\(.*?, i8 %[^,)]+\)', ir)) != 2:
+        raise RuntimeError(f'Expected the captured byte by value at both fork calls\n{ir}')
 
     if not re.search(r'define internal void @[^ (]*omp_outlined[^(]*\(i8 %', ir):
         raise RuntimeError(f'Expected the outlined function to take a byte\n{ir}')
+
+    raw = subprocess.check_output(clang, input=ALIASED, text=True)
+    ir = subprocess.check_output(transform, input=raw, text=True)
+    # p can be passed by value, but n must be reloaded after the write through p.
+    body = re.search(r'define internal void @[^ (]*omp_outlined[^(]*\((.*?)\n}', ir, re.S)
+    if not body or not re.search(r'store i32 1,.*?(%[\w.]+) = load i32,.*?store i32 \1, [^\n]*@out',
+                                 body.group(1), re.S):
+        raise RuntimeError(f'Expected the read of n after the write through p\n{ir}')
+
+    raw = subprocess.check_output(clang, input=OTHER_FORK, text=True)
+    ir = subprocess.check_output(transform, input=raw, text=True)
+    if len(re.findall(r'call .*@__kmp_bambu_fork_call\(.*, (?:ptr|i32\*) %[^,)]+\)', ir)) != 2:
+        raise RuntimeError(f'Expected both forks to preserve the published address\n{ir}')
+
     if args.version == 19:
         ir = subprocess.check_output(transform, input=OPAQUE, text=True)
         for arg in ('byte', 'word'):

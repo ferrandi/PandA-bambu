@@ -1630,6 +1630,37 @@ namespace llvm
       return true;
    }
 
+   static bool isLifetimeMarker(const User* user)
+   {
+      const auto* intrinsic = dyn_cast<IntrinsicInst>(user);
+      return intrinsic && (intrinsic->getIntrinsicID() == Intrinsic::lifetime_start ||
+                           intrinsic->getIntrinsicID() == Intrinsic::lifetime_end);
+   }
+
+   // A load-only outlined parameter can still observe writes through an alias.
+   // Check every use of its storage, including other captures of the same address.
+   static bool hasLocalCaptureAddress(const AllocaInst* allocation, const std::set<const Use*>& readOnlyCaptures)
+   {
+      return std::all_of(allocation->use_begin(), allocation->use_end(), [&](const Use& use) {
+         const auto* user = use.getUser();
+         if(readOnlyCaptures.count(&use) || isLifetimeMarker(user))
+         {
+            return true;
+         }
+         if(const auto* load = dyn_cast<LoadInst>(user))
+         {
+            return load->isSimple();
+         }
+         if(const auto* store = dyn_cast<StoreInst>(user))
+         {
+            // Storing into the slot is fine. Storing its address publishes an alias.
+            return store->isSimple() && store->getValueOperand() != allocation;
+         }
+         // Typed pointers need a cast to i8* for lifetime intrinsics.
+         return isa<BitCastInst>(user) && std::all_of(user->user_begin(), user->user_end(), isLifetimeMarker);
+      });
+   }
+
    static bool manage_fork_call(Module& M, bool computeArgToPromote, CaptureTypes& argToPromote,
                                 std::set<Function*>& ompOutlinedList)
    {
@@ -1771,6 +1802,13 @@ namespace llvm
             }
          }
       }
+      struct CapturedParameter
+      {
+         Function* outlined;
+         unsigned index;
+      };
+      std::set<const Use*> readOnlyCaptures;
+      std::map<const AllocaInst*, std::vector<CapturedParameter>> parametersByAllocation;
       for(auto& call_inst : callInst_toReplace)
       {
          llvm::SmallVector<Value*, 8> Args;
@@ -1837,6 +1875,11 @@ namespace llvm
                         captures.erase(capture);
                      }
                   }
+                  if(captures.count(index))
+                  {
+                     readOnlyCaptures.insert(&call_inst->getArgOperandUse(argNum));
+                     parametersByAllocation[allocation].push_back({omp_outlined, index});
+                  }
                }
                else
                {
@@ -1899,6 +1942,18 @@ namespace llvm
             NewCI->setCallingConv(bambuFun->getCallingConv());
             assert(call_inst->use_empty());
             llvm::ReplaceInstWithInst(call_inst, NewCI);
+         }
+      }
+      // Wait until every fork has been analyzed. One escaping allocation vetoes
+      // promotion of the corresponding parameter at all calls to the microtask.
+      for(const auto& entry : parametersByAllocation)
+      {
+         if(!hasLocalCaptureAddress(entry.first, readOnlyCaptures))
+         {
+            for(const auto& param : entry.second)
+            {
+               argToPromote.at(param.outlined).erase(param.index);
+            }
          }
       }
       return res;
