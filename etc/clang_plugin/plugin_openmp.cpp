@@ -803,24 +803,13 @@ namespace llvm
       return changed || !kmp_to_remove.empty();
    }
 
-#if PANDA_LLVM_CLANG_MAJOR >= 16
-   // Promoting the shared parameters of an .omp_outlined function requires the
-   // pointee type of its parameters, which is not available with opaque
-   // pointers. Note that promoteArgumentsCheck() also bails out on opaque
-   // pointers, so the analysis should never commit a promotion here: report an
-   // explicit error instead of returning false, because the caller would then
-   // rewrite the fork call against the unchanged function signature.
-   static void report_promote_unsupported_opaque()
-   {
-      llvm::report_fatal_error("OpenMP plug-in cannot promote the shared parameters of an .omp_outlined "
-                               "function with opaque pointers: use a compiler older than clang-16 or capture "
-                               "the local variable as firstprivate", false);
-   }
-#endif
+   // The alloca at the fork site retains the captured type even with opaque pointers.
+   // Keep the caller and the outlined signature in sync when replacing the function.
+   // A null entry marks an unused capture to omit at this function's fork sites.
+   using CaptureTypes = std::map<Function*, std::map<uint64_t, Type*>>;
 
-   static bool fix_omp_outline_parameters(llvm::Function* function,
-                                          std::map<Function*, std::set<uint64_t>>& argToPromote,
-                                          std::set<uint64_t>& deadArgToPromote, llvm::Function*& updatedFunction)
+   static bool fix_omp_outline_parameters(llvm::Function* function, CaptureTypes& argToPromote,
+                                          llvm::Function*& updatedFunction)
    {
       updatedFunction = function;
       bool hasDirectCall = false;
@@ -861,18 +850,18 @@ namespace llvm
       }
 #endif
       std::map<Argument*, ScalarizeTable> ScalarizedElements;
-      const bool hasArgToBePromoted = argToPromote.count(function);
+      auto& captures = argToPromote[function];
       // create the new parameter list
       unsigned ArgNo = 2;
       auto I = function->arg_begin();
       std::advance(I, 2U);
       for(auto E = function->arg_end(); I != E; ++I, ++ArgNo)
       {
-         if(hasArgToBePromoted && argToPromote.at(function).count(ArgNo))
+         if(captures.count(ArgNo))
          {
             if(I->user_empty())
             {
-               deadArgToPromote.insert(ArgNo);
+               captures.at(ArgNo) = nullptr;
 #if PANDA_LLVM_CLANG_MAJOR > 4 && PANDA_LLVM_CLANG_MAJOR < 12
                // There may be remaining metadata uses of the argument for things like
                // llvm.dbg.value. Replace them with undef.
@@ -881,122 +870,75 @@ namespace llvm
             }
             else
             {
-               if(I->user_empty())
+               Type* AgTy = captures.at(ArgNo);
+               if(AgTy->isStructTy())
                {
-                  assert(I->getType()->isPointerTy());
-#if PANDA_LLVM_CLANG_MAJOR < 16
-                  Params.push_back(llvm::cast<llvm::PointerType>(I->getType())->getElementType());
-#else
-                  if(I->getType()->isOpaquePointerTy())
+                  StructType* STy = cast<StructType>(AgTy);
+                  for(auto elType : STy->elements())
                   {
-                     report_promote_unsupported_opaque();
-                  }
-                  Params.push_back(llvm::cast<llvm::PointerType>(I->getType())->getNonOpaquePointerElementType());
-#endif
-#if PANDA_LLVM_CLANG_MAJOR > 4
-                  ArgAttrVec.push_back(AttributeSet());
-#endif
-               }
-               else
-               {
-#if PANDA_LLVM_CLANG_MAJOR < 16
-                  Type* AgTy = cast<PointerType>(I->getType())->getElementType();
-#else
-                  if(I->getType()->isOpaquePointerTy())
-                  {
-                     report_promote_unsupported_opaque();
-                  }
-                  Type* AgTy = cast<PointerType>(I->getType())->getNonOpaquePointerElementType();
-#endif
-                  if(AgTy->isStructTy())
-                  {
-                     StructType* STy = cast<StructType>(AgTy);
-                     for(auto elType : STy->elements())
+                     if(elType->isArrayTy())
                      {
-                        if(elType->isArrayTy())
+                        auto aT = dyn_cast<ArrayType>(elType);
+                        auto arrElType = aT->getElementType();
+                        unsigned ind = 0;
+                        unsigned nEl = elType->getArrayNumElements();
+                        for(ind = 0; ind < nEl; ++ind)
                         {
-                           auto aT = dyn_cast<ArrayType>(elType);
-#if PANDA_LLVM_CLANG_MAJOR < 16
-                           auto arrElType = aT->getElementType();
-#else
-                           if(aT->isOpaquePointerTy())
-                           {
-                              report_promote_unsupported_opaque();
-                           }
-                           auto arrElType = aT->getNonOpaquePointerElementType();
-#endif
-                           unsigned ind = 0;
-                           unsigned nEl = elType->getArrayNumElements();
-                           for(ind = 0; ind < nEl; ++ind)
-                           {
-                              Params.push_back(arrElType);
-#if PANDA_LLVM_CLANG_MAJOR != 4
-                              ArgAttrVec.push_back(AttributeSet());
-#endif
-                           }
-                        }
-                        else
-                        {
-                           Params.push_back(elType);
+                           Params.push_back(arrElType);
 #if PANDA_LLVM_CLANG_MAJOR != 4
                            ArgAttrVec.push_back(AttributeSet());
 #endif
                         }
                      }
-                  }
-                  else
-                  {
-                     ScalarizeTable& ArgIndices = ScalarizedElements[&*I];
-                     for(User* U : I->users())
+                     else
                      {
-                        Instruction* UI = cast<Instruction>(U);
-                        Type* SrcTy;
-                        if(LoadInst* L = dyn_cast<LoadInst>(UI))
-                        {
-                           SrcTy = L->getType();
-                        }
-                        else
-                        {
-                           SrcTy = cast<GetElementPtrInst>(UI)->getSourceElementType();
-                        }
-                        IndicesVector Indices;
-                        Indices.reserve(UI->getNumOperands() - 1);
-                        // Since loads will only have a single operand, and GEPs only a single
-                        // non-index operand, this will record direct loads without any indices,
-                        // and gep+loads with the GEP indices.
-                        for(User::op_iterator II = UI->op_begin() + 1, IE = UI->op_end(); II != IE; ++II)
-                        {
-                           Indices.push_back(cast<ConstantInt>(*II)->getSExtValue());
-                        }
-                        // GEPs with a single 0 index can be merged with direct loads
-                        if(Indices.size() == 1 && Indices.front() == 0)
-                        {
-                           Indices.clear();
-                        }
-                        ArgIndices.insert(std::make_pair(SrcTy, Indices));
-                     }
-                     assert(ArgIndices.size() == 1);
-
-                     for(const auto& ArgIndex : ArgIndices)
-                     {
-                        // not allowed to dereference ->begin() if size() is 0
-#if PANDA_LLVM_CLANG_MAJOR < 16
-                        Params.push_back(GetElementPtrInst::getIndexedType(
-                            cast<PointerType>(I->getType()->getScalarType())->getElementType(), ArgIndex.second));
-#else
-                        if(I->getType()->getScalarType()->isOpaquePointerTy())
-                        {
-                           report_promote_unsupported_opaque();
-                        }
-                        Params.push_back(GetElementPtrInst::getIndexedType(
-                            cast<PointerType>(I->getType()->getScalarType())->getNonOpaquePointerElementType(),
-                            ArgIndex.second));
-#endif
-#if PANDA_LLVM_CLANG_MAJOR > 4
+                        Params.push_back(elType);
+#if PANDA_LLVM_CLANG_MAJOR != 4
                         ArgAttrVec.push_back(AttributeSet());
 #endif
-                        assert(Params.back());
                      }
+                  }
+               }
+               else
+               {
+                  ScalarizeTable& ArgIndices = ScalarizedElements[&*I];
+                  for(User* U : I->users())
+                  {
+                     Instruction* UI = cast<Instruction>(U);
+                     Type* SrcTy;
+                     if(LoadInst* L = dyn_cast<LoadInst>(UI))
+                     {
+                        SrcTy = L->getType();
+                     }
+                     else
+                     {
+                        SrcTy = cast<GetElementPtrInst>(UI)->getSourceElementType();
+                     }
+                     IndicesVector Indices;
+                     Indices.reserve(UI->getNumOperands() - 1);
+                     // Since loads will only have a single operand, and GEPs only a single
+                     // non-index operand, this will record direct loads without any indices,
+                     // and gep+loads with the GEP indices.
+                     for(User::op_iterator II = UI->op_begin() + 1, IE = UI->op_end(); II != IE; ++II)
+                     {
+                        Indices.push_back(cast<ConstantInt>(*II)->getSExtValue());
+                     }
+                     // GEPs with a single 0 index can be merged with direct loads
+                     if(Indices.size() == 1 && Indices.front() == 0)
+                     {
+                        Indices.clear();
+                     }
+                     ArgIndices.insert(std::make_pair(SrcTy, Indices));
+                  }
+                  assert(ArgIndices.size() == 1);
+
+                  for(const auto& ArgIndex : ArgIndices)
+                  {
+                     Params.push_back(GetElementPtrInst::getIndexedType(AgTy, ArgIndex.second));
+#if PANDA_LLVM_CLANG_MAJOR > 4
+                     ArgAttrVec.push_back(AttributeSet());
+#endif
+                     assert(Params.back());
                   }
                }
             }
@@ -1079,27 +1021,14 @@ namespace llvm
       for(Function::arg_iterator I = function->arg_begin(), E = function->arg_end(), I2 = NF->arg_begin(); I != E;
           ++I, ++ArgNo)
       {
-         if(ArgNo <= 1 || (hasArgToBePromoted && argToPromote.at(function).count(ArgNo)))
+         if(ArgNo <= 1 || captures.count(ArgNo))
          {
             if(I->use_empty())
             {
                continue;
             }
-#if PANDA_LLVM_CLANG_MAJOR < 16
-            Type* AgTy = cast<PointerType>(I->getType())->getElementType();
-#else
-            if(I->getType()->isOpaquePointerTy() && ArgNo > 1)
-            {
-               llvm::report_fatal_error("OpenMP plug-in cannot rewrite the promoted parameters of an .omp_outlined "
-                                        "function with opaque pointers: use a compiler older than clang-16", false);
-            }
-            // the shared parameters (ArgNo 0/1) are replaced by the context-switch tid
-            // intrinsics below and do not need the element type, which is not
-            // discoverable with opaque pointers
-            Type* AgTy =
-                I->getType()->isOpaquePointerTy() ? static_cast<Type*>(nullptr) :
-                                                    cast<PointerType>(I->getType())->getNonOpaquePointerElementType();
-#endif
+            // The first two parameters are replaced by the thread ID intrinsics.
+            Type* AgTy = ArgNo <= 1 ? nullptr : captures.at(ArgNo);
             if(AgTy && AgTy->isStructTy())
             {
                assert(ArgNo > 1);
@@ -1274,12 +1203,8 @@ namespace llvm
          }
       }
       function->setLinkage(Function::ExternalLinkage);
-      if(hasArgToBePromoted)
-      {
-         // update argToPromote
-         argToPromote[NF] = argToPromote.at(function);
-         argToPromote.erase(function);
-      }
+      argToPromote[NF] = std::move(captures);
+      argToPromote.erase(function);
       updatedFunction = NF;
       function->eraseFromParent();
       return true;
@@ -1470,7 +1395,7 @@ namespace llvm
       return true;
    }
 
-   static bool promoteArgumentsCheck(llvm::Function* F, uint64_t argIndex)
+   static bool promoteArgumentsCheck(llvm::Function* F, uint64_t argIndex, Type* AgTy)
    {
       // Make sure that it is local to this module.
       if(!F || !F->hasLocalLinkage())
@@ -1511,6 +1436,28 @@ namespace llvm
       {
          return true;
       }
+#if PANDA_LLVM_CLANG_MAJOR >= 16
+#if PANDA_LLVM_CLANG_MAJOR < 19
+      if(Arg->getType()->isOpaquePointerTy())
+#endif
+      {
+         // Only promote direct reads of the allocated value. A ptr may also be
+         // used to access a subobject or reinterpret storage as a different type.
+         if(!AgTy->isIntegerTy() && !AgTy->isFloatingPointTy() && !AgTy->isPointerTy())
+         {
+            return false;
+         }
+         for(auto* U : Arg->users())
+         {
+            auto* load = dyn_cast<LoadInst>(U);
+            if(!load || !load->isSimple() || load->getType() != AgTy)
+            {
+               return false;
+            }
+         }
+         return true;
+      }
+#endif
 
       /// A vector used to hold the indices of a single GEP instruction
       using GEPIndicesSet = std::set<IndicesVector>;
@@ -1654,17 +1601,6 @@ namespace llvm
          }
       }
 
-#if PANDA_LLVM_CLANG_MAJOR < 16
-      Type* AgTy = cast<PointerType>(Arg->getType())->getElementType();
-#else
-      if(Arg->getType()->isOpaquePointerTy())
-      {
-         LLVM_DEBUG(llvm::dbgs() << "OpenMP pluging does not support opaque pointers.\n");
-         return false;
-      }
-      Type* AgTy = cast<PointerType>(Arg->getType())->getNonOpaquePointerElementType();
-#endif
-
       const auto& DL = F->getParent()->getDataLayout();
       const auto isSafeToPromote = Arg->hasByValAttr() && (isDenselyPacked(AgTy, DL) || !canPaddingBeAccessed(Arg));
       if(isSafeToPromote)
@@ -1694,11 +1630,8 @@ namespace llvm
       return true;
    }
 
-   // Checks if the padding bytes of an argument could be accessed.
-
-   static bool manage_fork_call(Module& M, bool computeArgToPromote,
-                                std::map<Function*, std::set<uint64_t>>& argToPromote,
-                                std::set<uint64_t> deadArgToPromote, std::set<Function*>& ompOutlinedList)
+   static bool manage_fork_call(Module& M, bool computeArgToPromote, CaptureTypes& argToPromote,
+                                std::set<Function*>& ompOutlinedList)
    {
       bool res = false;
       llvm::Function* bambuFun = M.getFunction(TOSTRING(KMP_FORK_CALL));
@@ -1717,10 +1650,7 @@ namespace llvm
             {
                if(argNo == 1 || argNo > 2)
                {
-                  if(deadArgToPromote.find(argNo - 1) == deadArgToPromote.end())
-                  {
-                     ArgTys.push_back(V.getType());
-                  }
+                  ArgTys.push_back(V.getType());
                }
                else
                {
@@ -1847,6 +1777,7 @@ namespace llvm
          unsigned int argNum = 0;
          llvm::IRBuilder<> Builder(call_inst);
          Function* omp_outlined = nullptr;
+         bool firstFork = false;
          for(auto It = call_inst->arg_begin(), ItEnd = call_inst->arg_end(); It != ItEnd; ++It, ++argNum)
          {
             if(argNum == 1 && !computeArgToPromote)
@@ -1879,46 +1810,42 @@ namespace llvm
                }
                else
                {
-                  ompOutlinedList.insert(omp_outlined);
+                  firstFork = ompOutlinedList.insert(omp_outlined).second;
                }
             }
             else if(argNum > 2)
             {
                if(computeArgToPromote)
                {
-                  if((*It)->getValueID() == llvm::Value::InstructionVal + llvm::Instruction::Alloca &&
-                     promoteArgumentsCheck(omp_outlined, argNum - 1))
+                  auto* allocation = dyn_cast<AllocaInst>(*It);
+                  auto* type = allocation ? allocation->getAllocatedType() : nullptr;
+                  auto& captures = argToPromote[omp_outlined];
+                  const auto index = argNum - 1;
+                  if(firstFork)
                   {
-                     argToPromote[omp_outlined].insert(argNum - 1);
+                     if(type && promoteArgumentsCheck(omp_outlined, index, type))
+                     {
+                        captures.emplace(index, type);
+                     }
+                  }
+                  else
+                  {
+                     // Every call to this microtask must agree on the promoted type.
+                     auto capture = captures.find(index);
+                     if(capture != captures.end() && capture->second != type)
+                     {
+                        captures.erase(capture);
+                     }
                   }
                }
                else
                {
-                  if(argToPromote.find(omp_outlined) != argToPromote.end() &&
-                     argToPromote.find(omp_outlined)->second.find(argNum - 1) !=
-                         argToPromote.find(omp_outlined)->second.end())
+                  const auto& captures = argToPromote.at(omp_outlined);
+                  const auto capture = captures.find(argNum - 1);
+                  if(capture != captures.end())
                   {
-                     if(deadArgToPromote.find(argNum - 1) == deadArgToPromote.end())
+                     if(Type* AgTy = capture->second)
                      {
-#if PANDA_LLVM_CLANG_MAJOR < 16
-                        Type* AgTy = cast<PointerType>((*It)->getType())->getElementType();
-#else
-                        Type* AgTy = nullptr;
-                        if(auto alloca = dyn_cast<AllocaInst>(*It))
-                        {
-                           // with opaque pointers the pointee type comes from the allocation
-                           AgTy = alloca->getAllocatedType();
-                        }
-                        else if(!(*It)->getType()->isOpaquePointerTy())
-                        {
-                           AgTy = cast<PointerType>((*It)->getType())->getNonOpaquePointerElementType();
-                        }
-                        if(!AgTy)
-                        {
-                           llvm::report_fatal_error("OpenMP plug-in cannot recover the type of a shared argument "
-                                                    "passed to " TOSTRING(KMP_FORK_CALL), false);
-                        }
-#endif
                         if(AgTy->isStructTy())
                         {
                            StructType* STy = cast<StructType>(AgTy);
@@ -2057,9 +1984,8 @@ namespace llvm
 
          auto default_nt = llvm::ConstantInt::get(M.getContext(), llvm::APInt(32, dflt_nthreads));
          std::set<Function*> ompOutlinedList;
-         std::map<Function*, std::set<uint64_t>> argToPromote;
-         std::set<uint64_t> deadArgToPromote;
-         manage_fork_call(M, true, argToPromote, deadArgToPromote, ompOutlinedList);
+         CaptureTypes argToPromote;
+         manage_fork_call(M, true, argToPromote, ompOutlinedList);
          for(auto& fun : M.getFunctionList())
          {
             if(fun.isIntrinsic() || fun.isDeclaration())
@@ -2086,13 +2012,13 @@ namespace llvm
          {
             Function* updatedF = F;
             auto res_fix_omp_outline_parameters =
-                fix_omp_outline_parameters(F, argToPromote, deadArgToPromote, updatedF);
+                fix_omp_outline_parameters(F, argToPromote, updatedF);
             changed = res_fix_omp_outline_parameters || changed;
             updatedOutlinedList.insert(updatedF);
          }
          ompOutlinedList = std::move(updatedOutlinedList);
 
-         auto res_manage_fork_call = manage_fork_call(M, false, argToPromote, deadArgToPromote, ompOutlinedList);
+         auto res_manage_fork_call = manage_fork_call(M, false, argToPromote, ompOutlinedList);
          changed = res_manage_fork_call || changed;
          return changed;
       }
