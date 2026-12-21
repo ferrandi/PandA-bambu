@@ -538,7 +538,8 @@ void conn_binding::add_input_holds(const hlsRef HLS, const structural_managerRef
          hold_output->type_resize(bitsize);
          SM->add_connection(clock, hold_clock);
          SM->add_connection(reset, hold_reset);
-         const auto held_signal = SM->add_sign(name + "_out", circuit, fu_input->get_typeRef());
+         /// the type of the cell output: a signed or unsigned signal would need a conversion on an output in VHDL
+         const auto held_signal = SM->add_sign(name + "_out", circuit, hold_output->get_typeRef());
          SM->add_connection(hold_output, held_signal);
          SM->add_connection(held_signal, fu_input);
          input_hold_inputs[fu_input] = hold_input;
