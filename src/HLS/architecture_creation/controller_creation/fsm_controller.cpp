@@ -733,7 +733,7 @@ void fsm_controller::add_FSM_stages(structural_managerRef SM)
    const auto get_fsm_state = [&](FSMInfo::state_descriptor state) -> const FSMInfo::stateData& {
       return fsm_info->getState(state);
    };
-   if(is_function_pipelined && !FB->is_stp())
+   if(is_function_pipelined)
    {
       const auto data = FB->GetOpGraph(FunctionBehavior::CFG);
       std::list<FSMInfo::state_descriptor> working_list;

@@ -226,7 +226,6 @@ DesignFlowStep_Status buildFSM::InternalExec()
    std::map<unsigned, std::map<unsigned, std::list<FSMInfo::state_descriptor>>> last_LP_states;
 
    const auto is_function_pipelined = FB->is_function_pipelined();
-   const auto is_stallable_pipelined = FB->is_stp();
    auto pipelined_function_latency = 0u;
 
    /// initialize the state entry and exit
@@ -449,7 +448,8 @@ DesignFlowStep_Status buildFSM::InternalExec()
       CustomOrderedMap<unsigned int, FSMInfo::state_descriptor> next_LP_first_state;
       INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
                      "---n_iter_LP_FSM_building=" + STR(n_iter_LP_FSM_building) + " LPII=" + STR(LPII));
-      for(unsigned LP_Index = (is_function_pipelined && !is_stallable_pipelined) ? (n_iter_LP_FSM_building - 1) : 0;
+      /// a pipelined function has no prologue states, whatever its style: the controller has one valid bit per stage
+      for(unsigned LP_Index = is_function_pipelined ? (n_iter_LP_FSM_building - 1) : 0;
           LP_Index < n_iter_LP_FSM_building; ++LP_Index)
       {
          INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level, "---LP_Index " + STR(LP_Index));

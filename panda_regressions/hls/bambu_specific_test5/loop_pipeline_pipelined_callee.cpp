@@ -1,15 +1,19 @@
 /* Calls of a function pipelined with II=3 (fp_kernel). Its controller runs its stages in a cycle of 3 states and takes
  * a new start only in the first one, so two calls in flight must start a multiple of 3 cycles apart: a loop calling it
  * is pipelined with an II that is a multiple of 3, and straight-line calls are delayed to keep the phase.
- * The variant is selected with --extra-cc-options=-DLP_<variant>. Testbench: tb_loop_pipeline_callee.cpp, the result is
- * checked against the C execution by the co-simulation. */
+ * The variant is selected with --extra-cc-options=-DLP_<variant>, and LP_CALLEE_STP also gives fp_kernel style=stp.
+ * Testbench: tb_loop_pipeline_callee.cpp, the result is checked against the C execution by the co-simulation. */
 #define N 32
 #define CHUNK 4
 
 /* Not inlined, so that it stays a pipelined function */
 extern "C" __attribute__((noinline)) int fp_kernel(const int in[CHUNK], int a, int n)
 {
+#if defined(LP_CALLEE_STP)
+#pragma HLS pipeline II=3 style=stp
+#else
 #pragma HLS pipeline II=3
+#endif
    int acc = 0;
    for(int i = 0; i < CHUNK; ++i)
    {
