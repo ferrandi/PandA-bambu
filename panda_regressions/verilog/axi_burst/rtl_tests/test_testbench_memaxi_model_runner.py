@@ -47,6 +47,7 @@ class ModelRunnerContract(unittest.TestCase):
         return r'''if [[ ${1:-} == -version ]]; then echo "Questa mock version"; exit 0; fi
 args=" $* "
 delay=$(sed -n 's/.*-gWRITE_DELAY=\([0-9]*\).*/\1/p' <<<"$args")
+read_delay=$(sed -n 's/.*-gREAD_DELAY=\([0-9]*\).*/\1/p' <<<"$args")
 case_name=$(sed -n 's/.*+NEGATIVE=\([^ ]*\).*/\1/p' <<<"$args")
 if [[ ${MOCK_MODE:-pass} == timeout && -n $case_name ]]; then
     echo "F0_NEGATIVE_START case=$case_name delay=$delay"
@@ -86,6 +87,9 @@ if [[ ${MOCK_MODE:-pass} != missing-response-injection-marker ]]; then
 fi
 echo "F0_WITNESS_PASS R_MULTI_BEAT_DRAIN"
 for order in 0 1 2; do echo "F0_WRITE_TIMING_PASS order=$order delay=$delay beat=0"; done
+if [[ ${MOCK_MODE:-pass} != missing-read-timing-marker ]]; then
+    for requests in 1 6; do echo "F0_READ_TIMING_PASS requests=$requests delay=${read_delay:-2}"; done
+fi
 exit 0'''
 
     def run_qualify(self, mode: str = "pass") -> subprocess.CompletedProcess[str]:
@@ -101,7 +105,7 @@ exit 0'''
         self.assertEqual(result.returncode, 0, result.stdout)
         out = self.case / "out-pass"
         logs = sorted((out / "logs").glob("*.log"))
-        self.assertEqual(len(logs), 19)  # extraction, version, tool logs, 2 positive + 12 negative
+        self.assertEqual(len(logs), 21)  # extraction, version, tool logs, 2 + 2 positive + 12 negative
         for log in logs:
             if log.name in {"extract.log", "vlib.log", "vmap.log", "vlog.log"}:
                 continue
@@ -129,6 +133,11 @@ exit 0'''
         self.assertTrue(log.is_file())
         self.assertIn("F0_QUALIFY_PASS", log.read_text(encoding="utf-8"))
         self.assertNotIn("F0_RESPONSE_INJECTION_PASS", log.read_text(encoding="utf-8"))
+
+    def test_missing_read_timing_marker_fails_closed(self) -> None:
+        result = self.run_qualify("missing-read-timing-marker")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("missed read timing requests=1 delay=1", result.stdout)
 
     def test_raw_134_accepts_exact_fatal_with_single_aborted_and_context(self) -> None:
         result = self.run_qualify("aborted")

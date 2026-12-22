@@ -1086,13 +1086,24 @@ wire r_pop = rvalid_reg &amp;&amp; rready;
 wire ar_pop = r_pop &amp;&amp; rlast_reg;
 wire [31 : 0] read_slot = ar_pop ? (ar_head_reg + 1) % C_AR : ar_head_reg;
 wire [31 : 0] read_beat = r_pop ? (rlast_reg ? 0 : ar_beat_reg + 1) : ar_beat_reg;
-wire read_load = (!rvalid_reg || rready) &amp;&amp; (ar_count_reg &gt; (ar_pop ? 1 : 0)) &amp;&amp;
-                 cycle_count_reg &gt;= ar_time_reg[read_slot] + READ_DELAY - 1;
-wire [BITSIZE_addr - 1 : 0] read_address = ar_burst_reg[read_slot] == 2'b00
-                                               ? ar_addr_reg[read_slot]
-                                               : (read_beat == 0 ? ar_addr_reg[read_slot] :
-                                                  (ar_addr_reg[read_slot] / (1 &lt;&lt; ar_size_reg[read_slot]) +
-                                                   read_beat) * (1 &lt;&lt; ar_size_reg[read_slot]));
+// A request accepted on this edge is served directly when no older read is
+// queued, as the write path does, so that READ_DELAY = 1 answers in one cycle.
+wire ar_is_new = ar_push &amp;&amp; ar_count_reg == (ar_pop ? 1 : 0);
+wire [BITSIZE_id - 1 : 0] read_id = ar_is_new ? arid : ar_id_reg[read_slot];
+wire [BITSIZE_addr - 1 : 0] read_base = ar_is_new ? araddr : ar_addr_reg[read_slot];
+wire [BITSIZE_size - 1 : 0] read_size = ar_is_new ? arsize : ar_size_reg[read_slot];
+wire [BITSIZE_burst - 1 : 0] read_burst = ar_is_new ? arburst : ar_burst_reg[read_slot];
+wire [BITSIZE_len - 1 : 0] read_length = ar_is_new ? arlen : ar_len_reg[read_slot];
+wire [BITSIZE_rresp - 1 : 0] new_read_resp = next_read_resp_valid_reg ? next_read_resp_value_reg : '0;
+wire [BITSIZE_rresp - 1 : 0] read_resp = ar_is_new ? new_read_resp : ar_resp_reg[read_slot];
+wire [63 : 0] read_time = ar_is_new ? cycle_count_reg : ar_time_reg[read_slot];
+wire read_load = (!rvalid_reg || rready) &amp;&amp; (ar_is_new || ar_count_reg &gt; (ar_pop ? 1 : 0)) &amp;&amp;
+                 cycle_count_reg &gt;= read_time + READ_DELAY - 1;
+wire [BITSIZE_addr - 1 : 0] read_address = read_burst == 2'b00
+                                               ? read_base
+                                               : (read_beat == 0 ? read_base :
+                                                  (read_base / (1 &lt;&lt; read_size) + read_beat) *
+                                                      (1 &lt;&lt; read_size));
 
 // AXI4 write data has no ID. Associate it with the oldest incomplete AW,
 // including an AW accepted on this edge when there is no older owner.
@@ -1294,7 +1305,7 @@ begin : update_ar_resp
   end
   else if(ar_push)
   begin
-    ar_resp_reg[ar_tail_reg] &lt;= next_read_resp_valid_reg ? next_read_resp_value_reg : '0;
+    ar_resp_reg[ar_tail_reg] &lt;= new_read_resp;
     if(next_read_resp_valid_reg)
     begin
       next_read_resp_valid_reg &lt;= 1'b0;
@@ -1346,7 +1357,7 @@ begin
   begin
     if(read_load)
     begin
-      rid_reg &lt;= ar_id_reg[read_slot];
+      rid_reg &lt;= read_id;
     end
   end
 end
@@ -1361,7 +1372,7 @@ begin
   begin
     if(read_load)
     begin
-      rlast_reg &lt;= read_beat == ar_len_reg[read_slot];
+      rlast_reg &lt;= read_beat == read_length;
     end
   end
 end
@@ -1376,7 +1387,7 @@ begin
   begin
     if(read_load)
     begin
-      rresp_reg &lt;= ar_resp_reg[read_slot];
+      rresp_reg &lt;= read_resp;
     end
   end
 end
@@ -1720,14 +1731,14 @@ begin : independent_axi_model
   begin
     if(read_load)
     begin
-      case(ar_burst_reg[read_slot])
+      case(read_burst)
         2'b00, 2'b01:
         begin
           rdata_reg &lt;= m_utils.read_a((read_address / BYTES_PER_WORD) * BYTES_PER_WORD);
         end
         default:
         begin
-          $fatal(1, &quot;Unsupported AXI read burst type: %0d&quot;, ar_burst_reg[read_slot]);
+          $fatal(1, &quot;Unsupported AXI read burst type: %0d&quot;, read_burst);
         end
       endcase
     end

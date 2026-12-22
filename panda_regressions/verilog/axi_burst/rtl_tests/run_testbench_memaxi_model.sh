@@ -187,6 +187,12 @@ else
             -do 'run -all; quit -f' || true
         check_positive_run "$LOG" "$MODE WRITE_DELAY=$delay" qualify
     done
+    for delay in 1 3; do
+        LOG="$OUT/logs/$MODE-read-delay-$delay.log"
+        run_vsim "$LOG" -c work.tb_testbench_memaxi_model -gREAD_DELAY="$delay" "+MODE=$MODE" \
+            -do 'run -all; quit -f' || true
+        check_positive_run "$LOG" "$MODE READ_DELAY=$delay" qualify
+    done
     if [[ $MODE == qualify ]]; then
         for delay in 1 63; do
             for test_case in early_wlast missing_final_wlast read_wrap read_reserved write_wrap write_reserved; do
@@ -268,6 +274,21 @@ else
                 exit 1
             }
         done
+    done
+    for delay in 1 3; do
+        LOG="$OUT/logs/$MODE-read-delay-$delay.log"
+        for requests in 1 6; do
+            grep -Eq "F0_READ_TIMING_PASS requests=$requests delay=$delay\$" "$LOG" || {
+                echo "qualify mode missed read timing requests=$requests delay=$delay" >&2
+                tail -n 120 "$LOG" >&2
+                exit 1
+            }
+        done
+        if ! grep -Eq 'F0_QUALIFY_PASS' "$LOG" || grep -Eq 'F0_QUALIFY_FAILURE|F0_EXPECTED_VIOLATION' "$LOG"; then
+            echo "qualify mode reported a violation for READ_DELAY=$delay" >&2
+            tail -n 120 "$LOG" >&2
+            exit 1
+        fi
     done
 fi
 echo "PASS TestbenchMEMAXI $MODE; artifacts: $OUT"
