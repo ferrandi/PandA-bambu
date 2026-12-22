@@ -29,6 +29,42 @@ constexpr T half(T x)
    return x / 2;
 }
 
+#if defined(LP_LOOP_CONSTANT_EVALUATED)
+/* 3 in a constant expression, 2 when it is only folded */
+constexpr int evaluated_ii()
+{
+   return __builtin_is_constant_evaluated() ? 3 : 2;
+}
+#endif
+
+/* const_object.reuse_factor has a known value, but it is not a constant expression */
+struct object_config
+{
+   int reuse_factor;
+};
+const object_config const_object{3};
+
+enum class scoped_config : int
+{
+   reuse_factor = 3
+};
+
+template <class T>
+constexpr int size_of = sizeof(T);
+
+#if defined(LP_LOOP_NAMESPACE_LAMBDA)
+/* Loop form in a lambda that is not in the body of a function */
+auto namespace_kernel = [](const int in[N], int a, int n) {
+   int acc = 0;
+   for(int i = 0; i < n; ++i)
+   {
+#pragma HLS pipeline II = K1 + 2
+      acc += in[i] * a + 3;
+   }
+   return acc;
+};
+#endif
+
 /* Loop form in a function template */
 template <class CONFIG_T, int K>
 int lp_kernel(const int in[N], int a, int n)
@@ -47,6 +83,21 @@ int lp_kernel(const int in[N], int a, int n)
 #elif defined(LP_LOOP_NEGATIVE)
       /* -1 in lp_kernel<config3, 1>: an error */
 #pragma HLS pipeline II = K - 2
+#elif defined(LP_LOOP_UNSIGNED)
+      /* a value above the signed 64-bit range: an error that names it as it is */
+#pragma HLS pipeline II = ~0ULL
+#elif defined(LP_LOOP_WIDE)
+      /* a value above 64 bits (-m64): out of range, not a non-constant */
+#pragma HLS pipeline II = (__int128)1 << 64
+#elif defined(LP_LOOP_CONSTANT_EVALUATED)
+#pragma HLS pipeline II = evaluated_ii()
+#elif defined(LP_LOOP_CONST_OBJECT)
+#pragma HLS pipeline II = const_object.reuse_factor
+#elif defined(LP_LOOP_SCOPED_ENUM)
+#pragma HLS pipeline II = scoped_config::reuse_factor
+#elif defined(LP_LOOP_OVERFLOW)
+      /* 3 only if the signed overflow wraps: an error */
+#pragma HLS pipeline II = 2147483647 + 2147483647 + 5
 #elif defined(LP_LOOP_NOT_CONSTANT)
       /* not a constant: an error */
 #pragma HLS pipeline II = n
@@ -70,6 +121,9 @@ __attribute__((noinline)) int fp_kernel(const int in[CHUNK], int a, int n)
 #elif defined(LP_FN_STYLE)
    /* the value ends before style */
 #pragma HLS pipeline II = int{K + 1} style = frp
+#elif defined(LP_FN_TEMPLATE_ID_OFF)
+   /* the '>' that closes the template arguments ends the value, so off is an attribute */
+#pragma HLS pipeline II = size_of<int> off
 #elif defined(LP_FN_NEGATIVE)
    /* -1 in fp_kernel<config2, 1>: an error */
 #pragma HLS pipeline II = K - 2
@@ -94,14 +148,39 @@ extern "C" __attribute__((noinline)) int fp_plain(const int in[CHUNK], int a, in
    return acc;
 }
 
+#if defined(LP_FN_MEMBER) || defined(LP_FN_BEFORE_MEMBER)
+/* Function form in a member function defined in its class: in the body, or before the declaration (an error) */
+struct member_kernel
+{
+#if defined(LP_FN_BEFORE_MEMBER)
+#pragma HLS pipeline II = K1 + 1
+#endif
+   __attribute__((noinline)) int run(const int in[CHUNK], int a, int n) const
+   {
+#if defined(LP_FN_MEMBER)
+#pragma HLS pipeline II = K1 + 1
+#endif
+      int acc = 0;
+      for(int i = 0; i < CHUNK; ++i)
+      {
+         acc += i < n ? in[i] * a + 3 : 0;
+      }
+      return acc;
+   }
+};
+#endif
+
 extern "C" int lp_sum(const int in[N], int a, int n)
 {
-#if defined(LP_FN_TEMPLATE) || defined(LP_FN_TEMPLATE_CALL) || defined(LP_FN_STYLE) || defined(LP_FN_NEGATIVE) || defined(LP_FN_PLAIN)
+#if defined(LP_FN_TEMPLATE) || defined(LP_FN_TEMPLATE_CALL) || defined(LP_FN_STYLE) || defined(LP_FN_NEGATIVE) || \
+    defined(LP_FN_PLAIN) || defined(LP_FN_TEMPLATE_ID_OFF) || defined(LP_FN_MEMBER) || defined(LP_FN_BEFORE_MEMBER)
    int acc = 0;
    for(int j = 0; j < N; j += CHUNK)
    {
 #if defined(LP_FN_PLAIN)
       acc += fp_plain(in + j, a, n - j);
+#elif defined(LP_FN_MEMBER) || defined(LP_FN_BEFORE_MEMBER)
+      acc += member_kernel().run(in + j, a, n - j);
 #else
       acc += fp_kernel<config2, 1>(in + j, a, n - j);
 #endif
@@ -114,6 +193,8 @@ extern "C" int lp_sum(const int in[N], int a, int n)
 #pragma HLS pipeline II = (K1 * 2)
       acc += in[i] * a + 3;
    return acc;
+#elif defined(LP_LOOP_NAMESPACE_LAMBDA)
+   return namespace_kernel(in, a, n);
 #elif defined(LP_LOOP_COMMA)
    /* two values: an error */
    int acc = 0;
