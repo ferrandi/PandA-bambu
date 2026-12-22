@@ -131,3 +131,10 @@ function_pipeline_stp.cpp --generate-tb=BENCHMARKS_ROOT/tb_function_pipeline_stp
 function_pipeline_stp.cpp --generate-tb=BENCHMARKS_ROOT/tb_function_pipeline_stp.cpp --top-fname=fp_top --extra-cc-options=-DFP_STP_STATIC --tb-extra-cc-options=-DFP_STP_STATIC --benchmark-name=function_pipeline_stp_static
 function_pipeline_stp.cpp --generate-tb=BENCHMARKS_ROOT/tb_function_pipeline_stp.cpp --top-fname=fp_top --extra-cc-options=-DFP_STP_WAIT --tb-extra-cc-options=-DFP_STP_WAIT --benchmark-name=function_pipeline_stp_wait
 function_pipeline_stp.cpp --generate-tb=BENCHMARKS_ROOT/tb_function_pipeline_stp.cpp --top-fname=fp_top --extra-cc-options=-DFP_STP_CHANNEL --tb-extra-cc-options=-DFP_STP_CHANNEL --generate-interface=INFER --benchmark-name=function_pipeline_stp_channel
+function_pipeline_wait.cpp --generate-tb=BENCHMARKS_ROOT/tb_function_pipeline_wait.cpp --top-fname=fp_top -DFP_WAIT_ONE -DFP_WAIT_II=1 --benchmark-name=function_pipeline_wait_one
+function_pipeline_wait.cpp --generate-tb=BENCHMARKS_ROOT/tb_function_pipeline_wait.cpp --top-fname=fp_top -DFP_WAIT_ONE -DFP_WAIT_II=1 -DFP_WAIT_STP --benchmark-name=function_pipeline_wait_one_stp
+function_pipeline_wait.cpp --generate-tb=BENCHMARKS_ROOT/tb_function_pipeline_wait.cpp --top-fname=fp_top -DFP_WAIT_TWO -DFP_WAIT_II=1 --benchmark-name=function_pipeline_wait_two
+function_pipeline_wait.cpp --generate-tb=BENCHMARKS_ROOT/tb_function_pipeline_wait.cpp --top-fname=fp_top -DFP_WAIT_TWO -DFP_WAIT_II=1 -DFP_WAIT_STP --benchmark-name=function_pipeline_wait_two_stp
+function_pipeline_wait.cpp --generate-tb=BENCHMARKS_ROOT/tb_function_pipeline_wait.cpp --top-fname=fp_top -DFP_WAIT_CALL -DFP_WAIT_II=1 --benchmark-name=function_pipeline_wait_call
+function_pipeline_wait.cpp --generate-tb=BENCHMARKS_ROOT/tb_function_pipeline_wait.cpp --top-fname=fp_top -DFP_WAIT_CALL -DFP_WAIT_II=1 -DFP_WAIT_STP --benchmark-name=function_pipeline_wait_call_stp
+function_pipeline_wait.cpp --generate-tb=BENCHMARKS_ROOT/tb_function_pipeline_wait.cpp --top-fname=fp_top -DFP_WAIT_CALL -DFP_WAIT_II=2 --benchmark-name=function_pipeline_wait_call_ii2
