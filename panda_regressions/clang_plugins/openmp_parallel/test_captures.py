@@ -14,6 +14,37 @@ void kernel(signed char n) {
 """
 
 
+FIELDS = """
+typedef struct { int scale; int bias; } Params;
+extern void consume(int);
+extern void publish(int *);
+void kernel(int x, int y) {
+  Params p;
+  p.scale = x;
+  p.bias = y;
+#ifdef PUBLISH_FIELD
+  publish(&p.bias);
+#endif
+#pragma omp parallel num_threads(2)
+  consume(p.scale + p.bias);
+}
+"""
+
+
+HELPER = """
+static __attribute__((noinline)) void limit(int *value, int bound) {
+  if (*value > bound)
+    *value = bound;
+}
+extern void consume(int);
+void kernel(int gain) {
+  limit(&gain, 5);
+#pragma omp parallel num_threads(2)
+  consume(gain);
+}
+"""
+
+
 ALIASED = """
 int out;
 void kernel(void) {
@@ -76,26 +107,45 @@ def main():
         clang.extend(['-Xclang', '-no-opaque-pointers'])
         opt.append('-opaque-pointers=0')
     transform = [*opt, '-load-pass-plugin=' + args.plugin, '-passes=openmpBambu', '-verify-each', '-S', '-o', '-']
-    raw = subprocess.check_output(clang, input=SOURCE, text=True)
-    ir = subprocess.check_output(transform, input=raw, text=True)
-    # The LLVM verifier can accept a load whose type disagrees with the typed pointer.
-    subprocess.run([*opt, '-disable-output'], input=ir, text=True, check=True)
+
+    def compile_and_transform(source, *flags):
+        raw = subprocess.check_output([*clang, *flags], input=source, text=True)
+        ir = subprocess.check_output(transform, input=raw, text=True)
+        # The LLVM verifier can accept a load whose type disagrees with the typed pointer.
+        subprocess.run([*opt, '-disable-output'], input=ir, text=True, check=True)
+        return ir
+
+    ir = compile_and_transform(SOURCE)
     if len(re.findall(r'call .*@__kmp_bambu_fork_call\(.*?, i8 %[^,)]+\)', ir)) != 2:
         raise RuntimeError(f'Expected the captured byte by value at both fork calls\n{ir}')
 
     if not re.search(r'define internal void @[^ (]*omp_outlined[^(]*\(i8 %', ir):
         raise RuntimeError(f'Expected the outlined function to take a byte\n{ir}')
 
-    raw = subprocess.check_output(clang, input=ALIASED, text=True)
-    ir = subprocess.check_output(transform, input=raw, text=True)
+    # Only the typed-pointer path currently supports splitting a captured struct.
+    if args.version in (13, 16):
+        ir = compile_and_transform(FIELDS)
+        if not re.search(r'call .*@__kmp_bambu_fork_call\(.*, i32 %[\w.]+, i32 %[\w.]+\)', ir):
+            raise RuntimeError(f'Expected both locally initialized fields by value\n{ir}')
+
+        ir = compile_and_transform(FIELDS, '-DPUBLISH_FIELD')
+        if not re.search(r'call .*@__kmp_bambu_fork_call\(.*, %struct.Params\* %[\w.]+\)', ir):
+            raise RuntimeError(f'Expected the struct by reference when a field address escapes\n{ir}')
+
+    # The helper may write through its nocapture argument. Pass the updated value.
+    ir = compile_and_transform(HELPER)
+    if not re.search(r'call [^\n]*@limit\(.*?(%[\w.]+) = load i32,.*?'
+                     r'call [^\n]*@__kmp_bambu_fork_call\([^\n]*, i32 \1\)', ir, re.S):
+        raise RuntimeError(f'Expected gain to be loaded after limit and passed by value\n{ir}')
+
+    ir = compile_and_transform(ALIASED)
     # p can be passed by value, but n must be reloaded after the write through p.
     body = re.search(r'define internal void @[^ (]*omp_outlined[^(]*\((.*?)\n}', ir, re.S)
     if not body or not re.search(r'store i32 1,.*?(%[\w.]+) = load i32,.*?store i32 \1, [^\n]*@out',
                                  body.group(1), re.S):
         raise RuntimeError(f'Expected the read of n after the write through p\n{ir}')
 
-    raw = subprocess.check_output(clang, input=OTHER_FORK, text=True)
-    ir = subprocess.check_output(transform, input=raw, text=True)
+    ir = compile_and_transform(OTHER_FORK)
     if len(re.findall(r'call .*@__kmp_bambu_fork_call\(.*, (?:ptr|i32\*) %[^,)]+\)', ir)) != 2:
         raise RuntimeError(f'Expected both forks to preserve the published address\n{ir}')
 

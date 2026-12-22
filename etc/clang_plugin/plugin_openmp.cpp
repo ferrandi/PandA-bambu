@@ -1639,9 +1639,9 @@ namespace llvm
 
    // A load-only outlined parameter can still observe writes through an alias.
    // Check every use of its storage, including other captures of the same address.
-   static bool hasLocalCaptureAddress(const AllocaInst* allocation, const std::set<const Use*>& readOnlyCaptures)
+   static bool hasLocalCaptureAddress(const Value* address, const std::set<const Use*>& readOnlyCaptures)
    {
-      return std::all_of(allocation->use_begin(), allocation->use_end(), [&](const Use& use) {
+      return std::all_of(address->use_begin(), address->use_end(), [&](const Use& use) {
          const auto* user = use.getUser();
          if(readOnlyCaptures.count(&use) || isLifetimeMarker(user))
          {
@@ -1654,10 +1654,20 @@ namespace llvm
          if(const auto* store = dyn_cast<StoreInst>(user))
          {
             // Storing into the slot is fine. Storing its address publishes an alias.
-            return store->isSimple() && store->getValueOperand() != allocation;
+            return store->isSimple() && store->getValueOperand() != address;
          }
-         // Typed pointers need a cast to i8* for lifetime intrinsics.
-         return isa<BitCastInst>(user) && std::all_of(user->user_begin(), user->user_end(), isLifetimeMarker);
+         if(const auto* call = dyn_cast<CallInst>(user))
+         {
+            // The callee cannot keep the address after it returns.
+#if PANDA_LLVM_CLANG_MAJOR >= 11
+            return call->isArgOperand(&use) && call->doesNotCapture(call->getArgOperandNo(&use));
+#else
+            const ImmutableCallSite site(call);
+            return site.isArgOperand(&use) && site.doesNotCapture(site.getArgumentNo(&use));
+#endif
+         }
+         return (isa<BitCastInst>(user) || isa<GetElementPtrInst>(user)) &&
+                hasLocalCaptureAddress(user, readOnlyCaptures);
       });
    }
 
