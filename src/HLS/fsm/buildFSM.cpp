@@ -775,8 +775,8 @@ DesignFlowStep_Status buildFSM::InternalExec()
                   if(is_function_pipelined && isLP && LP_Index == n_iter_LP_FSM_building - 1 &&
                      l == min_cstep + (LPII - 1))
                   {
-                     edgeInfoObj = FSMInfo::buildUnboundedCondition(doneVariableLatencyOpEdgeCondition, ops,
-                                                                    current_LP_first_state, stEdgeFeedback);
+                     edgeInfoObj = FSMInfo::buildUnboundedCondition(doneVariableLatencyOpEdgeCondition, ops, s_curState,
+                                                                    stEdgeFeedback);
                      fsm_info->createEdge(waiting_state, current_LP_first_state, edgeInfoObj);
                   }
                }
@@ -808,7 +808,8 @@ DesignFlowStep_Status buildFSM::InternalExec()
                if(call_states.count(s_curState))
                {
                   const auto ops = ordered_unique_ops(call_operations.at(s_curState), dfg);
-                  ed = FSMInfo::buildUnboundedCondition(doneVariableLatencyOpEdgeCondition, ops, current_LP_first_state,
+                  /// the condition belongs to the state that waits, not to the first state that it goes back to
+                  ed = FSMInfo::buildUnboundedCondition(doneVariableLatencyOpEdgeCondition, ops, s_curState,
                                                         stEdgeFeedback);
                }
                fsm_info->createEdge(s_curState, current_LP_first_state, ed);
