@@ -89,3 +89,4 @@ function_pipeline_wait.cpp --generate-tb=BENCHMARKS_ROOT/tb_function_pipeline_wa
 function_pipeline_wait.cpp --generate-tb=BENCHMARKS_ROOT/tb_function_pipeline_wait.cpp --top-fname=fp_top -DFP_WAIT_CALL -DFP_WAIT_II=1 --benchmark-name=function_pipeline_wait_call
 function_pipeline_wait.cpp --generate-tb=BENCHMARKS_ROOT/tb_function_pipeline_wait.cpp --top-fname=fp_top -DFP_WAIT_CALL -DFP_WAIT_II=1 -DFP_WAIT_STP --benchmark-name=function_pipeline_wait_call_stp
 function_pipeline_wait.cpp --generate-tb=BENCHMARKS_ROOT/tb_function_pipeline_wait.cpp --top-fname=fp_top -DFP_WAIT_CALL -DFP_WAIT_II=2 --benchmark-name=function_pipeline_wait_call_ii2
+function_pipeline_wait.cpp --generate-tb=BENCHMARKS_ROOT/tb_function_pipeline_wait.cpp --top-fname=fp_top -DFP_WAIT_LAST -DFP_WAIT_II=2 --benchmark-name=function_pipeline_wait_last_ii2

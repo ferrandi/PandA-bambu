@@ -37,7 +37,7 @@ extern "C" __attribute__((noinline)) int fp_wait(int v, int k)
    FP_PIPELINE
    return v * k * v + fp_ones(v) * k;
 }
-#elif defined(FP_WAIT_TWO)
+#elif defined(FP_WAIT_TWO) || defined(FP_WAIT_LAST)
 extern "C" __attribute__((noinline)) int fp_thirds(int v)
 {
    int sum = 0;
@@ -53,7 +53,13 @@ extern "C" __attribute__((noinline)) int fp_thirds(int v)
 extern "C" __attribute__((noinline)) int fp_wait(int v, int k)
 {
    FP_PIPELINE
+#if defined(FP_WAIT_TWO)
    return fp_ones(v) * k + fp_thirds(k * v) * v;
+#else
+   /* with II=2 the product takes the first cycle of the interval, and both waits start in the last one */
+   const int t = v * k;
+   return fp_ones(t) * k + fp_thirds(t) * v;
+#endif
 }
 #elif defined(FP_WAIT_CALL)
 extern "C" __attribute__((noinline)) int fp_poly(int v, int k)
