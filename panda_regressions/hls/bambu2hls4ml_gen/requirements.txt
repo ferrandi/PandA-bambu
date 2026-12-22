@@ -2,3 +2,5 @@ hls4ml @ git+https://github.com/frabazz/hls4ml.git@e6595046ef71c5597fc0b5dfb111c
 tensorflow==2.14.0
 numpy==1.26.4
 quantizers==1.2.2
+pytest==8.3.3
+pytest-cov==5.0.0
