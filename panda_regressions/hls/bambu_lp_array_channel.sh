@@ -35,6 +35,9 @@ if [ -z "${LP_MOCK_MODE:-}" ]; then
    if ! python3 -B "$script_dir/bambu_lp_array_channel/test_array_memory_model.py"; then
       exit 1
    fi
+   if ! python3 -B "$script_dir/bambu_lp_array_channel/test_vhdl_pipeline_wait.py" "$@"; then
+      exit 1
+   fi
 fi
 
 exec python3 "$repo_root/etc/scripts/mantis.py" \
