@@ -2686,9 +2686,9 @@ std::string parametric_list_based::StallUnsupportedReason(unsigned int function_
    }
    const auto called_FB = HLSMgr->CGetFunctionBehavior(function_id);
    const auto called_HLS = HLSMgr->get_HLS(function_id);
-   if(!called_FB->is_function_pipelined() || called_FB->is_stp())
+   if(!called_FB->is_function_pipelined())
    {
-      return "it is not a free-running pipeline";
+      return "it is not pipelined";
    }
    if(called_FB->GetOMPInfo() && called_FB->GetOMPInfo()->context_count > 1U)
    {

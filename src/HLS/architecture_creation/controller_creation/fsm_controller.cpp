@@ -114,7 +114,7 @@ DesignFlowStep_Status fsm_controller::InternalExec()
 
    // Add clock, reset, done and command ports
    this->add_common_ports(circuit, SM);
-   if(FB->is_function_pipelined() && !FB->is_stp() && FB->has_pipeline_stall_port())
+   if(FB->is_function_pipelined() && FB->has_pipeline_stall_port())
    {
       /// a caller freezes the pipeline: state and stages hold, and the commands are suppressed (see add_FSM_stages)
       const auto bool_type = structural_type_descriptorRef(new structural_type_descriptor("bool", 0));
@@ -739,7 +739,7 @@ void fsm_controller::add_FSM_stages(structural_managerRef SM)
    const auto get_fsm_state = [&](FSMInfo::state_descriptor state) -> const FSMInfo::stateData& {
       return fsm_info->getState(state);
    };
-   if(is_function_pipelined && !FB->is_stp())
+   if(is_function_pipelined)
    {
       const auto data = FB->GetOpGraph(FunctionBehavior::CFG);
       std::list<FSMInfo::state_descriptor> working_list;

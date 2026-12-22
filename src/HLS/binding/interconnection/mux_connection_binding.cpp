@@ -870,7 +870,7 @@ void mux_connection_binding::create_connections()
 
    // FRP advances pipeline stages outside the dummy-state FSM selector, unless a caller stalls the function: then a
    // stall freezes the whole pipeline, and the stallable units stall with it.
-   const bool external_stall = FB->is_function_pipelined() && !FB->is_stp() && FB->has_pipeline_stall_port();
+   const bool external_stall = FB->is_function_pipelined() && FB->has_pipeline_stall_port();
    const bool fsm_stall_supported = !FB->is_function_pipelined() || FB->is_stp() || external_stall;
    generic_objRef stall_selector;
    if(fsm_stall_supported)
