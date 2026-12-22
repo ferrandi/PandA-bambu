@@ -1172,6 +1172,12 @@ std::deque<bit_lattice> Bit_Value::forward_transfer(const assign_stmt* ga) const
          else if(rhs_kind == nop_node_K || rhs_kind == bitcast_node_K)
          {
             res = op_bitstring;
+            if(!op_signed && !lhs_signed && ir_helper::TypeSize(operation->op) < lhs_size &&
+               res.front() == bit_lattice::X)
+            {
+               // The bits added by the conversion are zeros: a leading X would extend them as don't cares.
+               res.push_front(bit_lattice::ZERO);
+            }
             const auto do_not_extend = lhs_signed && lhs_size == 1 && ir_helper::IsBooleanType(operation->op);
             if((lhs_signed != op_signed && !do_not_extend) && res.size() < lhs_size)
             {
@@ -1970,6 +1976,11 @@ std::deque<bit_lattice> Bit_Value::forward_transfer(const assign_stmt* ga) const
                   {
                      res.push_back(*op0_it);
                      ++op0_it;
+                  }
+                  if(!op0_signed && cst_val > 0 && res.front() == bit_lattice::X)
+                  {
+                     // The bits shifted in are zeros: a leading X would extend them as don't cares.
+                     res.push_front(bit_lattice::ZERO);
                   }
                }
             }
