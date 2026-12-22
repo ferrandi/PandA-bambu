@@ -749,7 +749,8 @@ void fsm_controller::add_FSM_stages(structural_managerRef SM)
       const auto IRM = HLSMgr->get_ir_manager();
       const auto entry_state = fsm_info->entryNode;
       const auto exit_state = fsm_info->exitNode;
-      bool first_ds_state = false;
+      /// true when the function waits for operations of unbounded latency
+      bool has_wait_state = false;
       bool done_port_is_registered = HLS->registered_done_port;
       const auto stall_port = FB->has_pipeline_stall_port();
 
@@ -762,9 +763,9 @@ void fsm_controller::add_FSM_stages(structural_managerRef SM)
          const auto& state_data = get_fsm_state(v);
          if(state_data.isDummy)
          {
-            if(!first_ds_state)
+            if(!has_wait_state)
             {
-               first_ds_state = true;
+               has_wait_state = true;
             }
             else
             {
@@ -859,10 +860,11 @@ void fsm_controller::add_FSM_stages(structural_managerRef SM)
                }
             }
          }
-         if(stall_port)
+         if(stall_port || has_wait_state)
          {
-            /// with a stall input, a value captured while the pipeline is frozen is consumed later: launch and
-            /// consume only for the iterations that are in the pipeline, so that the capture queue stays aligned
+            /// a value captured while the pipeline is frozen or waits is consumed later: launch and consume only for
+            /// the calls that are in the pipeline, otherwise a stage that holds no call leaves a value in the capture
+            /// queue, or takes one from it, and the next results come out of order
             for(const auto& op : state_data.startingOperations)
             {
                if(const auto adapter = HLS->Rconn->get_timed_capture(op))
