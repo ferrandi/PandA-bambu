@@ -37,6 +37,7 @@
 #include "refcount.hpp"
 
 #include <iosfwd>
+#include <map>
 
 class HLS_manager;
 enum class FunctionFrontendFlowStep_Movable;
@@ -144,6 +145,9 @@ class Schedule
 
    /// store for each loop pipelined the resulting II and other infos ordered by BB index
    CustomOrderedMap<unsigned, loopPipelinedInfo> loopPipelinedMap;
+
+   /// calls of pipelined functions stalled by a pipelined loop: II of the loop and of the function
+   std::map<gc_vertex_descriptor, std::pair<unsigned, unsigned>> stalledPipelinedCalls;
 
    /**
     * Get when in a basic block an ssa is ready
@@ -382,6 +386,27 @@ class Schedule
    const CustomOrderedMap<unsigned, loopPipelinedInfo>& CGetLoopPipelinedInfo() const
    {
       return loopPipelinedMap;
+   }
+
+   /**
+    * Record a call of a pipelined function that a pipelined loop stalls, because the II of the loop is not a
+    * multiple of the II of the function
+    * @param op is the call
+    * @param loop_II is the II of the loop
+    * @param function_II is the II of the function
+    */
+   void AddStalledPipelinedCall(gc_vertex_descriptor op, unsigned loop_II, unsigned function_II)
+   {
+      stalledPipelinedCalls[op] = {loop_II, function_II};
+   }
+
+   /**
+    * @return the calls of pipelined functions that a pipelined loop stalls, with the II of the loop and of the
+    * function
+    */
+   const std::map<gc_vertex_descriptor, std::pair<unsigned, unsigned>>& CGetStalledPipelinedCalls() const
+   {
+      return stalledPipelinedCalls;
    }
 };
 /// Refcount definition of the class

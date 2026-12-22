@@ -114,6 +114,12 @@ DesignFlowStep_Status fsm_controller::InternalExec()
 
    // Add clock, reset, done and command ports
    this->add_common_ports(circuit, SM);
+   if(FB->is_function_pipelined() && FB->has_pipeline_stall_port())
+   {
+      /// a caller freezes the pipeline: state and stages hold, and the commands are suppressed (see add_FSM_stages)
+      const auto bool_type = structural_type_descriptorRef(new structural_type_descriptor("bool", 0));
+      SM->add_port(STALL_PORT_NAME, port_o::IN, circuit, bool_type);
+   }
 
    PRINT_DBG_MEX(DEBUG_LEVEL_PEDANTIC, debug_level, "Creating state machine representations...");
    std::string state_representation;
@@ -733,7 +739,7 @@ void fsm_controller::add_FSM_stages(structural_managerRef SM)
    const auto get_fsm_state = [&](FSMInfo::state_descriptor state) -> const FSMInfo::stateData& {
       return fsm_info->getState(state);
    };
-   if(is_function_pipelined && !FB->is_stp())
+   if(is_function_pipelined)
    {
       const auto data = FB->GetOpGraph(FunctionBehavior::CFG);
       std::list<FSMInfo::state_descriptor> working_list;
@@ -743,8 +749,10 @@ void fsm_controller::add_FSM_stages(structural_managerRef SM)
       const auto IRM = HLSMgr->get_ir_manager();
       const auto entry_state = fsm_info->entryNode;
       const auto exit_state = fsm_info->exitNode;
-      bool first_ds_state = false;
+      /// true when the function waits for operations of unbounded latency
+      bool has_wait_state = false;
       bool done_port_is_registered = HLS->registered_done_port;
+      const auto stall_port = FB->has_pipeline_stall_port();
 
       for(const auto& v : working_list)
       {
@@ -755,9 +763,9 @@ void fsm_controller::add_FSM_stages(structural_managerRef SM)
          const auto& state_data = get_fsm_state(v);
          if(state_data.isDummy)
          {
-            if(!first_ds_state)
+            if(!has_wait_state)
             {
-               first_ds_state = true;
+               has_wait_state = true;
             }
             else
             {
@@ -852,6 +860,32 @@ void fsm_controller::add_FSM_stages(structural_managerRef SM)
                }
             }
          }
+         if(stall_port || has_wait_state)
+         {
+            /// a value captured while the pipeline is frozen or waits is consumed later: launch and consume only for
+            /// the calls that are in the pipeline, otherwise a stage that holds no call leaves a value in the capture
+            /// queue, or takes one from it, and the next results come out of order
+            for(const auto& op : state_data.startingOperations)
+            {
+               if(const auto adapter = HLS->Rconn->get_timed_capture(op))
+               {
+                  const auto launch =
+                      HLS->Rconn->bind_selector_port(conn_binding::IN, commandport_obj::SELECTOR, adapter, 0);
+                  stage_table += state_data.name + ":" + std::to_string(1 + out_ports.at(launch)) + ":" +
+                                 std::to_string(1 + HLS->fsm_info->GetStepOp(data, v, op)) + ";";
+               }
+            }
+            for(const auto& op : state_data.endingOperations)
+            {
+               if(const auto adapter = HLS->Rconn->get_timed_capture(op))
+               {
+                  const auto consume =
+                      HLS->Rconn->bind_selector_port(conn_binding::IN, commandport_obj::SELECTOR, adapter, 1);
+                  stage_table += state_data.name + ":" + std::to_string(1 + out_ports.at(consume)) + ":" +
+                                 std::to_string(HLS->fsm_info->GetStepWrite(data, op)) + ";";
+               }
+            }
+         }
          if(done_port_is_registered)
          {
             bool assert_done_port = false;
@@ -902,6 +936,60 @@ void fsm_controller::add_FSM_stages(structural_managerRef SM)
          }
       }
 
+      if(stall_port)
+      {
+         /// stall fields: the output that drives the stall inputs of the stallable units, then the outputs that a
+         /// stall forces to zero. The others (multiplexer selectors, operation selectors of units that are not
+         /// memories) keep their value, so that a multi-cycle operation keeps its operands.
+         stage_table += "|";
+         const auto stall_selector = HLS->Rconn->get_stallable_selector();
+         if(stall_selector && out_ports.count(stall_selector))
+         {
+            stage_table += std::to_string(1 + out_ports.at(stall_selector));
+         }
+         stage_table += "|0";
+         for(const auto& [command, index] : out_ports)
+         {
+            const auto command_port = GetPointer<commandport_obj>(command);
+            THROW_ASSERT(command_port, "unexpected controller output");
+            bool gated = false;
+            switch(command_port->get_command_type())
+            {
+               case commandport_obj::WRENABLE:
+               case commandport_obj::UNBOUNDED:
+               case commandport_obj::MULTI_UNBOUNDED_ENABLE:
+               {
+                  gated = true;
+                  break;
+               }
+               case commandport_obj::SELECTOR:
+               {
+                  const auto& elem = command_port->get_elem();
+                  if(const auto fu_unit = GetPointer<funit_obj>(elem))
+                  {
+                     const auto fu_type = fu_unit->get_fu();
+                     gated = HLS->allocation_information->is_memory_unit(fu_type) ||
+                             HLS->allocation_information->is_direct_access_memory_unit(fu_type) ||
+                             HLS->allocation_information->is_indirect_access_memory_unit(fu_type) ||
+                             HLS->allocation_information->is_proxy_unit(fu_type);
+                  }
+                  else
+                  {
+                     gated = HLS->Rconn->is_launch_element(elem);
+                  }
+                  break;
+               }
+               default:
+               {
+                  break;
+               }
+            }
+            if(gated)
+            {
+               stage_table += ";" + std::to_string(1 + index);
+            }
+         }
+      }
       PRINT_DBG_MEX(DEBUG_LEVEL_PEDANTIC, debug_level, "FSM stage table");
       PRINT_DBG_MEX(DEBUG_LEVEL_PEDANTIC, debug_level, stage_table);
       PRINT_DBG_MEX(DEBUG_LEVEL_PEDANTIC, debug_level, "****");

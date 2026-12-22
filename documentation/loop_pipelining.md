@@ -84,8 +84,8 @@ file and line of the pragma.
 | `… not possible: the nested loop (BBy) has the same request. Either the compiler turned the loop into a loop nest …; or the same pragma is in a nested loop that could not be fully unrolled …` | a loop nested in the pipelined loop carries the same request. Either the source loop has no nested loop, but an iteration can end on more than one path (for example a counter updated in both branches of an `if`), so the compiler split the loop into a nest and the request went to both loops; or the same pragma is also in a nested loop whose trip count is not a compile-time constant. The IR cannot tell the two apart | for a split loop, update the counters so that every iteration ends on the same path, for example with `?:` instead of `if`/`else`; otherwise as in the row above |
 | `… not possible: the loop is irreducible` | the loop has more than one entry (e.g. a `goto` into its body) | restructure it as a loop with a single entry |
 | `… not possible: the loop body has N basic blocks` | the body keeps control flow Bambu cannot if-convert (e.g. `break`, conditional calls to non-inlined functions) | simplify the body or let the callee be inlined |
-| `Loop pipelining with II=N requested by the user for loop (BBx) not possible: the II must be a multiple of M because the loop calls f (pipelined with II=M), not N` | the loop body calls a function pipelined with II=M, and N is not a multiple of M (see Calls of pipelined functions) | use a multiple of M |
-| `Loop pipelining … not possible for loop (BBx): the loop calls f (pipelined with II=M) and can wait for g, which would put the calls out of phase` | the loop body calls a function pipelined with II=M and an operation of unbounded latency g (see Calls of pipelined functions); without a pragma this is a warning and the loop is not pipelined | move g out of the loop, or make its latency fixed |
+| `Loop pipelining with II=N requested by the user for loop (BBx) not possible: the II must be a multiple of M because the loop calls f (pipelined with II=M, which the loop cannot stall: reason), not N` | the loop body calls a function pipelined with II=M that the loop cannot stall, and N is not a multiple of M (see Calls of pipelined functions) | use a multiple of M, or remove the reason |
+| `Loop pipelining with II=N requested by the user for loop (BBx) not possible: the loop can wait while a call of f (pipelined with II=M, which the loop cannot stall: reason) is running, which would put the calls out of phase` | in the schedule with II=N an operation of unbounded latency starts while a call of a function that the loop cannot stall is running (see Calls of pipelined functions); without a pragma that II is skipped | change the II, or move the operation so that it does not overlap the calls |
 | `Loop pipelining with II=N requested by the user for loop (BBx) not possible: minII=M` | N is below the minimum II imposed by resources, multi-cycle operations or loop-carried dependencies | use `II>=M` |
 | `Loop pipelining with II=N requested by the user for loop (BBx) is not faster than the non-pipelined schedule (maxII=M)` | N is not shorter than the non-pipelined iteration: the hardware would be no faster than without the pragma | use `II<M` or the bare pragma |
 | `Loop pipelining with II=N requested by the user for loop (BBx) not possible` | no schedule with exactly II=N was found | try a larger II or the bare pragma |
@@ -107,16 +107,52 @@ takes a new call every M cycles: its controller runs the stages in a cycle of M
 states and accepts a start only in the first one. Two of its calls that run at
 the same time must therefore start a multiple of M cycles apart:
 
-- a loop that calls it is pipelined only with an II that is a multiple of M
-  (of the least common multiple, when it calls several pipelined functions).
-  Without a pragma, or with the bare pragma, the other II values are skipped;
-  an explicit `II=N` that is not a multiple is an error;
 - outside pipelined loops, a call is delayed to the next cycle in phase with the
   calls of the same function that are still running;
+- a loop pipelined with an II that is a multiple of M calls the function as it
+  is;
 - a loop that can wait for an operation of unbounded latency (a call of a
-  function whose latency is not fixed, a channel access) is not pipelined: the
-  calls in the pipeline would go on during the wait, and the next call would
-  start out of phase. With a pragma it is an error.
+  function whose latency is not fixed, a channel access) while a call is
+  running stalls the function during the waits: otherwise the calls in the
+  pipeline would go on during the wait, and the next call would start out of
+  phase. A wait that always falls when no call is running needs no stall;
+- a loop pipelined with an II=N that is not a multiple of M stalls the function:
+  out of every N cycles, the function runs k·M of them (k = ⌊N/M⌋), starting
+  with each call, and is frozen in the other N−k·M. A call whose latency is L
+  cycles then takes ⌊(L−1)/(k·M)⌋·N + (L−1) mod (k·M) + 1 cycles.
+
+A function gets the stall input only when a loop needs it: when the schedule
+found for a loop freezes a running call (an II that is not a multiple of M, or a
+wait while a call runs), the function is synthesized again with a `stall_port`
+input, and then the loop. The log reports it:
+
+```
+      II=4 solution found for loop (BB9)
+      The loop (BB9) stalls fp_kernel (pipelined with II=3) for 1 cycles out of every 4
+      fp_kernel is synthesized again with a stall input
+```
+
+A stall freezes the state and the stages of the function and suppresses its
+register writes, memory requests and starts; its stallable units stall with it,
+and the results of its pipelined units that can arrive while it is frozen are
+kept until it consumes them. The callers tell the function before which steps of
+a call they can freeze it, and only the results of the operations that run
+across one of those steps are kept, each in a single register when its latency
+does not exceed M. These costs are paid only by a function that a loop stalls. Without a pragma, or with the bare pragma, the scheduler tries the II
+values in increasing order, so it stalls a function only when no multiple of M
+below the chosen II can be scheduled.
+
+The loop cannot stall the function in a pattern, and only multiples of M are
+possible (an explicit `II=N` that is not a multiple is an error), when it calls
+the function more than once per iteration. The loop cannot stall the function at
+all, and an II whose schedule has a wait while a call runs is rejected (with a
+pragma it is an error; without one, larger II values are tried and the loop may
+stay not pipelined), when:
+
+- the caller is itself a pipelined function;
+- the function waits for operations of unbounded latency, calls other functions
+  synthesized by bambu, or uses a multi-cycle unit with a start port that cannot
+  be stalled.
 
 The operands of a call are held for the M cycles in which the function reads
 them, so a call may start in any cycle of a stage of the loop.
@@ -299,6 +335,32 @@ The design decisions of the front-end stage:
   cycle that is not a multiple of M after a call of the same function that is
   still running. The latency of such a function is a multiple of M, so it is back
   in its first state when the call ends.
+- **Stalled pipelined functions.** When `parametric_list_based` schedules a
+  pipelined loop with an II that is not a multiple of the II of a called
+  function, it stretches the latency of the call (`StalledCycles`). Once a
+  schedule is found, `FreezeSteps` computes for each call the steps before which
+  the loop freezes it: the multiples of k·M of the pattern, and, for each
+  operation of unbounded latency, the step the calls in the pipeline have reached
+  when the loop enters the wait state after it. A call with no such step needs
+  no stall; a call of a function that cannot be stalled with such a step makes
+  the II infeasible. Otherwise the call is recorded in the schedule
+  (`AddStalledPipelinedCall`, for a pattern) and the steps are sent to the
+  function (`FunctionBehavior::request_pipeline_stall_port`); outside loop
+  pipelining the waits add their steps for a function that has a stall input.
+  New steps bump the HLS version of the function and invalidate its `ALLOCATION`
+  step, so the function and then its callers are synthesized again. With the
+  stall input, `fsm_controller` adds `stall_port` to the controller and two
+  fields to the stage table (the output that stalls the stallable units, and the
+  outputs that a stall forces to zero), the Verilog and VHDL writers hold
+  `present_state` and `present_stages` while it is high, and
+  `mux_connection_binding` binds a timed capture to every pipelined result whose
+  operation starts before one of those steps and ends at it or after it (steps
+  of the controller, so registered inputs are taken into account), with a
+  capacity of ⌈latency/M⌉ results. In the caller, `mux_connection_binding` drives the stall input of a
+  unit stalled in a pattern with a selector of the unit, active in the states of
+  the loop whose step, counted from the start of the call modulo the loop II, is
+  at least k·M (`FSMInfo::stateData::lpStep`), and in the wait states; the other
+  stallable units stall in the wait states.
 - **Scope flags before clang 6.** Clang 4 and 5 have no `CompoundStmtScope`,
   and the scope of an unbraced C99 loop body has the same flags as a block,
   hence the clang 4/5 limitation above.
@@ -316,4 +378,4 @@ groups one aspect, and each case is selected with `-DLP_<variant>`:
 | `loop_pipeline_position.cpp` | function vs loop pragma, rejected positions | `tb_loop_pipeline_sum.cpp` |
 | `loop_pipeline_binding.cpp` | innermost loop, two loops, outer loop with nested loops unrolled or not, the same request on an outer and a nested loop, perfect nest merged into one loop, loop split into a nest by the compiler, duplicate pragmas | `tb_loop_pipeline_binding.cpp` |
 | `loop_pipeline_scheduling.cpp` | scheduler errors, the useless-request and LP-BB-list warnings | `tb_loop_pipeline_sum.cpp`, inline values for `lp_short` |
-| `loop_pipeline_pipelined_callee.cpp` | calls of a function pipelined with II=3: loop II chosen by bambu, II=6, two calls per iteration, straight-line calls, II=4 rejected, a loop that waits for a call of unbounded latency rejected with the pragma and not pipelined without | `tb_loop_pipeline_callee.cpp` |
+| `loop_pipeline_pipelined_callee.cpp` | calls of a function pipelined with II=3: loop II chosen by bambu, II=6, two calls per iteration, straight-line calls, II=4, 5 and 7 with the function stalled, a loop that stalls it next to one that does not, II=7 with the function stalled chosen by bambu, II=7 with two calls per iteration rejected, a loop that waits for a call of unbounded latency with the function stalled during the waits (II=6, II=4, without pragma, two calls per iteration, a wait in the middle of a stage), a wait after the call that needs no stall, II=4 with registered inputs | `tb_loop_pipeline_callee.cpp` |

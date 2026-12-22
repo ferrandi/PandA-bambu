@@ -176,6 +176,8 @@ class conn_binding
 
    generic_objRef stallable_selector;
    std::vector<generic_objRef> stallable_fu_units;
+   /// stallable units with a stall selector of their own instead of the shared one
+   std::map<generic_objRef, generic_objRef> own_stall_selectors;
 
    /// selector ports
    using Selectors = std::map<std::pair<generic_objRef, unsigned int>, generic_objRef, GenericObjUnsignedIntSorter>;
@@ -279,7 +281,27 @@ class conn_binding
    void bind_input_hold_group(const generic_objRef selector, const generic_objRef fu_unit);
    structural_objectRef get_input_hold_input(const structural_objectRef fu_input) const;
    generic_objRef bind_stallable_fu_input(const generic_objRef fu_unit);
+   /**
+    * Bind the stall input of a unit to a selector of its own, for a unit that stalls also outside the wait states
+    * @param fu_unit is the unit
+    * @return the selector driving the stall input of the unit
+    */
+   generic_objRef bind_own_stall_selector(const generic_objRef fu_unit);
    bool is_stallable_fu_bound(const generic_objRef fu_unit) const;
+
+   /**
+    * @return the selector shared by the stallable units (null when there is none)
+    */
+   generic_objRef get_stallable_selector() const
+   {
+      return stallable_selector;
+   }
+
+   /**
+    * @return true when elem is a timed capture adapter or an INPUT_HOLD group: their selectors launch, capture or
+    * consume a value, so they are actions that a stall must suppress
+    */
+   bool is_launch_element(const generic_objRef& elem) const;
 
    void bind_command_predicate(gc_vertex_descriptor ver, const generic_objRef& predicate_port)
    {

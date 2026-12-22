@@ -295,6 +295,7 @@ void Schedule::clear()
 
 void Schedule::remove_sched(OpGraph::vertex_descriptor op)
 {
+   stalledPipelinedCalls.erase(op);
    const auto operation_index = op_graph.CGetNodeInfo(op).GetNodeId();
    remove_sched(operation_index);
 }
