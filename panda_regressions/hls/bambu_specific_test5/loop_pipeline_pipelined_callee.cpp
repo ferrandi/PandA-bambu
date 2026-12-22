@@ -45,6 +45,20 @@ extern "C" int lp_sum(const int in[N], int a, int n)
       acc += fp_kernel(in + j, a, n - j) + fp_kernel(in + j + CHUNK, a, n - j - CHUNK);
    }
    return acc;
+#elif defined(LP_CALLEE_FEEDBACK)
+   /* prev is ready too late for the next iteration, so the scheduler moves its PHI to a later stage, and the
+    * division with it. The second call waits for the division and then for the next cycle in phase with the first
+    * call */
+   int acc = 0, prev = 1;
+   for(int j = 0; j < N; j += CHUNK)
+   {
+      acc += fp_kernel(in + j, a, n - j) ^ fp_kernel(in + j, prev / 3 + 1, n - j);
+      int t = j * 13 + a;
+      t = t * t + j;
+      t = t * (t + 3) + 1;
+      prev = t * (t ^ 5) + j;
+   }
+   return acc;
 #elif defined(LP_CALLEE_WAIT) || defined(LP_CALLEE_WAIT_AUTO)
    /* The loop waits for slow while the calls of fp_kernel of the previous iterations go on: the next call would start
     * out of phase. With the pragma it is an error, without the loop is not pipelined. */
