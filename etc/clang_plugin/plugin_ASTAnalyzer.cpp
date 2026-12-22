@@ -935,21 +935,120 @@ enum class PipelineIIValue
    Invalid
 };
 
+/// Evaluates E as a constant expression, false when its value is not known or not well defined. The evaluator goes on
+/// after a shift by a negative count or by too many bits and, up to clang 16, only leaves a note: every note is an
+/// error.
+static bool EvaluateWellDefined(const Expr* E, const ASTContext& ctx, Expr::EvalResult& result)
+{
+   llvm::SmallVector<PartialDiagnosticAt, 4> notes;
+   result.Diag = &notes;
+   const auto known = E->isGLValue() && !E->getType()->isIntegralOrEnumerationType() ?
+                          E->EvaluateAsLValue(result, ctx) :
+                          E->EvaluateAsRValue(result, ctx
+#if PANDA_LLVM_CLANG_MAJOR >= 9
+                                              ,
+                                              /*InConstantContext=*/true
+#endif
+                          );
+   result.Diag = nullptr;
+   return known && !result.HasSideEffects && !result.HasUndefinedBehavior && notes.empty();
+}
+
+/// As long as it lives, the const variables that an expression names, and those that their initializers name, are
+/// constexpr if their initializers are well defined. The read of a const variable that is not constexpr is accepted
+/// (see EvaluateConstant), but it leaves a note, and clang keeps only the first note: the one of a shift would be lost.
+class ConstantVariables
+{
+   struct saved_t
+   {
+      VarDecl* var;
+      EvaluatedStmt* evaluated;
+#if PANDA_LLVM_CLANG_MAJOR >= 12
+      bool hasConstantInitialization;
+#else
+      bool checkedICE;
+      bool isICE;
+#endif
+   };
+   const ASTContext& _ctx;
+   llvm::SmallVector<saved_t, 4> _saved;
+   std::set<const VarDecl*> _seen;
+
+   void Mark(const Stmt* S)
+   {
+      if(!S)
+      {
+         return;
+      }
+      const auto* ref = dyn_cast<DeclRefExpr>(S);
+      const auto* member = dyn_cast<MemberExpr>(S);
+      const auto* var = dyn_cast_or_null<VarDecl>(ref ? ref->getDecl() : member ? member->getMemberDecl() : nullptr);
+      if(var && !var->isConstexpr() && var->getType().getNonReferenceType().isConstQualified() &&
+         _seen.insert(var).second)
+      {
+         const VarDecl* definition = nullptr;
+         const auto* init = var->getAnyInitializer(definition);
+         Expr::EvalResult result;
+         if(init && !init->isValueDependent())
+         {
+            Mark(init);
+            if(EvaluateWellDefined(init, _ctx, result))
+            {
+               // Whether the language lets a constant expression read the variable: computed once by clang
+               auto* evaluated = definition->ensureEvaluatedStmt();
+#if PANDA_LLVM_CLANG_MAJOR >= 12
+               _saved.push_back({const_cast<VarDecl*>(var), evaluated, evaluated->HasConstantInitialization});
+               evaluated->HasConstantInitialization = true;
+#else
+               _saved.push_back({const_cast<VarDecl*>(var), evaluated, evaluated->CheckedICE, evaluated->IsICE});
+               evaluated->CheckedICE = true;
+               evaluated->IsICE = true;
+#endif
+               _saved.back().var->setConstexpr(true);
+            }
+         }
+      }
+      for(const auto* child : S->children())
+      {
+         Mark(child);
+      }
+   }
+
+ public:
+   ConstantVariables(const Expr* E, const ASTContext& ctx) : _ctx(ctx)
+   {
+      Mark(E);
+   }
+   ConstantVariables(const ConstantVariables&) = delete;
+   ConstantVariables& operator=(const ConstantVariables&) = delete;
+   ~ConstantVariables()
+   {
+      for(const auto& saved : _saved)
+      {
+         saved.var->setConstexpr(false);
+#if PANDA_LLVM_CLANG_MAJOR >= 12
+         saved.evaluated->HasConstantInitialization = saved.hasConstantInitialization;
+#else
+         saved.evaluated->CheckedICE = saved.checkedICE;
+         saved.evaluated->IsICE = saved.isICE;
+#endif
+      }
+   }
+};
+
 /// Value of an expression of integer or enumeration type that is known at compile time, false when it is not. Unlike
 /// EvaluateInteger, it evaluates the expression as a constant one, so that std::is_constant_evaluated() is true, and
 /// the value keeps its width and sign. The rules of the language for a constant expression are not required: a const
 /// int variable in C and a member of a const object in C++ are accepted, as long as their evaluation is well defined.
 static bool EvaluateConstant(const Expr* E, const ASTContext& ctx, llvm::APSInt& value)
 {
+   if(!E->getType()->isIntegralOrEnumerationType())
+   {
+      return false;
+   }
+   const ConstantVariables constants(E, ctx);
    Expr::EvalResult result;
-   if(!E->getType()->isIntegralOrEnumerationType() ||
-      !E->EvaluateAsRValue(result, ctx
-#if PANDA_LLVM_CLANG_MAJOR >= 9
-                           ,
-                           /*InConstantContext=*/true
-#endif
-                           ) ||
-      result.HasSideEffects || result.HasUndefinedBehavior || !result.Val.isInt())
+   if(!EvaluateWellDefined(E, ctx, result) || !result.Val.isInt())
    {
       return false;
    }
@@ -1569,8 +1668,10 @@ class PipelineHLSPragmaHandler : public HLSPragmaAnalyzer, public HLSPragmaParse
    /// The value of an attribute, starting at line[begin], is an expression: it ends at the end of the line or at the
    /// next attribute outside parentheses, brackets and braces, i.e. an identifier followed by '=' (an assignment is
    /// never a constant expression) or, after the end of an operand, one of the attributes without a value. A '>' ends
-   /// an operand only when it closes the '<' of a template argument list, i.e. a '<' after an identifier: off is an
-   /// attribute in "II=v<int> off" and an operand in "II=K > off". On success end is the index of the token that
+   /// an operand only when it closes the '<' of a template argument list, i.e. a '<' after an identifier, and what
+   /// follows is the end of the line or another identifier: off is an attribute in "II=v<int> off" and an operand in
+   /// "II=K > off" and "II=A < B && B > off ? 2 : 3". Only a comparison that is the whole value, as in
+   /// "II=A < B && B > off", is misread, and must be in parentheses. On success end is the index of the token that
    /// follows the value, otherwise the one of a parenthesis, bracket or brace that is not balanced.
    static bool ValueEnd(const llvm::SmallVectorImpl<Token>& line, size_t begin, size_t& end)
    {
@@ -1611,8 +1712,9 @@ class PipelineHLSPragmaHandler : public HLSPragmaAnalyzer, public HLSPragmaParse
          }
          else if(open.empty() && end > begin && T.is(tok::identifier) &&
                  (line[end + 1].is(tok::equal) ||
-                  ((afterTemplateId || line[end - 1].isOneOf(tok::identifier, tok::numeric_constant, tok::r_paren,
-                                                             tok::r_square, tok::r_brace)) &&
+                  (((afterTemplateId && line[end + 1].isOneOf(tok::eod, tok::identifier)) ||
+                    line[end - 1].isOneOf(tok::identifier, tok::numeric_constant, tok::r_paren, tok::r_square,
+                                          tok::r_brace)) &&
                    (IsAttribute(T, "off") || IsAttribute(T, "II") || IsAttribute(T, "style")))))
          {
             return true;

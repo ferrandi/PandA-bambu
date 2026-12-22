@@ -98,6 +98,12 @@ int lp_kernel(const int in[N], int a, int n)
 #elif defined(LP_LOOP_OVERFLOW)
       /* 3 only if the signed overflow wraps: an error */
 #pragma HLS pipeline II = 2147483647 + 2147483647 + 5
+#elif defined(LP_LOOP_LARGE_SHIFT)
+      /* a shift by 32 bits in lp_kernel<config3, 1>: an error */
+#pragma HLS pipeline II = 2u << (K + 31)
+#elif defined(LP_LOOP_LARGE_SHIFT_CONST_OBJECT)
+      /* the same, when the count is not a constant expression: a shift by 33 bits */
+#pragma HLS pipeline II = 2u << (const_object.reuse_factor * 11)
 #elif defined(LP_LOOP_NOT_CONSTANT)
       /* not a constant: an error */
 #pragma HLS pipeline II = n
@@ -124,6 +130,16 @@ __attribute__((noinline)) int fp_kernel(const int in[CHUNK], int a, int n)
 #elif defined(LP_FN_TEMPLATE_ID_OFF)
    /* the '>' that closes the template arguments ends the value, so off is an attribute */
 #pragma HLS pipeline II = size_of<int> off
+#elif defined(LP_FN_COMPARISONS)
+   /* '<' and '>' are comparisons, so off is an operand */
+   constexpr int off = 2;
+#pragma HLS pipeline II = K < 3 && 3 > off ? 2 : 3
+#elif defined(LP_FN_LARGE_SHIFT)
+   /* a shift by 32 bits in fp_kernel<config2, 1>: an error */
+#pragma HLS pipeline II = 1u << (K + 31)
+#elif defined(LP_FN_LARGEST_SHIFT)
+   /* a shift by 31 bits is valid: the II is 2147483648, and only the scheduler rejects it */
+#pragma HLS pipeline II = 1u << (K + 30)
 #elif defined(LP_FN_NEGATIVE)
    /* -1 in fp_kernel<config2, 1>: an error */
 #pragma HLS pipeline II = K - 2
@@ -173,7 +189,8 @@ struct member_kernel
 extern "C" int lp_sum(const int in[N], int a, int n)
 {
 #if defined(LP_FN_TEMPLATE) || defined(LP_FN_TEMPLATE_CALL) || defined(LP_FN_STYLE) || defined(LP_FN_NEGATIVE) || \
-    defined(LP_FN_PLAIN) || defined(LP_FN_TEMPLATE_ID_OFF) || defined(LP_FN_MEMBER) || defined(LP_FN_BEFORE_MEMBER)
+    defined(LP_FN_PLAIN) || defined(LP_FN_TEMPLATE_ID_OFF) || defined(LP_FN_MEMBER) || defined(LP_FN_BEFORE_MEMBER) || \
+    defined(LP_FN_COMPARISONS) || defined(LP_FN_LARGE_SHIFT) || defined(LP_FN_LARGEST_SHIFT)
    int acc = 0;
    for(int j = 0; j < N; j += CHUNK)
    {
