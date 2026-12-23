@@ -74,6 +74,24 @@ class InterfaceInfer : public ApplicationFrontendFlowStep
 
    void forwardInterface(const ir_nodeRef& fnode, const ir_nodeRef& parm_node, const interface_info& info);
 
+   /**
+    * Check that the accesses through a pointer parameter stay inside the size that its pointed type gives to an
+    * interface without addresses or to an inferred array. A bounded variable index enlarges a ptrdefault size to
+    * cover it; an index that cannot be bounded, or that escapes a fixed protocol, is a usage error.
+    * @param arg_ssa is the SSA of the pointer parameter
+    * @param arg_type is the type of the parameter
+    * @param arg_name is the name of the parameter
+    * @param fsymbol is the name of the function
+    * @param interface_type is the interface requested or inferred so far for the parameter
+    * @param size_in_bytes is the size of the parameter in bytes, updated when a bounded index enlarges it
+    * @param type_name is the source type of the parameter, for the diagnostics
+    * @param points_to_array is true if the parameter is declared as a pointer or reference to an array
+    */
+   void checkPointerAccessExtent(const ir_nodeRef& arg_ssa, const ir_nodeConstRef& arg_type,
+                                 const std::string& arg_name, const std::string& fsymbol,
+                                 const std::string& interface_type, std::string& size_in_bytes,
+                                 const std::string& type_name, bool points_to_array) const;
+
    void setReadInterface(ir_nodeRef stmt, const std::string& arg_name, std::set<std::string>& operationsR,
                          ir_nodeConstRef interface_datatype, std::map<std::string, ir_nodeRef>& channel_read_vdefs,
                          const ir_manipulationRef ir_man, const ir_managerRef TM);
