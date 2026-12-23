@@ -4,6 +4,8 @@
 """Simulate in VHDL designs that other suites check only in Verilog, because Verilator does not read VHDL.
 
 - vhdl_wait_*: pipelined functions that wait for an operation of unbounded latency.
+- vhdl_stall_*: loops that stall a pipelined function, in a pattern and while they wait. The function gets a stall
+  input, which freezes the state and the stages of its controller.
 - vhdl_input_hold: calls of a function pipelined with II>1, whose arguments go through INPUT_HOLD cells. VHDL does not
   allow a type conversion on the net that an output drives, so the net after an INPUT_HOLD must have the type of the
   cell output, a std_logic_vector, also when the unit input is signed or unsigned.
@@ -48,6 +50,18 @@ def check_unconnected_input(port):
     return check
 
 
+def check_stall_input(rtl):
+    """Without a stall input the loop has not stalled the function, and the simulation would prove nothing."""
+    controller = re.search(r"\bentity\s+controller_fp_kernel\s+is\b.*?\bend\b", rtl, re.DOTALL | re.IGNORECASE)
+    if not controller or not re.search(r"\bstall_port\s*:\s*in\b", controller.group(), re.IGNORECASE):
+        raise RuntimeError("the controller of fp_kernel has no stall input in the generated VHDL")
+
+
+def stall_case(define):
+    return (["--top-fname=lp_sum", str(TEST5 / "loop_pipeline_pipelined_callee.cpp"), define, "--clock-period=5",
+             f"--generate-tb={TEST5 / 'tb_loop_pipeline_callee.cpp'}"], [check_stall_input])
+
+
 def wait_case(*defines):
     return (["--top-fname=fp_top", str(TEST5 / "function_pipeline_wait.cpp"), *defines, "--clock-period=5",
              f"--generate-tb={TEST5 / 'tb_function_pipeline_wait.cpp'}"], [])
@@ -66,6 +80,8 @@ CASES = {
     "vhdl_wait_two": wait_case("-DFP_WAIT_TWO", "-DFP_WAIT_II=1"),
     "vhdl_wait_call": wait_case("-DFP_WAIT_CALL", "-DFP_WAIT_II=2"),
     "vhdl_wait_call_two": wait_case("-DFP_WAIT_CALL_TWO", "-DFP_WAIT_II=4", "-DFP_WAIT_CALLEE_II=3"),
+    "vhdl_stall_pattern": stall_case("-DLP_CALLEE_II4"),
+    "vhdl_stall_wait": stall_case("-DLP_CALLEE_WAIT_II4"),
     "vhdl_input_hold": (["--top-fname=hold_top", str(HERE / "vhdl_input_hold.cpp"), "--clock-period=5",
                          f"--generate-tb={HERE / 'tb_vhdl_input_hold.cpp'}"], [check_input_holds]),
     "vhdl_openmp_fork": openmp_case("fork", "M_tag", "kmp_bambu_barrier_reached_we"),
