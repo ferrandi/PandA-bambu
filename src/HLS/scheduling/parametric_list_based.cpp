@@ -66,6 +66,7 @@
 
 #include <algorithm>
 #include <limits>
+#include <map>
 #include <numeric>
 #include <utility>
 
@@ -2967,13 +2968,26 @@ DesignFlowStep_Status parametric_list_based::InternalExec()
       }
       /// some simple checks to avoid waste of time
       unsigned minIIBC = 1;
-      /// The II of the loop must be a multiple of the II of each pipelined function called in the loop body. The
-      /// controller of such a function runs its stages in a cycle of II states and takes a new start only in the first
-      /// one: a start II_loop cycles after the previous one, while that one is still running, would be out of phase.
+      /// The II of the loop, or of the function that is pipelined, must be a multiple of the II of each pipelined
+      /// function called in its body. The controller of such a function runs its stages in a cycle of II states and
+      /// takes a new start only in the first one: a start in the next iteration, while the one of this iteration is
+      /// still running, would be out of phase.
       unsigned IIMultiple = 1;
       std::string IIMultipleReason;
-      /// an operation of unbounded latency in the loop body, for which the loop can wait
+      /// the pipelined functions called in the body (see PipelinedFunctionII) and the number of their calls
+      struct pipelined_function_calls
+      {
+         unsigned int II = 0;
+         unsigned int number = 0;
+      };
+      std::map<unsigned int, pipelined_function_calls> pipelined_calls;
+      /// an operation of unbounded latency in the body, for which the loop or the function can wait
       std::string wait_reason;
+      /// what is pipelined, for the messages
+      const std::string body_kind = FB->is_function_pipelined() ? "function" : "loop";
+      const auto body_name =
+          body_kind + (FB->is_function_pipelined() ? " " + FB->CGetBehavioralHelper()->GetFunctionName() :
+                                                     " (BB" + STR(BBI.block->number) + ")");
       if(isLPBB)
       {
          for(auto op : operations)
@@ -2982,13 +2996,11 @@ DesignFlowStep_Status parametric_list_based::InternalExec()
             if(HLS->allocation_information->is_operation_bounded(op_graph, op, fu_type))
             {
                const auto II = HLS->allocation_information->get_initiation_time(fu_type, op);
-               if(II > 1 && HLS->allocation_information->get_fu_name(fu_type).second == WORK_LIBRARY &&
-                  IIMultiple % II != 0)
+               if(const auto phase_II = PipelinedFunctionII(op, fu_type); phase_II > 1u)
                {
-                  IIMultiple = std::lcm(IIMultiple, II);
-                  IIMultipleReason += std::string(IIMultipleReason.empty() ? "" : ", ") +
-                                      HLS->allocation_information->get_fu_name(fu_type).first +
-                                      " (pipelined with II=" + STR(II) + ")";
+                  auto& calls = pipelined_calls[fu_type];
+                  calls.II = phase_II;
+                  ++calls.number;
                }
                auto latency = II == 0 ? HLS->allocation_information->get_cycles(fu_type, op, op_graph) : II;
                minIIBC = std::max(minIIBC, latency);
@@ -3005,7 +3017,21 @@ DesignFlowStep_Status parametric_list_based::InternalExec()
                wait_reason = HLS->allocation_information->get_fu_name(fu_type).first;
             }
          }
-         /// While the loop waits for an operation of unbounded latency, the calls of a pipelined function still in the
+         /// A function that waits is unbounded for its callers, which start it again only when it is done: a call in
+         /// its body cannot overlap the one of the previous start, only another call of the same function.
+         const auto starts_overlap = !FB->is_function_pipelined() || wait_reason.empty();
+         for(const auto& [fu_type, calls] : pipelined_calls)
+         {
+            if((!starts_overlap && calls.number == 1) || IIMultiple % calls.II == 0)
+            {
+               continue;
+            }
+            IIMultiple = std::lcm(IIMultiple, calls.II);
+            IIMultipleReason += std::string(IIMultipleReason.empty() ? "" : ", ") +
+                                HLS->allocation_information->get_fu_name(fu_type).first +
+                                " (pipelined with II=" + STR(calls.II) + ")";
+         }
+         /// During the wait for an operation of unbounded latency, the calls of a pipelined function still in the
          /// pipeline go on, while the next call starts later: it would be out of phase.
          if(IIMultiple > 1 && !wait_reason.empty())
          {
@@ -3013,9 +3039,9 @@ DesignFlowStep_Status parametric_list_based::InternalExec()
                 LPMode == bloc::PipelineMode::Fixed ?
                     "Loop pipelining with II=" + STR(userII) + " requested by the user" :
                     std::string(FB->is_function_pipelined() ? "Function pipelining" : "Loop pipelining");
-            const auto reason = " not possible for loop (BB" + STR(BBI.block->number) + "): the loop calls " +
-                                IIMultipleReason + " and can wait for " + wait_reason +
-                                ", which would put the calls out of phase";
+            const auto reason = " not possible for " + body_name + ": the " + body_kind + " calls " + IIMultipleReason +
+                                (FB->is_function_pipelined() ? " more than once" : "") + " and can wait for " +
+                                wait_reason + ", which would put the calls out of phase";
             if(LPMode != bloc::PipelineMode::None || FB->is_function_pipelined())
             {
                THROW_ERROR(request + reason);
@@ -3041,8 +3067,8 @@ DesignFlowStep_Status parametric_list_based::InternalExec()
                           "): minII=" + STR(minII) + " >= maxII=" + STR(maxII) + ", the loop is not pipelined");
          }
          const auto IIMultipleError = [&](unsigned II) {
-            return " the II must be a multiple of " + STR(IIMultiple) + " because the loop calls " + IIMultipleReason +
-                   ", not " + STR(II);
+            return " the II must be a multiple of " + STR(IIMultiple) + " because the " + body_kind + " calls " +
+                   IIMultipleReason + ", not " + STR(II);
          };
          if(FB->is_function_pipelined() && FB->get_initiation_time() % IIMultiple != 0)
          {

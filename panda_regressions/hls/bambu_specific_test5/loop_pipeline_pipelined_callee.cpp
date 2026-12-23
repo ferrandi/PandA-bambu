@@ -30,6 +30,21 @@ extern "C" __attribute__((noinline)) int slow(int x)
    return r;
 }
 
+#if defined(LP_CALLEE_WAIT_FUNCTION) || defined(LP_CALLEE_WAIT_FUNCTION_TWO)
+/* A pipelined function that waits for slow is started again only when it is done, so one call of fp_kernel never
+ * overlaps the next one, for any II. With two calls, the wait can put the second one out of phase: an error */
+extern "C" __attribute__((noinline)) int wait_kernel(const int in[CHUNK], int a, int n)
+{
+#if defined(LP_CALLEE_WAIT_FUNCTION)
+#pragma HLS pipeline II=4
+   return fp_kernel(in, a, n) + slow(a);
+#else
+#pragma HLS pipeline II=6
+   return fp_kernel(in, a, n) + fp_kernel(in, a * a + 1, n) + slow(a);
+#endif
+}
+#endif
+
 extern "C" int lp_sum(const int in[N], int a, int n)
 {
 #if defined(LP_CALLEE_STRAIGHT)
@@ -57,6 +72,13 @@ extern "C" int lp_sum(const int in[N], int a, int n)
       t = t * t + j;
       t = t * (t + 3) + 1;
       prev = t * (t ^ 5) + j;
+   }
+   return acc;
+#elif defined(LP_CALLEE_WAIT_FUNCTION) || defined(LP_CALLEE_WAIT_FUNCTION_TWO)
+   int acc = 0;
+   for(int j = 0; j < N; j += CHUNK)
+   {
+      acc += wait_kernel(in + j, a + (j >> 2), n - j);
    }
    return acc;
 #elif defined(LP_CALLEE_WAIT) || defined(LP_CALLEE_WAIT_AUTO)

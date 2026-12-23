@@ -236,6 +236,8 @@ class parametric_list_based : public SchedulingStep
     * - a loop that calls it and can wait for an operation of unbounded latency (a call of a function whose latency is
     *   not fixed, a channel access) is not pipelined, and with a pragma it is an error: the calls in the pipeline would
     *   go on during the wait, and the next call would start out of phase.
+    *   A pipelined function that waits is started again only when it is done, so it is an error only when its body has
+    *   two or more calls of the same function; with one, its II does not have to be a multiple either.
     * The caller holds the operands of a call for the II cycles in which the function reads them (the INPUT_HOLD cells
     * of mux_connection_binding), so a call may start in any cycle of a stage of the loop.
     *
