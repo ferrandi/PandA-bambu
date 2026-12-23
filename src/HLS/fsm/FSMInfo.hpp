@@ -114,6 +114,9 @@ class FSMInfo
       bool isPipelinedState{false};
       // States involved in prologue execution for pipelined kernels.
       std::set<operation_descriptor> isPrologue;
+      // For a pipelined state, the step of the iteration window it executes (the steps of the other iterations in the
+      // state differ by a multiple of lpII).
+      unsigned lpStep{0};
    };
 
    /// Metadata associated with an FSM edge (transition).

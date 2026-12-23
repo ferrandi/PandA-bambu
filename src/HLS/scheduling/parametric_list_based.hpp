@@ -229,20 +229,32 @@ class parametric_list_based : public SchedulingStep
     * an initiation interval above 1, 0 otherwise. The controller of such a function runs its stages in a cycle of II
     * states and takes a new start only in the first one, so its calls must start at a multiple of II cycles from the
     * calls still running:
-    * - a loop that calls it is pipelined only with a multiple of its II (of the least common multiple, when the loop
-    *   calls several of these functions), and all the calls of one function start at the same cycle modulo its II.
-    *   Without a pragma, or with the bare one, the other loop IIs are skipped; an explicit II=N that is not a multiple
-    *   is an error;
     * - outside pipelined loops, a call is delayed to the next cycle in phase with the running calls of the function;
-    * - a loop that calls it and can wait for an operation of unbounded latency (a call of a function whose latency is
-    *   not fixed, a channel access) is not pipelined, and with a pragma it is an error: the calls in the pipeline would
-    *   go on during the wait, and the next call would start out of phase.
-    *   A pipelined function that waits is started again only when it is done, so it is an error only when its body has
-    *   two or more calls of the same function; with one, its II does not have to be a multiple either.
+    * - in a pipelined loop, all the calls of one function start at the same cycle modulo its II. A loop whose II is a
+    *   multiple of the II of the function calls it as it is;
+    * - a loop whose II is not a multiple stalls the function in the cycles in excess (see StalledCycles). The loop
+    *   cannot do it when it has more than one call of the function per iteration, or when StallUnsupportedReason gives
+    *   a reason: then only the multiples of the II of the function are possible (of the least common multiple, with
+    *   several of these functions). Without a pragma, or with the bare one, the other loop IIs are skipped; an explicit
+    *   II=N that is not a multiple is an error;
+    * - a loop that waits for an operation of unbounded latency (a call of a function whose latency is not fixed, a
+    *   channel access) while a call is running stalls the function during the wait: otherwise the calls in the pipeline
+    *   would go on, and the next call would start out of phase. When the loop cannot stall the function, the loop II
+    *   whose schedule has such a wait is rejected. A wait that falls when no call is running needs no stall;
+    * - a pipelined function cannot stall the functions that it calls: its II must be a multiple of theirs. When it can
+    *   wait, it is started again only when it is done: with one call of a function its II can be any, with two or more
+    *   calls of the same function it is an error;
     * - a pipelined function whose II cannot be scheduled is an error, not a function with a larger II: its callers are
     *   scheduled with the requested one.
     * The caller holds the operands of a call for the II cycles in which the function reads them (the INPUT_HOLD cells
     * of mux_connection_binding), so a call may start in any cycle of a stage of the loop.
+    *
+    * A function gets the stall input only when a schedule freezes a running call. The scheduling records the steps of
+    * the call before which the caller may freeze it (FreezeSteps, FunctionBehavior::request_pipeline_stall_port), and
+    * invalidates the HLS of the function: it is synthesized again with stall_port, and then its callers. The stall
+    * holds the state and the stages of the controller and suppresses the register writes, the memory requests and the
+    * starts (fsm_controller and the HDL writers). The results that can arrive while the function is frozen are kept in
+    * a queue, and the unit gets its stall selector (mux_connection_binding).
     *
     * Tests: loop_pipeline_pipelined_callee.cpp in bambu_specific_test5.
     */
@@ -280,6 +292,52 @@ class parametric_list_based : public SchedulingStep
    bool SharedFunctionsOverlap(const std::string& called, OpGraph::vertex_descriptor op, unsigned int fu_type,
                                const std::map<std::string, std::set<std::string>>& shared_in_callers,
                                const std::set<std::string>& shared_direct) const;
+
+   /// II of the pipelined loop being scheduled (0 outside loop pipelining)
+   unsigned int current_LP_II;
+
+   /// units running a call of a pipelined function that the loop being scheduled stalls, with the II of the function:
+   /// the II of the loop is not a multiple of it
+   std::map<unsigned int, unsigned int> stalled_fu_types;
+
+   /// functions that get a stall input because of this schedule: their HLS steps are executed again
+   CustomOrderedSet<unsigned int> stall_requests;
+
+   /**
+    * The latency of a call on fu_type when the loop being scheduled stalls the function. Out of every current_LP_II
+    * cycles, the function runs k*II cycles (k = floor(current_LP_II/II)) and is frozen in the others.
+    * @param fu_type is the unit of the call
+    * @param cycles is the latency of the function
+    * @return the latency of the call
+    */
+   unsigned int StalledCycles(unsigned int fu_type, unsigned int cycles) const;
+
+   /**
+    * The steps of a call of a pipelined function before which the caller may freeze the function, once the basic
+    * block of the call is scheduled. Step 0 is the start of the call; only steps of a call still running count.
+    * @param call is the call
+    * @param fu_type is its unit
+    * @param wait_ops are the operations of unbounded latency of the basic block: the caller waits for them in a wait
+    * state after the step in which they start
+    * @param loop_II is the II of the loop (0 outside loop pipelining)
+    * @param pattern_II is the II of the function when the loop stalls it in a pattern (0 otherwise)
+    * @param pattern_steps gets the steps of the pattern
+    * @param wait_steps gets the steps of the waits
+    */
+   void FreezeSteps(OpGraph::vertex_descriptor call, unsigned int fu_type,
+                    const std::vector<OpGraph::vertex_descriptor>& wait_ops, unsigned int loop_II,
+                    unsigned int pattern_II, std::set<unsigned int>& pattern_steps,
+                    std::set<unsigned int>& wait_steps) const;
+
+   /**
+    * @return the function implemented by fu_type, when it is a function synthesized by bambu, 0 otherwise
+    */
+   unsigned int CalledFunction(unsigned int fu_type) const;
+
+   /**
+    * @return why a pipelined loop cannot stall the pipelined function function_id, empty when it can
+    */
+   std::string StallUnsupportedReason(unsigned int function_id) const;
 
    /**
     * Decide whether the inputs of the function are registered: they are when the minimum slack of its schedule is below
@@ -345,6 +403,12 @@ class parametric_list_based : public SchedulingStep
        bool unbounded_RW, bool seeMulticycle, bool capture_protected_result, bool is_current_vertex_bounded);
 
    HLSRelationships ComputeHLSRelationships(const DesignFlowStep::RelationshipType relationship_type) const override;
+
+   /**
+    * Invalidate the HLS of the functions in stall_requests, so that they are synthesized again with a stall input
+    */
+   void ComputeRelationships(DesignFlowStepSet& relationship,
+                             const DesignFlowStep::RelationshipType relationship_type) override;
 
    /**
     * @brief compute_function_topological_order compute reachable function topological order
