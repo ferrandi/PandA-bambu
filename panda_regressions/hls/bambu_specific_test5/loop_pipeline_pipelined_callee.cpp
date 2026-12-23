@@ -1,7 +1,7 @@
-/* Calls of a function pipelined with II=3 (fp_kernel). Its controller runs its stages in a cycle of 3 states and takes a
- * new start only in the first one, so two calls in flight must start a multiple of 3 cycles apart. Straight-line calls
- * are delayed to keep the phase. A loop calling it is pipelined with an II that is a multiple of 3, or else the loop
- * stalls fp_kernel in the cycles in excess: fp_kernel is then synthesized again with a stall input.
+/* Calls of a function pipelined with II=3 (fp_kernel). Its controller runs its stages in a cycle of 3 states and takes
+ * a new start only in the first one, so two calls in flight must start a multiple of 3 cycles apart. Straight-line
+ * calls are delayed to keep the phase. A loop calling it is pipelined with an II that is a multiple of 3, or else the
+ * loop stalls fp_kernel in the cycles in excess: fp_kernel is then synthesized again with a stall input.
  * The variant is selected with --extra-cc-options=-DLP_<variant>, and LP_CALLEE_STP also gives fp_kernel style=stp.
  * Testbench: tb_loop_pipeline_callee.cpp, the result is checked against the C execution by the co-simulation. */
 #define N 32
@@ -51,8 +51,8 @@ extern "C" __attribute__((noinline)) int wait_kernel(const int in[CHUNK], int a,
 #endif
 
 #if defined(LP_CALLEE_WAIT_FUNCTION_STALL)
-/* With style=stp, the wait for slow freezes the running call of fp_kernel when fp_kernel has a stall input. The argument
- * delays the start of slow, so that the wait falls in the middle of a stage of fp_kernel */
+/* With style=stp, the wait for slow freezes the running call of fp_kernel when fp_kernel has a stall input. The
+ * argument delays the start of slow, so that the wait falls in the middle of a stage of fp_kernel */
 extern "C" __attribute__((noinline)) int stp_wait_kernel(const int in[CHUNK], int a, int n)
 {
 #pragma HLS pipeline II=6 style=stp
