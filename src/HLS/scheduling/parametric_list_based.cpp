@@ -3574,8 +3574,8 @@ DesignFlowStep_Status parametric_list_based::InternalExec()
                {
                   const auto fu_type = HLS->Rfu->get_assign(op);
                   const auto function_II = PipelinedFunctionII(op, fu_type);
-                  /// the only call of a function in a pipelined function that waits goes on during the wait: its result
-                  /// is kept in the capture queue
+                  /// the only call of a function in a pipelined function that waits goes on during the wait, and its
+                  /// result is kept in the capture queue; with style=stp the wait can freeze it (see below)
                   if(function_II <= 1u || (FB->is_function_pipelined() && !wait_ops.empty()))
                   {
                      continue;
@@ -3725,10 +3725,11 @@ DesignFlowStep_Status parametric_list_based::InternalExec()
          exec<false>(operations, ctrl_steps, 0, emptyVector, 0, tabu_table_dummy);
       }
 
-      if(!HLS->Rsch->IsLoopPipelined(BBI.block->number))
+      if(!HLS->Rsch->IsLoopPipelined(BBI.block->number) || (FB->is_function_pipelined() && FB->is_stp()))
       {
-         /// outside loop pipelining, the wait states freeze the functions with a stall input too, while their calls
-         /// run: they must know the steps
+         /// outside loop pipelining, and in a function pipelined with style=stp, the wait states freeze the functions
+         /// with a stall input too, while their calls run: they must know the steps. The calls of a pipelined function
+         /// that waits do not overlap, so they count as outside a loop
          std::vector<OpGraph::vertex_descriptor> bb_wait_ops;
          for(const auto op : operations)
          {

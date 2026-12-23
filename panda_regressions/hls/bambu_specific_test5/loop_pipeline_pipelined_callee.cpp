@@ -50,6 +50,16 @@ extern "C" __attribute__((noinline)) int wait_kernel(const int in[CHUNK], int a,
 }
 #endif
 
+#if defined(LP_CALLEE_WAIT_FUNCTION_STALL)
+/* With style=stp, the wait for slow freezes the running call of fp_kernel when fp_kernel has a stall input. The argument
+ * delays the start of slow, so that the wait falls in the middle of a stage of fp_kernel */
+extern "C" __attribute__((noinline)) int stp_wait_kernel(const int in[CHUNK], int a, int n)
+{
+#pragma HLS pipeline II=6 style=stp
+   return fp_kernel(in, a, n) * 2 + slow((a + n) ^ (n * 5 + 1));
+}
+#endif
+
 #if defined(LP_CALLEE_TWO_FUNCTION_II3) || defined(LP_CALLEE_TWO_FUNCTION_II6)
 /* A pipelined function that calls fp_kernel twice needs II=6. With II=3 it is an error: its callers would start it
  * every 3 cycles, whatever II is scheduled */
@@ -133,6 +143,20 @@ extern "C" int lp_sum(const int in[N], int a, int n)
    for(int j = 0; j < N; j += CHUNK)
    {
       acc += wait_kernel(in + j, a + (j >> 2), n - j);
+   }
+   return acc;
+#elif defined(LP_CALLEE_WAIT_FUNCTION_STALL)
+   /* the first loop gives fp_kernel the stall input, for the steps of its pattern only: stp_wait_kernel must add the
+    * step of its wait */
+   int acc = 0;
+   for(int j = 0; j < N; j += CHUNK)
+   {
+#pragma HLS pipeline II=7
+      acc += fp_kernel(in + j, a, n - j);
+   }
+   for(int j = 0; j < N; j += CHUNK)
+   {
+      acc ^= stp_wait_kernel(in + j, a + (j >> 2), n - j);
    }
    return acc;
 #elif defined(LP_CALLEE_TWO_FUNCTION_II3) || defined(LP_CALLEE_TWO_FUNCTION_II6)
