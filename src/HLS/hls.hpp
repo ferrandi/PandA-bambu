@@ -119,8 +119,11 @@ struct hls
 
    // -------------- high level synthesis structural representation -------------- //
 
-   /// true when the module has registered inputs
+   /// true when the module has registered inputs; false for a pipelined function, which uses input_steps instead
    bool registered_inputs;
+   /// Steps that a pipelined function reserves before its first operation to register its inputs: 0 or 1. Like
+   /// registered_inputs it is set by the scheduling, which counts these steps in the latency
+   unsigned int input_steps;
    /// true when the done port is registered
    bool registered_done_port;
 

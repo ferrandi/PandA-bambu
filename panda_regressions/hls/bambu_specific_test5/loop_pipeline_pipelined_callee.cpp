@@ -66,6 +66,11 @@ extern "C" int lp_sum(const int in[N], int a, int n)
     * third call would start 4 and 7 cycles after the first one, which is still running */
    return fp_kernel(in, a, n) + fp_kernel(in + CHUNK, a * a + 1, n - CHUNK) +
           fp_kernel(in + 2 * CHUNK, a / 3 + 1, n - 2 * CHUNK);
+#elif defined(LP_CALLEE_AFTER)
+   /* The second call starts as soon as the first one ends: also with --registered-inputs=yes, which adds one step to
+    * the schedule of fp_kernel, it must find the function in its first state */
+   int acc = fp_kernel(in, a, n);
+   return acc + fp_kernel(in + CHUNK, acc, n - CHUNK);
 #elif defined(LP_CALLEE_TWO)
    /* Two calls per iteration: the loop needs two starts of fp_kernel per iteration, both in phase */
    int acc = 0;

@@ -248,6 +248,21 @@ class parametric_list_based : public SchedulingStep
    unsigned int PipelinedFunctionII(OpGraph::vertex_descriptor op, unsigned int fu_type) const;
 
    /**
+    * Decide whether the inputs of the function are registered: they are when the minimum slack of its schedule is below
+    * the returned value. Everything but the slack is known before the scheduling: only when many call sites share the
+    * function the slack matters, because their multiplexers must fit in it.
+    * - A function that is not pipelined gets one more state before its first block (HLS->registered_inputs).
+    * - A pipelined function gets one step before its first operation (HLS->input_steps). Its latency must stay a
+    *   multiple of its II, because the controller asserts done in the last of its II states and takes the next start in
+    *   the first one: the return is therefore scheduled counting this step too. The step takes one of those the return
+    *   would wait anyway, and only when there is none the latency grows, by II. All the operations start one step
+    *   later, so the resources they share and the phases of the calls of pipelined functions do not change.
+    * It also sets HLS->call_sites_number when it counts the call sites.
+    * @return the maximum double when the inputs are always registered, 0 when they never are
+    */
+   double RegisteredInputsSlack() const;
+
+   /**
     * Adds the vertex v to the priority queues
     * @param priority_queue stores ready operations ordered by priority
     * @param ready_resources is the set of resources which have at least one ready operation
