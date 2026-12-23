@@ -26,9 +26,6 @@ if [ -z "${LP_MOCK_MODE:-}" ]; then
    if ! python3 -B "$script_dir/bambu_lp_array_channel/test_shared_fu.py"; then
       exit 1
    fi
-   if ! python3 -B "$script_dir/bambu_lp_array_channel/test_vhdl_input_hold.py" "$@"; then
-      exit 1
-   fi
    if ! python3 -B "$script_dir/bambu_lp_array_channel/test_stallable_multiplier.py" "$@"; then
       exit 1
    fi
@@ -38,7 +35,7 @@ if [ -z "${LP_MOCK_MODE:-}" ]; then
    if ! python3 -B "$script_dir/bambu_lp_array_channel/test_array_memory_model.py"; then
       exit 1
    fi
-   if ! python3 -B "$script_dir/bambu_lp_array_channel/test_vhdl_pipeline_wait.py" "$@"; then
+   if ! python3 -B "$script_dir/bambu_lp_array_channel/test_vhdl.py" "$@"; then
       exit 1
    fi
 fi
