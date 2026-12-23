@@ -44,6 +44,15 @@ struct object_config
 };
 const object_config const_object{3};
 
+/* The same for a static member of a class template: nothing else uses the value of the object */
+template <class T>
+struct object_holder
+{
+   static const object_config object;
+};
+template <class T>
+const object_config object_holder<T>::object{3};
+
 enum class scoped_config : int
 {
    reuse_factor = 3
@@ -51,6 +60,14 @@ enum class scoped_config : int
 
 template <class T>
 constexpr int size_of = sizeof(T);
+
+#if defined(LP_LOOP_CONSTEVAL)
+/* C++20: only a constant expression may call it */
+consteval int immediate_ii(int k)
+{
+   return k + 2;
+}
+#endif
 
 #if defined(LP_LOOP_NAMESPACE_LAMBDA)
 /* Loop form in a lambda that is not in the body of a function */
@@ -93,6 +110,10 @@ int lp_kernel(const int in[N], int a, int n)
 #pragma HLS pipeline II = evaluated_ii()
 #elif defined(LP_LOOP_CONST_OBJECT)
 #pragma HLS pipeline II = const_object.reuse_factor
+#elif defined(LP_LOOP_CONST_OBJECT_TEMPLATE)
+#pragma HLS pipeline II = object_holder<CONFIG_T>::object.reuse_factor
+#elif defined(LP_LOOP_CONSTEVAL)
+#pragma HLS pipeline II = immediate_ii(K1)
 #elif defined(LP_LOOP_SCOPED_ENUM)
 #pragma HLS pipeline II = scoped_config::reuse_factor
 #elif defined(LP_LOOP_OVERFLOW)
@@ -104,6 +125,9 @@ int lp_kernel(const int in[N], int a, int n)
 #elif defined(LP_LOOP_LARGE_SHIFT_CONST_OBJECT)
       /* the same, when the count is not a constant expression: a shift by 33 bits */
 #pragma HLS pipeline II = 2u << (const_object.reuse_factor * 11)
+#elif defined(LP_LOOP_LARGE_SHIFT_BUILTIN)
+      /* clang 16 and older do not report the shift by 32 bits in the operand of this conditional: an error */
+#pragma HLS pipeline II = __builtin_constant_p(K) ? (2u << (K + 31)) + 3 : 5
 #elif defined(LP_LOOP_NOT_CONSTANT)
       /* not a constant: an error */
 #pragma HLS pipeline II = n
@@ -186,11 +210,30 @@ struct member_kernel
 };
 #endif
 
+#if defined(LP_FN_MEMBER_TEMPLATE)
+/* Function form in a member function template defined in its class */
+struct member_template_kernel
+{
+   template <class CONFIG_T>
+   __attribute__((noinline)) int run(const int in[CHUNK], int a, int n) const
+   {
+#pragma HLS pipeline II = CONFIG_T::reuse_factor
+      int acc = 0;
+      for(int i = 0; i < CHUNK; ++i)
+      {
+         acc += i < n ? in[i] * a + 3 : 0;
+      }
+      return acc;
+   }
+};
+#endif
+
 extern "C" int lp_sum(const int in[N], int a, int n)
 {
-#if defined(LP_FN_TEMPLATE) || defined(LP_FN_TEMPLATE_CALL) || defined(LP_FN_STYLE) || defined(LP_FN_NEGATIVE) || \
+#if defined(LP_FN_TEMPLATE) || defined(LP_FN_TEMPLATE_CALL) || defined(LP_FN_STYLE) || defined(LP_FN_NEGATIVE) ||      \
     defined(LP_FN_PLAIN) || defined(LP_FN_TEMPLATE_ID_OFF) || defined(LP_FN_MEMBER) || defined(LP_FN_BEFORE_MEMBER) || \
-    defined(LP_FN_COMPARISONS) || defined(LP_FN_LARGE_SHIFT) || defined(LP_FN_LARGEST_SHIFT)
+    defined(LP_FN_COMPARISONS) || defined(LP_FN_LARGE_SHIFT) || defined(LP_FN_LARGEST_SHIFT) ||                        \
+    defined(LP_FN_MEMBER_TEMPLATE)
    int acc = 0;
    for(int j = 0; j < N; j += CHUNK)
    {
@@ -198,6 +241,8 @@ extern "C" int lp_sum(const int in[N], int a, int n)
       acc += fp_plain(in + j, a, n - j);
 #elif defined(LP_FN_MEMBER) || defined(LP_FN_BEFORE_MEMBER)
       acc += member_kernel().run(in + j, a, n - j);
+#elif defined(LP_FN_MEMBER_TEMPLATE)
+      acc += member_template_kernel().run<config2>(in + j, a, n - j);
 #else
       acc += fp_kernel<config2, 1>(in + j, a, n - j);
 #endif
@@ -219,13 +264,18 @@ extern "C" int lp_sum(const int in[N], int a, int n)
 #pragma HLS pipeline II = 2, 3
       acc += in[i] * a + 3;
    return acc;
-#elif defined(LP_LOOP_GENERIC_LAMBDA)
+#elif defined(LP_LOOP_GENERIC_LAMBDA) || defined(LP_LOOP_GENERIC_LAMBDA_CONST_OBJECT)
    /* The II is known only in the instantiation of the lambda */
    const auto kernel = [=](auto config) -> int {
+      const object_config local_object{decltype(config)::reuse_factor};
       int acc = 0;
       for(int i = 0; i < n; ++i)
       {
+#if defined(LP_LOOP_GENERIC_LAMBDA)
 #pragma HLS pipeline II = decltype(config)::reuse_factor
+#else
+#pragma HLS pipeline II = local_object.reuse_factor
+#endif
          acc += in[i] * a + 3;
       }
       return acc;

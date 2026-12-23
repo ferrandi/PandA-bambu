@@ -41,6 +41,7 @@
 #include <clang/AST/RecordLayout.h>
 #include <clang/AST/RecursiveASTVisitor.h>
 #include <clang/AST/Type.h>
+#include <clang/Basic/Builtins.h>
 #if PANDA_LLVM_CLANG_MAJOR >= 11
 #include <clang/Analysis/CallGraph.h>
 #endif
@@ -51,6 +52,9 @@
 #include <clang/Lex/Preprocessor.h>
 #include <clang/Lex/Token.h>
 #include <clang/Parse/Parser.h>
+#if PANDA_LLVM_CLANG_MAJOR >= 17
+#include <clang/Sema/EnterExpressionEvaluationContext.h>
+#endif
 #include <clang/Sema/Scope.h>
 #include <clang/Sema/Sema.h>
 #include <llvm/Support/raw_ostream.h>
@@ -954,14 +958,18 @@ static bool EvaluateWellDefined(const Expr* E, const ASTContext& ctx, Expr::Eval
    return known && !result.HasSideEffects && !result.HasUndefinedBehavior && notes.empty();
 }
 
-/// As long as it lives, the const variables that an expression names, and those that their initializers name, are
-/// constexpr if their initializers are well defined. The read of a const variable that is not constexpr is accepted
-/// (see EvaluateConstant), but it leaves a note, and clang keeps only the first note: the one of a shift would be lost.
+/// Prepares the evaluation of an expression and of the initializers of the const variables that it names. As long as it
+/// lives, these variables are constexpr if their initializers are well defined, and have no value otherwise:
+/// - the read of a const variable that is not constexpr is accepted (see EvaluateConstant), but it leaves a note, and
+///   clang keeps only the first note: the one of a shift would be lost;
+/// - in C, and in C++98 up to clang 11, clang reads a variable whose initializer is not well defined without any note.
 class ConstantVariables
 {
    struct saved_t
    {
       VarDecl* var;
+      bool isConstexpr;
+      /// null for a declaration that is not the one with the initializer
       EvaluatedStmt* evaluated;
 #if PANDA_LLVM_CLANG_MAJOR >= 12
       bool hasConstantInitialization;
@@ -969,10 +977,92 @@ class ConstantVariables
       bool checkedICE;
       bool isICE;
 #endif
+      /// false when the value of the variable is hidden, and kept here
+      bool isWellDefined;
+      bool wasEvaluated;
+      APValue value;
    };
+   Sema& _sema;
    const ASTContext& _ctx;
-   llvm::SmallVector<saved_t, 4> _saved;
+   std::vector<saved_t> _saved;
    std::set<const VarDecl*> _seen;
+   bool _isDependent = false;
+   bool _isWellDefined = true;
+
+   void Save(const VarDecl* var, EvaluatedStmt* evaluated, bool isWellDefined)
+   {
+      saved_t saved{};
+      saved.isWellDefined = isWellDefined;
+      saved.var = const_cast<VarDecl*>(var);
+      saved.isConstexpr = var->isConstexpr();
+      saved.evaluated = evaluated;
+      if(evaluated)
+      {
+#if PANDA_LLVM_CLANG_MAJOR >= 12
+         saved.hasConstantInitialization = evaluated->HasConstantInitialization;
+#else
+         saved.checkedICE = evaluated->CheckedICE;
+         saved.isICE = evaluated->IsICE;
+#endif
+         saved.wasEvaluated = evaluated->WasEvaluated;
+      }
+      _saved.push_back(saved);
+   }
+
+   void MarkVariable(const VarDecl* var)
+   {
+      const VarDecl* definition = nullptr;
+      const auto* init = var->getAnyInitializer(definition);
+      const bool isConst = var->getType().getNonReferenceType().isConstQualified();
+      if(!init && isConst && var->getTemplateInstantiationPattern())
+      {
+         // clang instantiates the initializer of a static member of a class template, or of a variable template, only
+         // when the program uses its value
+         _sema.InstantiateVariableDefinition(var->getLocation(), const_cast<VarDecl*>(var));
+         init = var->getAnyInitializer(definition);
+      }
+      if(!init)
+      {
+         return;
+      }
+      if(init->isValueDependent())
+      {
+         _isDependent = true;
+         return;
+      }
+      if(var->isConstexpr() || !isConst)
+      {
+         return;
+      }
+      Mark(init);
+      Expr::EvalResult result;
+      const bool isWellDefined = EvaluateWellDefined(init, _ctx, result);
+      auto* evaluated = definition->ensureEvaluatedStmt();
+      Save(definition, evaluated, isWellDefined);
+      if(isWellDefined)
+      {
+         // Whether the language lets a constant expression read the variable: computed once by clang
+#if PANDA_LLVM_CLANG_MAJOR >= 12
+         evaluated->HasConstantInitialization = true;
+#else
+         evaluated->CheckedICE = true;
+         evaluated->IsICE = true;
+#endif
+         _saved.back().var->setConstexpr(true);
+         // The evaluator looks at the declaration that the expression names, too
+         if(var != definition)
+         {
+            Save(var, nullptr, true);
+            _saved.back().var->setConstexpr(true);
+         }
+      }
+      else
+      {
+         // An evaluated variable without a value is not a constant
+         std::swap(_saved.back().value, evaluated->Evaluated);
+         evaluated->WasEvaluated = true;
+      }
+   }
 
    void Mark(const Stmt* S)
    {
@@ -983,39 +1073,31 @@ class ConstantVariables
       const auto* ref = dyn_cast<DeclRefExpr>(S);
       const auto* member = dyn_cast<MemberExpr>(S);
       const auto* var = dyn_cast_or_null<VarDecl>(ref ? ref->getDecl() : member ? member->getMemberDecl() : nullptr);
-      if(var && !var->isConstexpr() && var->getType().getNonReferenceType().isConstQualified() &&
-         _seen.insert(var).second)
+      if(var && _seen.insert(var).second)
       {
-         const VarDecl* definition = nullptr;
-         const auto* init = var->getAnyInitializer(definition);
-         Expr::EvalResult result;
-         if(init && !init->isValueDependent())
-         {
-            Mark(init);
-            if(EvaluateWellDefined(init, _ctx, result))
-            {
-               // Whether the language lets a constant expression read the variable: computed once by clang
-               auto* evaluated = definition->ensureEvaluatedStmt();
-#if PANDA_LLVM_CLANG_MAJOR >= 12
-               _saved.push_back({const_cast<VarDecl*>(var), evaluated, evaluated->HasConstantInitialization});
-               evaluated->HasConstantInitialization = true;
-#else
-               _saved.push_back({const_cast<VarDecl*>(var), evaluated, evaluated->CheckedICE, evaluated->IsICE});
-               evaluated->CheckedICE = true;
-               evaluated->IsICE = true;
-#endif
-               _saved.back().var->setConstexpr(true);
-            }
-         }
+         MarkVariable(var);
       }
       for(const auto* child : S->children())
       {
          Mark(child);
       }
+      // Up to clang 16 the evaluator drops the notes of __builtin_constant_p(...) ? a : b
+      const auto* conditional = dyn_cast<ConditionalOperator>(S);
+      const auto* test = conditional ? dyn_cast<CallExpr>(conditional->getCond()->IgnoreParenCasts()) : nullptr;
+      if(test && test->getBuiltinCallee() == Builtin::BI__builtin_constant_p && !conditional->isValueDependent())
+      {
+         Expr::EvalResult condition;
+         Expr::EvalResult result;
+         _isWellDefined = _isWellDefined && EvaluateWellDefined(conditional->getCond(), _ctx, condition) &&
+                          condition.Val.isInt() &&
+                          EvaluateWellDefined(condition.Val.getInt().getBoolValue() ? conditional->getTrueExpr() :
+                                                                                      conditional->getFalseExpr(),
+                                              _ctx, result);
+      }
    }
 
  public:
-   ConstantVariables(const Expr* E, const ASTContext& ctx) : _ctx(ctx)
+   ConstantVariables(const Expr* E, Sema& sema) : _sema(sema), _ctx(sema.getASTContext())
    {
       Mark(E);
    }
@@ -1023,37 +1105,64 @@ class ConstantVariables
    ConstantVariables& operator=(const ConstantVariables&) = delete;
    ~ConstantVariables()
    {
-      for(const auto& saved : _saved)
+      while(!_saved.empty())
       {
-         saved.var->setConstexpr(false);
+         auto& saved = _saved.back();
+         saved.var->setConstexpr(saved.isConstexpr);
+         if(auto* evaluated = saved.evaluated)
+         {
 #if PANDA_LLVM_CLANG_MAJOR >= 12
-         saved.evaluated->HasConstantInitialization = saved.hasConstantInitialization;
+            evaluated->HasConstantInitialization = saved.hasConstantInitialization;
 #else
-         saved.evaluated->CheckedICE = saved.checkedICE;
-         saved.evaluated->IsICE = saved.isICE;
+            evaluated->CheckedICE = saved.checkedICE;
+            evaluated->IsICE = saved.isICE;
 #endif
+            if(!saved.isWellDefined)
+            {
+               std::swap(saved.value, evaluated->Evaluated);
+               evaluated->WasEvaluated = saved.wasEvaluated;
+            }
+         }
+         _saved.pop_back();
       }
+   }
+
+   /// True when the initializer of a variable depends on template parameters: the expression is in the pattern of a
+   /// generic lambda. Clang does not say that a member of a const object depends on them.
+   bool isDependent() const
+   {
+      return _isDependent;
+   }
+
+   /// False when the expression contains undefined behavior that the evaluator does not report
+   bool isWellDefined() const
+   {
+      return _isWellDefined;
    }
 };
 
-/// Value of an expression of integer or enumeration type that is known at compile time, false when it is not. Unlike
-/// EvaluateInteger, it evaluates the expression as a constant one, so that std::is_constant_evaluated() is true, and
-/// the value keeps its width and sign. The rules of the language for a constant expression are not required: a const
-/// int variable in C and a member of a const object in C++ are accepted, as long as their evaluation is well defined.
-static bool EvaluateConstant(const Expr* E, const ASTContext& ctx, llvm::APSInt& value)
+/// Value of an expression of integer or enumeration type that is known at compile time. Unlike EvaluateInteger, it
+/// evaluates the expression as a constant one, so that std::is_constant_evaluated() is true, and the value keeps its
+/// width and sign. The rules of the language for a constant expression are not required: a const int variable in C and
+/// a member of a const object in C++ are accepted, as long as their evaluation is well defined.
+static PipelineIIValue EvaluateConstant(const Expr* E, Sema& sema, llvm::APSInt& value)
 {
    if(!E->getType()->isIntegralOrEnumerationType())
    {
-      return false;
+      return PipelineIIValue::Invalid;
    }
-   const ConstantVariables constants(E, ctx);
-   Expr::EvalResult result;
-   if(!EvaluateWellDefined(E, ctx, result) || !result.Val.isInt())
+   const ConstantVariables constants(E, sema);
+   if(constants.isDependent())
    {
-      return false;
+      return PipelineIIValue::Dependent;
+   }
+   Expr::EvalResult result;
+   if(!constants.isWellDefined() || !EvaluateWellDefined(E, sema.getASTContext(), result) || !result.Val.isInt())
+   {
+      return PipelineIIValue::Invalid;
    }
    value = result.Val.getInt();
-   return true;
+   return PipelineIIValue::Known;
 }
 
 /// Value of II=<expression> in the annotation call of #pragma HLS pipeline, in [minII, 4294967295]. D is the function
@@ -1093,12 +1202,24 @@ static PipelineIIValue EvaluatePipelineII(CompilerInstance& CI, const CallExpr* 
    }
    // clang does not instantiate the constexpr templates that an unevaluated operand names: without their definitions
    // the expression would not be a constant
-   CI.getSema().MarkDeclarationsReferencedInExpr(const_cast<Expr*>(E), /*SkipLocalVariables=*/true);
+   auto& sema = CI.getSema();
+   {
+      // As in a constant expression of D: a consteval function may be named only there
+      Sema::ContextRAII context(sema, FD ? static_cast<DeclContext*>(const_cast<FunctionDecl*>(FD)) :
+                                           const_cast<DeclContext*>(D->getDeclContext()));
+      EnterExpressionEvaluationContext constant(sema, Sema::ExpressionEvaluationContext::ConstantEvaluated);
+      sema.MarkDeclarationsReferencedInExpr(const_cast<Expr*>(E), /*SkipLocalVariables=*/true);
+   }
    // II=2,3 is a mistake, not a comma operator whose value is 3
    const auto* binary = dyn_cast<clang::BinaryOperator>(E);
    const bool isComma = binary && binary->getOpcode() == BO_Comma;
    llvm::APSInt value;
-   if(isComma || !EvaluateConstant(E, D->getASTContext(), value))
+   const auto known = isComma ? PipelineIIValue::Invalid : EvaluateConstant(E, sema, value);
+   if(known == PipelineIIValue::Dependent)
+   {
+      return known;
+   }
+   if(known == PipelineIIValue::Invalid)
    {
       Report(diags, loc, DiagnosticsEngine::Error,
              "#pragma HLS pipeline: II must be an integer constant expression" + where);
@@ -1788,6 +1909,11 @@ class PipelineHLSPragmaHandler : public HLSPragmaAnalyzer, public HLSPragmaParse
       }
       // The body of a member function defined in its class is read at class scope and parsed after the class
       const auto* S = _CI.getSema().getCurScope();
+      while(S && S->isTemplateParamScope())
+      {
+         // a member template
+         S = S->getParent();
+      }
       if(!S || !(S->getFnParent() || S->isClassScope()))
       {
          ReportError(PragmaTok.getLocation(), IIExpressionPositionError);
