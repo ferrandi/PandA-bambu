@@ -3070,25 +3070,27 @@ DesignFlowStep_Status parametric_list_based::InternalExec()
             return " the II must be a multiple of " + STR(IIMultiple) + " because the " + body_kind + " calls " +
                    IIMultipleReason + ", not " + STR(II);
          };
-         if(FB->is_function_pipelined() && FB->get_initiation_time() % IIMultiple != 0)
-         {
-            THROW_ERROR("Function pipelining not possible with II=" + STR(FB->get_initiation_time()) + ":" +
-                        IIMultipleError(FB->get_initiation_time()));
-         }
+         /// The callers start a pipelined function every requested II cycles, so no other II is accepted
+         const auto functionII = FB->is_function_pipelined() ? FB->get_initiation_time() : 0u;
+         const auto function_II_error = [&](const std::string& reason) {
+            THROW_ERROR("Function pipelining not possible with II=" + STR(functionII) + " for " + body_name + reason);
+         };
          if(FB->is_function_pipelined())
          {
-            if(!doLP && FB->get_initiation_time() != maxII)
+            if(functionII % IIMultiple != 0)
             {
-               THROW_ERROR("Function pipelining not possible with II=" + STR(FB->get_initiation_time()));
+               function_II_error(":" + IIMultipleError(functionII));
             }
-            if(FB->get_initiation_time() > minII)
+            if(functionII < minII)
             {
-               minII = FB->get_initiation_time();
+               function_II_error(": minII=" + STR(minII));
             }
-            else if(FB->get_initiation_time() < minII)
+            if(functionII > maxII || (doLP && functionII == maxII))
             {
-               THROW_ERROR("Function pipelining not possible with II=" + STR(FB->get_initiation_time()));
+               function_II_error(": it is not below maxII=" + STR(maxII) +
+                                 ", the cycles of the function scheduled alone");
             }
+            minII = functionII;
          }
          auto clean_sched = [&]() {
             /// revert to the no solution case
@@ -3155,7 +3157,9 @@ DesignFlowStep_Status parametric_list_based::InternalExec()
             }
             else
             {
-               for(unsigned II = minII; II < maxII && !doLP; ++II)
+               /// for a function the first II is the requested one: the others are tried only to name one that works
+               unsigned II = minII;
+               for(; II < maxII && !doLP; ++II)
                {
                   if(II % IIMultiple != 0)
                   {
@@ -3166,13 +3170,14 @@ DesignFlowStep_Status parametric_list_based::InternalExec()
                   }
                   doLP = try_II(II);
                }
+               if(FB->is_function_pipelined() && (!doLP || II - 1u != functionII))
+               {
+                  function_II_error(doLP ? ": the first II that can be scheduled is " + STR(II - 1u) :
+                                           ": no II below maxII=" + STR(maxII) + " can be scheduled");
+               }
             }
             if(!doLP)
             {
-               if(FB->is_function_pipelined())
-               {
-                  THROW_ERROR("Function pipelining not possible with II=" + STR(minII));
-               }
                if(LPMode == bloc::PipelineMode::Auto)
                {
                   THROW_ERROR("Loop pipelining not possible for loop (BB" + STR(BBI.block->number) + ")" +

@@ -238,6 +238,8 @@ class parametric_list_based : public SchedulingStep
     *   go on during the wait, and the next call would start out of phase.
     *   A pipelined function that waits is started again only when it is done, so it is an error only when its body has
     *   two or more calls of the same function; with one, its II does not have to be a multiple either.
+    * - a pipelined function whose II cannot be scheduled is an error, not a function with a larger II: its callers are
+    *   scheduled with the requested one.
     * The caller holds the operands of a call for the II cycles in which the function reads them (the INPUT_HOLD cells
     * of mux_connection_binding), so a call may start in any cycle of a stage of the loop.
     *

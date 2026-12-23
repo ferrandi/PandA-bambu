@@ -45,6 +45,20 @@ extern "C" __attribute__((noinline)) int wait_kernel(const int in[CHUNK], int a,
 }
 #endif
 
+#if defined(LP_CALLEE_TWO_FUNCTION_II3) || defined(LP_CALLEE_TWO_FUNCTION_II6)
+/* A pipelined function that calls fp_kernel twice needs II=6. With II=3 it is an error: its callers would start it
+ * every 3 cycles, whatever II is scheduled */
+extern "C" __attribute__((noinline)) int two_kernel(const int in[CHUNK], int a, int n)
+{
+#if defined(LP_CALLEE_TWO_FUNCTION_II3)
+#pragma HLS pipeline II=3
+#else
+#pragma HLS pipeline II=6
+#endif
+   return fp_kernel(in, a, n) + fp_kernel(in, a * a + 1, n);
+}
+#endif
+
 extern "C" int lp_sum(const int in[N], int a, int n)
 {
 #if defined(LP_CALLEE_STRAIGHT)
@@ -79,6 +93,13 @@ extern "C" int lp_sum(const int in[N], int a, int n)
    for(int j = 0; j < N; j += CHUNK)
    {
       acc += wait_kernel(in + j, a + (j >> 2), n - j);
+   }
+   return acc;
+#elif defined(LP_CALLEE_TWO_FUNCTION_II3) || defined(LP_CALLEE_TWO_FUNCTION_II6)
+   int acc = two_kernel(in, a * a + 1, n) + two_kernel(in + CHUNK, a, n - CHUNK);
+   for(int j = 0; j < N; j += CHUNK)
+   {
+      acc += two_kernel(in + j, a + (j >> 2), n - j);
    }
    return acc;
 #elif defined(LP_CALLEE_WAIT) || defined(LP_CALLEE_WAIT_AUTO)
