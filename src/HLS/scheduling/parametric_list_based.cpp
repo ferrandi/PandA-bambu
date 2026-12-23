@@ -2937,6 +2937,10 @@ std::string parametric_list_based::StallUnsupportedReason(unsigned int function_
    {
       return "the function is not known";
    }
+   if(parameters->IsParameter("multi-proc-fsm") && parameters->GetParameter<int>("multi-proc-fsm") == 1)
+   {
+      return "the controllers are written with one process per output (multi-proc-fsm=1)";
+   }
    const auto called_FB = HLSMgr->CGetFunctionBehavior(function_id);
    const auto called_HLS = HLSMgr->get_HLS(function_id);
    if(!called_FB->is_function_pipelined())
@@ -3569,7 +3573,7 @@ DesignFlowStep_Status parametric_list_based::InternalExec()
                /// and in the waits that fall while the call is running. A call that is never frozen needs no stall; a
                /// function that the loop cannot stall must never be frozen while it runs.
                std::map<unsigned int, std::set<unsigned int>> function_steps;
-               std::set<unsigned int> wait_stalled;
+               std::set<unsigned int> pattern_stalled, wait_stalled;
                for(const auto op : operations)
                {
                   const auto fu_type = HLS->Rfu->get_assign(op);
@@ -3604,6 +3608,7 @@ DesignFlowStep_Status parametric_list_based::InternalExec()
                   if(!pattern_steps.empty())
                   {
                      HLS->Rsch->AddStalledPipelinedCall(op, II, function_II);
+                     pattern_stalled.insert(fu_type);
                   }
                   if(!wait_steps.empty())
                   {
@@ -3613,8 +3618,9 @@ DesignFlowStep_Status parametric_list_based::InternalExec()
                   steps.insert(pattern_steps.begin(), pattern_steps.end());
                   steps.insert(wait_steps.begin(), wait_steps.end());
                }
-               for(const auto& [fu_type, function_II] : stalled_fu_types)
+               for(const auto fu_type : pattern_stalled)
                {
+                  const auto function_II = stalled_fu_types.at(fu_type);
                   INDENT_OUT_MEX(OUTPUT_LEVEL_MINIMUM, output_level,
                                  "---  The loop (BB" + STR(BBI.block->number) + ") stalls " +
                                      HLS->allocation_information->get_fu_name(fu_type).first +

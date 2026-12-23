@@ -291,6 +291,7 @@ void Schedule::clear()
    op_starting_cycle.clear();
    starting_cycles_to_ops.clear();
    loopPipelinedMap.clear();
+   stalledPipelinedCalls.clear();
 }
 
 void Schedule::remove_sched(OpGraph::vertex_descriptor op)
@@ -1142,4 +1143,5 @@ void Schedule::Initialize()
    ending_times.clear();
    op_slack.clear();
    loopPipelinedMap.clear();
+   stalledPipelinedCalls.clear();
 }
