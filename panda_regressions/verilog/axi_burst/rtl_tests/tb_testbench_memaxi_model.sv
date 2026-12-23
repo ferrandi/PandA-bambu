@@ -1,6 +1,6 @@
 module tb_testbench_memaxi_model;
     localparam integer QUEUE_SIZE = 8;
-    localparam integer READ_DELAY = 2;
+    parameter integer READ_DELAY = 2;
     parameter integer WRITE_DELAY = 2;
     localparam integer MODEL_C_W = ((QUEUE_SIZE - 1) > (WRITE_DELAY + 1)) ? (QUEUE_SIZE - 1) : (WRITE_DELAY + 1);
     localparam logic [31:0] READ_BASE = 32'h0000_1040;
@@ -66,6 +66,9 @@ module tb_testbench_memaxi_model;
     time last_aw_time = 0;
     time last_w_time = 0;
     time last_b_time = 0;
+    time ar_time_log [0:1023];
+    time r_time_log [0:1023];
+    logic [34:0] r_payload_log [0:1023];
     logic stall_monitor_enable = 0;
     logic [37:0] stall_payload;
     logic stall_payload_changed = 0;
@@ -93,8 +96,20 @@ module tb_testbench_memaxi_model;
     begin
         if (reset)
         begin
-            if (arvalid && arready) ar_handshakes = ar_handshakes + 1;
-            if (rvalid && rready) r_handshakes = r_handshakes + 1;
+            if (arvalid && arready)
+            begin
+                if (ar_handshakes < 1024) ar_time_log[ar_handshakes] = $time;
+                ar_handshakes = ar_handshakes + 1;
+            end
+            if (rvalid && rready)
+            begin
+                if (r_handshakes < 1024)
+                begin
+                    r_time_log[r_handshakes] = $time;
+                    r_payload_log[r_handshakes] = {rlast, rresp, rdata};
+                end
+                r_handshakes = r_handshakes + 1;
+            end
             if (awvalid && awready)
             begin
               aw_handshakes = aw_handshakes + 1; last_aw_time = $time;
@@ -855,6 +870,62 @@ module tb_testbench_memaxi_model;
         end
     endtask
 
+    // Every single-beat read answers READ_DELAY cycles after its own handshake,
+    // both alone and when a new request is accepted on each edge.
+    task automatic run_read_timing_case(input integer requests);
+        integer ar_before;
+        integer r_before;
+        integer index;
+        integer elapsed;
+        integer violations_before;
+        logic [31:0] address;
+        begin
+            reset_case();
+            violations_before = unexpected_count;
+            ar_before = ar_handshakes;
+            r_before = r_handshakes;
+            address = 32'h0000_2600;
+            for (index = 0; index < requests; index = index + 1)
+                memory.m_utils.set_word(address + index * 4, 32'hc0de_0000 + index);
+            rready = 1;
+            arlen = 0;
+            araddr = address;
+            arvalid = 1;
+            elapsed = 0;
+            while (ar_handshakes < ar_before + requests && elapsed < requests + 16)
+            begin
+                @(negedge clock);
+                araddr = address + (ar_handshakes - ar_before) * 4;
+                elapsed = elapsed + 1;
+            end
+            arvalid = 0;
+            elapsed = 0;
+            while (r_handshakes < r_before + requests && elapsed < READ_DELAY + requests + 16)
+            begin
+                @(negedge clock);
+                elapsed = elapsed + 1;
+            end
+            if (ar_handshakes != ar_before + requests || r_handshakes != r_before + requests)
+                record_violation("R_TIMING_COUNT", $sformatf("requests=%0d ar=%0d r=%0d", requests,
+                    ar_handshakes - ar_before, r_handshakes - r_before));
+            else
+            begin
+                for (index = 0; index < requests; index = index + 1)
+                begin
+                    if (r_time_log[r_before + index] != ar_time_log[ar_before + index] + READ_DELAY * 10)
+                        record_violation("R_TIMING_EDGE", $sformatf("index=%0d ar=%0t r=%0t delay=%0d", index,
+                            ar_time_log[ar_before + index], r_time_log[r_before + index], READ_DELAY));
+                    if (r_payload_log[r_before + index] !== {1'b1, 2'b00, 32'hc0de_0000 + index})
+                        record_violation("R_TIMING_PAYLOAD", $sformatf("index=%0d payload=%h", index,
+                            r_payload_log[r_before + index]));
+                end
+            end
+            rready = 0;
+            if (mode_qualify && unexpected_count == violations_before)
+                $display("F0_READ_TIMING_PASS requests=%0d delay=%0d", requests, READ_DELAY);
+        end
+    endtask
+
     task automatic run_negative_case(input string test_case);
         begin
             reset_case();
@@ -932,6 +1003,8 @@ module tb_testbench_memaxi_model;
             run_write_timing_case(0);
             run_write_timing_case(1);
             run_write_timing_case(2);
+            run_read_timing_case(1);
+            run_read_timing_case(QUEUE_SIZE - 2);
             run_response_injection_case();
             if (unexpected_count != 0)
                 $fatal(1, "F0_QUALIFY_FAIL failures=%0d", unexpected_count);
