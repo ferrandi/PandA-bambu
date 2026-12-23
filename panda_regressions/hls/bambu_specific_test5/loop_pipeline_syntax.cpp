@@ -6,7 +6,7 @@
 extern "C" int lp_sum(const int in[N], int a, int n)
 {
 #if defined(LP_FN_BAD_II)
-   /* Function pipelining with a non-numeric II: an error, not a front-end crash. */
+   /* Function pipelining with an II expression that names nothing: an error, not a front-end crash. */
 #pragma HLS pipeline II=abc
 #endif
    int acc = 0;
