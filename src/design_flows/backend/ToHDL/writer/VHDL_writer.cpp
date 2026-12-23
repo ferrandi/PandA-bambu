@@ -687,6 +687,19 @@ void VHDL_writer::write_module_definition_end(const structural_objectRef& cir, b
        "\nend " + HDL_manager::convert_to_identifier(HDL_manager::get_mod_typename(cir) + "_arch") + ";\n\n");
 }
 
+/// Number of elements of a port vector in the generated VHDL. A vector without ports keeps one element, as in its
+/// component declaration: the range of the port would be null otherwise.
+static unsigned long long get_vhdl_ports_size(const structural_objectRef& port_vector)
+{
+   return std::max(1ULL, static_cast<unsigned long long>(GetPointer<port_o>(port_vector)->get_ports_size()));
+}
+
+/// String literal of size zero bits. It drives the unconnected inputs, which VHDL does not allow to leave open.
+static std::string get_zero_literal(unsigned long long size)
+{
+   return "\"" + std::string(size, '0') + "\"";
+}
+
 void VHDL_writer::write_vector_port_binding(const structural_objectRef& port, bool first_port_analyzed)
 {
    INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level, "-->Writing vector port binding of " + port->get_id());
@@ -731,7 +744,10 @@ void VHDL_writer::write_vector_port_binding(const structural_objectRef& port, bo
       if(open)
       {
          indented_output_stream->Append(HDL_manager::convert_to_identifier(port->get_id()));
-         indented_output_stream->Append(" => open");
+         indented_output_stream->Append(" => " +
+                                        (port_vector->get_port_direction() == port_o::IN ?
+                                             get_zero_literal(GET_TYPE_SIZE(port) * get_vhdl_ports_size(port)) :
+                                             "open"));
       }
       else
       {
@@ -840,19 +856,13 @@ void VHDL_writer::write_port_binding(const structural_objectRef& port, const str
 
    if(!object_bounded and GetPointer<port_o>(port)->get_port_direction() == port_o::IN)
    {
-      auto size = GET_TYPE_SIZE(port);
       if(port->get_typeRef()->type == structural_type_descriptor::BOOL)
       {
          indented_output_stream->Append("'0'");
       }
       else
       {
-         std::string null;
-         for(unsigned int s = 0; s < size; s++)
-         {
-            null += "0";
-         }
-         indented_output_stream->Append("\"" + null + "\"");
+         indented_output_stream->Append(get_zero_literal(GET_TYPE_SIZE(port)));
       }
       INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
                      "<--Written port binding " + port->get_id() + " => " +
@@ -1215,7 +1225,7 @@ void VHDL_writer::write_module_parametrization(const structural_objectRef& cir)
                if(obj->get_kind() == port_vector_o_K)
                {
                   indented_output_stream->Append(", " + HDL_manager::convert_to_identifier(PORTSIZE_PREFIX + name) +
-                                                 "=>" + STR(GetPointer<port_o>(obj)->get_ports_size()));
+                                                 "=>" + STR(get_vhdl_ports_size(obj)));
                }
             }
          }
@@ -2298,13 +2308,8 @@ void VHDL_writer::write_module_parametrization_decl(const structural_objectRef& 
                                               ": integer := " + STR(GET_TYPE_SIZE(obj)));
                if(obj->get_kind() == port_vector_o_K)
                {
-                  auto ports_size = GetPointer<port_o>(obj)->get_ports_size();
-                  if(ports_size == 0)
-                  {
-                     ports_size = 1;
-                  }
                   indented_output_stream->Append(";\n " + HDL_manager::convert_to_identifier(PORTSIZE_PREFIX + name) +
-                                                 ": integer := " + STR(ports_size));
+                                                 ": integer := " + STR(get_vhdl_ports_size(obj)));
                }
             }
          }
