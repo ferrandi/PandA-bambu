@@ -2004,7 +2004,7 @@ bool soft_float_cg_ext::RecursiveExaminate(const ir_nodeRef& current_statement, 
                  ir_helper::IsRealType(ir_helper::CGetPointedType(op_expr_type)))
          {
             const auto mr = GetPointerS<mem_access_node>(curr_tn);
-            mr->type = int_type_for(mr->type, true);
+            mr->type = int_type_for(mr->type, false);
          }
          break;
       }
