@@ -82,6 +82,72 @@ namespace
       void write(const FunctionBehaviorConstRef function_behavior, gc_vertex_descriptor statement,
                  const std::unique_ptr<var_pp_functor>& varFunctor) override
       {
+         // CSIM SAXPY experimental MDPI memory access
+         const auto cfg = function_behavior->GetOpGraph(FunctionBehavior::CFG);
+         const auto stmt = cfg.CGetNodeInfo(statement).node;
+         if(stmt && stmt->get_kind() == assign_stmt_K)
+         {
+            const auto assignment = GetPointerS<const assign_stmt>(stmt);
+            const bool load = assignment->op1->get_kind() == mem_access_node_K;
+            const bool store = assignment->op0->get_kind() == mem_access_node_K;
+            const auto data_node = load ? assignment->op0 : assignment->op1;
+            const auto mem_node = load ? assignment->op1 : assignment->op0;
+
+            if((load != store) &&
+               (data_node->get_kind() == ssa_node_K ||
+                (store && data_node->get_kind() == constant_int_val_node_K)) &&
+               ir_helper::Size(mem_node) == 64)
+            {
+               const auto hls_mgr = GetPointerS<const HLS_manager>(AppM);
+               const auto roots = hls_mgr->CGetCallGraphManager().GetRootFunctions();
+               if(roots.size() == 1)
+               {
+                  const auto top_id = *roots.begin();
+                  const auto top_bh = AppM->CGetFunctionBehavior(top_id)->CGetBehavioralHelper();
+                  {
+                     // Experimental common CSIM memory-access filter.
+                     const auto access_mem = GetPointerS<const mem_access_node>(mem_node);
+                     const auto access_base = ir_helper::GetBaseVariable(access_mem->op);
+
+                     if(!access_base || !ir_helper::IsParameter(access_base))
+                     {
+                        return InstructionWriter::write(function_behavior, statement, varFunctor);
+                     }
+                     const auto top_node = AppM->get_ir_manager()->GetIRNode(top_id);
+                     const auto mem_id = top_bh->GetParameters().size() +
+                         (ir_helper::GetFunctionReturnType(top_node) ? 1u : 0u);
+
+                     const auto bh = function_behavior->CGetBehavioralHelper();
+                     const auto mem = GetPointerS<const mem_access_node>(mem_node);
+                     const auto addr = bh->PrintNode(mem->op, varFunctor);
+                     const auto data = bh->PrintNode(data_node, varFunctor);
+
+                     const std::string predicate_prefix = assignment->predicate
+                         ? "if(" + bh->PrintNode(assignment->predicate, varFunctor) + ") "
+                         : "";
+                     if(store && data_node->get_kind() == constant_int_val_node_K)
+                     {
+                        indented_output_stream->Append(
+                            predicate_prefix +
+                            "do { unsigned long long __bambu_csim_write_literal = (unsigned long long)(" +
+                            data + "); m_write(" + std::to_string(mem_id) +
+                            ", (const byte_t*)&__bambu_csim_write_literal, 64, (ptr_t)(" +
+                            addr + "), -1); } while(0);\n");
+                     }
+                     else
+                     {
+                        indented_output_stream->Append(
+                            predicate_prefix + std::string(load ? "m_read(" : "m_write(") +
+                            std::to_string(mem_id) +
+                            (load ? ", (byte_t*)&(" : ", (const byte_t*)&(") +
+                            data + "), 64, (ptr_t)(" + addr + "), -1);\n");
+                     }
+                     return;
+                  }
+               }
+            }
+         }
+
          if(!enable)
          {
             return InstructionWriter::write(function_behavior, statement, varFunctor);
@@ -236,6 +302,7 @@ void BasicBlocksProfilingCWriter::InternalWriteHeader()
    indented_output_stream->Append("#include <assert.h>\n\n");
    indented_output_stream->Append("#define __BAMBU_IPC_ENTITY MDPI_ENTITY_SIM\n");
    indented_output_stream->Append("#include <mdpi/mdpi_bbp.h>\n");
+   indented_output_stream->Append("#include <mdpi/mdpi_csim.h>\n");
    indented_output_stream->Append("#include <mdpi/mdpi_debug.h>\n\n");
 }
 
