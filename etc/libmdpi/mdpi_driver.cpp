@@ -1001,6 +1001,7 @@ namespace
       int next_tag = 1;
       uint64_t current_cycle = 0;
       uint64_t dram_ticks = 0;
+      bool native_clock = false;
       uint64_t reads_issued = 0;
       uint64_t reads_completed = 0;
       uint64_t writes_issued = 0;
@@ -1254,10 +1255,11 @@ MemorySystem:
          report("[MDPI-NATIVE] ID=%u,READS=%llu,WRITES=%llu\n",
                 static_cast<unsigned>(_idx), static_cast<unsigned long long>(native_reads),
                 static_cast<unsigned long long>(native_writes));
-         report("[MDPI-MEMORY] ID=%u,CYCLES=%llu,DRAM_TICKS=%llu,READS=%llu,COMPLETED=%llu,WRITES=%llu\n",
+         report("[MDPI-MEMORY] ID=%u,CYCLES=%llu,DRAM_TICKS=%llu,READS=%llu,COMPLETED=%llu,WRITES=%llu,TIMEBASE=%s\n",
                  static_cast<unsigned>(_idx), static_cast<unsigned long long>(current_cycle),
                  static_cast<unsigned long long>(dram_ticks), static_cast<unsigned long long>(reads_issued),
-                 static_cast<unsigned long long>(reads_completed), static_cast<unsigned long long>(writes_issued));
+                static_cast<unsigned long long>(reads_completed), static_cast<unsigned long long>(writes_issued),
+                native_clock ? "DRAM" : "ACCELERATOR");
       }
 
       void reset_timing()
@@ -1267,6 +1269,7 @@ MemorySystem:
          pending_reads.clear(); pending_write = {};
          native_reads = 0; native_writes = 0;
          next_tag = 1; current_cycle = 0; clock_phase_fs = 0;
+         native_clock = false;
          dram_ticks = 0; reads_issued = 0; reads_completed = 0; writes_issued = 0;
          const auto config = Ramulator::Bambu::factory_configuration(native_config_cache);
          frontend.reset(Ramulator::Factory::create_frontend(config));
@@ -1292,6 +1295,29 @@ MemorySystem:
                clock_phase_fs -= dram_period_fs;
                ++dram_ticks;
             }
+         }
+         return true;
+      }
+
+      uint64_t native_period_ps() const
+      {
+         return dram_period_fs / 1000;
+      }
+
+      bool advance_native_to(uint64_t tick)
+      {
+         if(tick != current_cycle && tick != current_cycle + 1)
+         {
+            if_error("Invalid native memory tick %llu after %llu.\n",
+                     static_cast<unsigned long long>(tick), static_cast<unsigned long long>(current_cycle));
+            return false;
+         }
+         native_clock = true;
+         if(tick != current_cycle)
+         {
+            current_cycle = tick;
+            ++dram_ticks;
+            memory->tick();
          }
          return true;
       }
@@ -1896,6 +1922,47 @@ static void* __m_driver_loop(void*)
                   {
                      __ipc_abort();
                   }
+               }
+            }
+#endif
+            __ipc_response();
+            break;
+         case MDPI_OP_TYPE_MEM_PERIOD_PS:
+         {
+            uint64_t period_ps = 0;
+#ifdef HAVE_RAMULATOR2
+            for(const auto& iface : __m_interfaces)
+            {
+               if(auto* memory = dynamic_cast<mem_interface_ramulator*>(iface.get()))
+               {
+                  const auto tick_ps = memory->native_period_ps();
+                  if(period_ps != 0 && period_ps != tick_ps)
+                  {
+                     error("Ramulator testbench requires a common DRAM period.\n");
+                     __ipc_abort();
+                  }
+                  period_ps = tick_ps;
+               }
+            }
+#endif
+            if(period_ps == 0)
+            {
+               error("Missing Ramulator testbench DRAM period.\n");
+               __ipc_abort();
+            }
+            __m_ipc_operation.payload.memory_time = period_ps;
+            __ipc_response();
+            break;
+         }
+         case MDPI_OP_TYPE_MEM_NATIVE_TICK:
+            memory_in_reset = false;
+#ifdef HAVE_RAMULATOR2
+            for(const auto& iface : __m_interfaces)
+            {
+               if(auto* memory = dynamic_cast<mem_interface_ramulator*>(iface.get()))
+               {
+                  if(!memory->advance_native_to(__m_ipc_operation.payload.memory_time))
+                     __ipc_abort();
                }
             }
 #endif

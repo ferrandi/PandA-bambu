@@ -34,8 +34,8 @@ module tb_memory #(parameter DEPTH = 2, FORWARD = 1, RETURN = 1);
     .BITSIZE_Sout_Rdata_ram(64),
 `else
   TestbenchMEMRamulatorIntegrated #(.index(0), .QUEUE_SIZE(DEPTH),
-    .READ_FORWARD(FORWARD), .WRITE_FORWARD(FORWARD),
-    .READ_RETURN(RETURN), .WRITE_RETURN(RETURN),
+    .READ_FORWARD_FS(FORWARD * 64'd10000000), .WRITE_FORWARD_FS(FORWARD * 64'd10000000),
+    .READ_RETURN_FS(RETURN * 64'd10000000), .WRITE_RETURN_FS(RETURN * 64'd10000000),
 `endif
     .BITSIZE_Mout_oe_ram(2), .BITSIZE_Mout_we_ram(2),
     .BITSIZE_Mout_addr_ram(128), .BITSIZE_Mout_Wdata_ram(64), .BITSIZE_Mout_data_ram_size(12),

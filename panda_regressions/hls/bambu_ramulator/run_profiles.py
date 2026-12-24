@@ -62,20 +62,20 @@ def main():
     invalid = out / 'invalid.xml'
     invalid.write_text('<ramulator_configuration schema_version="1"><clocks_hz accelerator="200000000"/></ramulator_configuration>\n')
     cases = [
-        ('board-default', ['--ramulator-profile=alveo-u55c'], False, 10, (1,1,1,1), None),
-        ('board-config-axi', ['--ramulator-profile=alveo-u250', '--ramulator-calibration=default'], True, 10, (1,1,1,1), None),
-        ('discovery-only', [f'--ramulator-import={discovery}'], False, 10, (1,1,1,1), None),
-        ('probe-only', [f'--ramulator-import={probe}'], True, 10, (2,3,4,5), None),
-        ('both', [f'--ramulator-import={discovery}', f'--ramulator-import={probe}'], False, 10, (2,3,4,5), None),
-        ('both-reversed-axi', [f'--ramulator-import={probe}', f'--ramulator-import={discovery}'], True, 10, (2,3,4,5), None),
-        ('upward-rounding-axi', [f'--ramulator-import={rounding}'], True, 10, (2,3,4,5), None),
-        ('default-five-ns', ['--ramulator-profile=alveo-u55c'], False, 5, (1,1,1,1), None),
+        ('board-default', ['--ramulator-profile=alveo-u55c'], False, 10, (10000000,) * 4, None),
+        ('board-config-axi', ['--ramulator-profile=alveo-u250', '--ramulator-calibration=default'], True, 10, (10000000,) * 4, None),
+        ('discovery-only', [f'--ramulator-import={discovery}'], False, 10, (10000000,) * 4, None),
+        ('probe-only', [f'--ramulator-import={probe}'], True, 10, (20000000, 30000000, 40000000, 50000000), None),
+        ('both', [f'--ramulator-import={discovery}', f'--ramulator-import={probe}'], False, 10, (20000000, 30000000, 40000000, 50000000), None),
+        ('both-reversed-axi', [f'--ramulator-import={probe}', f'--ramulator-import={discovery}'], True, 10, (20000000, 30000000, 40000000, 50000000), None),
+        ('upward-rounding-axi', [f'--ramulator-import={rounding}'], True, 10, (10000001, 20000001, 30500000, 40000001), None),
+        ('default-five-ns', ['--ramulator-profile=alveo-u55c'], False, 5, (5000000,) * 4, None),
         ('clock-mismatch', ['--ramulator-profile=alveo-u55c', f'--ramulator-import={invalid}'], False, 10, None, 'calibration clock differs'),
         ('override-conflict', ['--ramulator-profile=alveo-u55c'], True, 10, None, 'RAMULATOR_OVERRIDE_CHANNELS conflicts'),
     ]
 
     def run(case):
-        name, options, axi, clock, cycles, diagnostic = case
+        name, options, axi, clock, durations, diagnostic = case
         directory = out / name
         directory.mkdir()
         command = [str(bambu), str(HERE / 'kernel.cpp'), f'--generate-tb={HERE / "input.xml"}',
@@ -106,20 +106,29 @@ def main():
                     raise ValueError('co-simulation failed or real Ramulator read evidence missing')
                 model = directory / 'HLS_output/memory-model'
                 report = ET.parse(model / 'resolved-memory-model.xml').getroot()
-                delays = report.findall('resolved/delay')
+                resolved = report.find('resolved')
+                delays = resolved.findall('delay')
+                actual_durations = tuple(int(node.get('requested_fs')) for node in delays)
+                if actual_durations != durations:
+                    raise ValueError(f'expected transport durations {durations}, got {actual_durations}')
+                period_fs = int(resolved.get('transport_period_fs'))
+                match = re.search(r'DRAM_PERIOD_FS=(\d+)', text)
+                if not match or int(match[1]) != period_fs:
+                    raise ValueError('resolved transport period differs from the native DRAM period')
+                cycles = tuple((delay + period_fs - 1) // period_fs for delay in durations)
                 actual = tuple(int(node.get('cycles')) for node in delays)
                 if actual != cycles:
-                    raise ValueError(f'expected transport cycles {cycles}, got {actual}')
+                    raise ValueError(f'expected DRAM transport ticks {cycles}, got {actual}')
+                if tuple(int(node.get('represented_fs')) for node in delays) != tuple(n * period_fs for n in cycles):
+                    raise ValueError('resolved transport times disagree with DRAM ticks')
                 tb = (directory / 'HLS_output/simulation/bambu_testbench.v').read_text()
-                for field, value in zip(('READ_FORWARD','WRITE_FORWARD','READ_RETURN','WRITE_RETURN'), cycles):
-                    if not re.search(r'\.' + field + r'\s*\(\s*' + str(value) + r'\s*\)', tb):
+                for field, value in zip(('READ_FORWARD_FS', 'WRITE_FORWARD_FS', 'READ_RETURN_FS', 'WRITE_RETURN_FS'), durations):
+                    if not re.search(r'\.' + field + r"\s*\(\s*64'd" + str(value) + r'\s*\)', tb):
                         raise ValueError('generated TB is missing resolved ' + field)
                 if 'ramulator_phase' in tb:
                     raise ValueError('generated Ramulator TB still has a phase-release signal')
                 if not (model / 'ramulator2_config.yaml').is_file():
                     raise ValueError('missing explicit native YAML')
-                if clock == 5 and any(node.get('requested_fs') != '5000000' for node in delays):
-                    raise ValueError('default delay is not one current accelerator cycle')
         except (OSError, ValueError, subprocess.SubprocessError, ET.ParseError) as exception:
             error = str(exception)
         print('FAIL' if error else 'PASS', name, error or '', flush=True)
