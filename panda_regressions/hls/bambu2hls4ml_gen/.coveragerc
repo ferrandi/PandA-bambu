@@ -1,0 +1,4 @@
+[report]
+include =
+    */hls4ml/backends/bambu/*
+    */hls4ml/writer/bambu_writer.py
