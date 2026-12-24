@@ -256,6 +256,23 @@ class edge_integer_order_by_map
    }
 };
 
+/// The name of the unit for the messages: a proxy has the name of the function it stands for
+static std::string get_called_name(const hlsRef HLS, unsigned int fu_type)
+{
+   const auto [fu_name, library] = HLS->allocation_information->get_fu_name(fu_type);
+   if(library == PROXY_LIBRARY)
+   {
+      for(const std::string prefix : {WRAPPED_PROXY_PREFIX, PROXY_PREFIX})
+      {
+         if(starts_with(fu_name, prefix))
+         {
+            return fu_name.substr(prefix.size());
+         }
+      }
+   }
+   return fu_name;
+}
+
 /// In a pipelined loop, a pipelined operation is live only while it is in its initiation window. With
 /// skip_held_windows it is not live even then when it is bounded with an initiation time above 1:
 /// mux_connection_binding gives that unit an INPUT_HOLD on every input, which keeps the operands of the operation for
@@ -1167,6 +1184,10 @@ bool parametric_list_based::exec(
 
       /// Adding information about operation still live
       std::set<unsigned int> out_of_phase_units;
+      /// The functions shared through the proxies that the calls still running use (see SharedFunctionsOverlap): those
+      /// that a running call calls in turn, at cycles not known here, and those called directly with an II above 1
+      std::set<std::string> shared_in_callers;
+      std::set<std::string> shared_direct;
       auto live_vertex_it = live_vertices.begin();
       PRINT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level, "         Considering live vertices...");
       while(live_vertex_it != live_vertices.end())
@@ -1267,6 +1288,19 @@ bool parametric_list_based::exec(
                (current_cycle - live_start_cycle) % II != 0)
             {
                out_of_phase_units.insert(fu_name);
+            }
+            if(live_vertex_type & TYPE_EXTERNAL)
+            {
+               const auto live_function = live_info.GetOperation();
+               if(const auto shared = reachable_proxy_functions.find(live_function);
+                  shared != reachable_proxy_functions.end())
+               {
+                  shared_in_callers.insert(shared->second.begin(), shared->second.end());
+               }
+               if(PipelinedFunctionII(*live_vertex_it, fu_name) > 1u)
+               {
+                  shared_direct.insert(live_function);
+               }
             }
             PRINT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
                           "            Vertex " + live_info.vertex_name + " lives until " +
@@ -1380,6 +1414,15 @@ bool parametric_list_based::exec(
                                         HLS->allocation_information->get_fu_name(fu_type).first + " at cycle " +
                                         STR(current_cycle));
                   }
+               }
+
+               if(schedulable && (current_info.node_type & TYPE_EXTERNAL) &&
+                  SharedFunctionsOverlap(current_info.GetOperation(), shared_in_callers, shared_direct))
+               {
+                  schedulable = false;
+                  INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
+                                 "---" + current_info.vertex_name +
+                                     " uses a function shared with a running call at cycle " + STR(current_cycle));
                }
 
                if(LPBB_predicate)
@@ -2688,13 +2731,28 @@ void parametric_list_based::compute_exec_stage_time(const unsigned int fu_type, 
 
 unsigned int parametric_list_based::PipelinedFunctionII(OpGraph::vertex_descriptor op, unsigned int fu_type) const
 {
+   /// the proxy of a function shared by several callers has the timing of the function
+   const auto library = HLS->allocation_information->get_fu_name(fu_type).second;
    if(!HLS->allocation_information->is_operation_bounded(flow_graph, op, fu_type) ||
-      HLS->allocation_information->get_fu_name(fu_type).second != WORK_LIBRARY)
+      (library != WORK_LIBRARY && library != PROXY_LIBRARY))
    {
       return 0;
    }
    const auto II = HLS->allocation_information->get_initiation_time(fu_type, op);
    return II > 1u ? II : 0u;
+}
+
+bool parametric_list_based::SharedFunctionsOverlap(const std::string& called,
+                                                   const std::set<std::string>& shared_in_callers,
+                                                   const std::set<std::string>& shared_direct) const
+{
+   if(shared_in_callers.count(called))
+   {
+      return true;
+   }
+   const auto shared = reachable_proxy_functions.find(called);
+   return shared != reachable_proxy_functions.end() && (has_element_in_common(shared_in_callers, shared->second) ||
+                                                        has_element_in_common(shared_direct, shared->second));
 }
 
 double parametric_list_based::RegisteredInputsSlack() const
@@ -3104,7 +3162,7 @@ DesignFlowStep_Status parametric_list_based::InternalExec()
             }
             else if(wait_reason.empty())
             {
-               wait_reason = HLS->allocation_information->get_fu_name(fu_type).first;
+               wait_reason = get_called_name(HLS, fu_type);
             }
          }
          /// A function that waits is unbounded for its callers, which start it again only when it is done: a call in
@@ -3117,8 +3175,7 @@ DesignFlowStep_Status parametric_list_based::InternalExec()
                continue;
             }
             IIMultiple = std::lcm(IIMultiple, calls.II);
-            IIMultipleReason += std::string(IIMultipleReason.empty() ? "" : ", ") +
-                                HLS->allocation_information->get_fu_name(fu_type).first +
+            IIMultipleReason += std::string(IIMultipleReason.empty() ? "" : ", ") + get_called_name(HLS, fu_type) +
                                 " (pipelined with II=" + STR(calls.II) + ")";
          }
          /// During the wait for an operation of unbounded latency, the calls of a pipelined function still in the
@@ -3138,6 +3195,49 @@ DesignFlowStep_Status parametric_list_based::InternalExec()
             }
             THROW_WARNING(request + reason + ": the loop is not pipelined");
             isLPBB = false;
+         }
+         /// The calls of the next iterations overlap the ones of this iteration: a function shared through the proxies
+         /// cannot be used by two calls of the body when one of them calls it in turn (see SharedFunctionsOverlap)
+         if(isLPBB && starts_overlap)
+         {
+            std::map<std::string, std::string> users;
+            std::set<std::string> in_callers;
+            std::string overlap_reason;
+            for(auto op : operations)
+            {
+               if(!(op_graph.CGetNodeInfo(op).node_type & TYPE_EXTERNAL))
+               {
+                  continue;
+               }
+               const auto called = op_graph.CGetNodeInfo(op).GetOperation();
+               const auto shared = reachable_proxy_functions.find(called);
+               auto used = shared != reachable_proxy_functions.end() ? shared->second : std::set<std::string>();
+               in_callers.insert(used.begin(), used.end());
+               used.insert(called);
+               for(const auto& function : used)
+               {
+                  const auto [first_user, is_first] = users.emplace(function, called);
+                  if(!is_first && in_callers.count(function) && overlap_reason.empty())
+                  {
+                     overlap_reason = " not possible for " + body_name + ": the " + body_kind + " calls " +
+                                      first_user->second + " and " + called + ", which share " + function +
+                                      " through a proxy, and their calls of it could overlap";
+                  }
+               }
+            }
+            if(!overlap_reason.empty())
+            {
+               const auto request =
+                   LPMode == bloc::PipelineMode::Fixed ?
+                       "Loop pipelining with II=" + STR(userII) + " requested by the user" :
+                       std::string(FB->is_function_pipelined() ? "Function pipelining" : "Loop pipelining");
+               if(LPMode != bloc::PipelineMode::None || FB->is_function_pipelined())
+               {
+                  THROW_ERROR(request + overlap_reason);
+               }
+               THROW_WARNING(request + overlap_reason + ": the loop is not pipelined");
+               isLPBB = false;
+            }
          }
       }
 

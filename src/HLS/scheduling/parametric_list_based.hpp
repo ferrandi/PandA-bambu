@@ -225,9 +225,10 @@ class parametric_list_based : public SchedulingStep
    bool BB_update_resources_use(unsigned int& used_resources, const unsigned int fu_type) const;
 
    /**
-    * The initiation interval of op when it is a call to a function pipelined by bambu with an initiation interval
-    * above 1, 0 otherwise. The controller of such a function runs its stages in a cycle of II states and takes a new
-    * start only in the first one, so its calls must start at a multiple of II cycles from the calls still running:
+    * The initiation interval of op when it is a call, direct or through a proxy, to a function pipelined by bambu with
+    * an initiation interval above 1, 0 otherwise. The controller of such a function runs its stages in a cycle of II
+    * states and takes a new start only in the first one, so its calls must start at a multiple of II cycles from the
+    * calls still running:
     * - a loop that calls it is pipelined only with a multiple of its II (of the least common multiple, when the loop
     *   calls several of these functions), and all the calls of one function start at the same cycle modulo its II.
     *   Without a pragma, or with the bare one, the other loop IIs are skipped; an explicit II=N that is not a multiple
@@ -246,6 +247,23 @@ class parametric_list_based : public SchedulingStep
     * Tests: loop_pipeline_pipelined_callee.cpp in bambu_specific_test5.
     */
    unsigned int PipelinedFunctionII(OpGraph::vertex_descriptor op, unsigned int fu_type) const;
+
+   /**
+    * Check if a call can overlap, in a function shared through the proxies, the calls still running. The function has
+    * one unit for all its callers. When a running call, or the new one, calls it in turn, the cycles in which it does
+    * are not known here: the two calls could start it in the same cycle, or out of phase when its II is above 1. The
+    * new call must wait for the end of the running ones. Two direct calls only need different cycles in phase, and a
+    * direct call with II=1 has already given its operands when a caller starts in a later cycle.
+    * In the body of a pipelined loop, or of a pipelined function, the calls of different iterations overlap too: such a
+    * loop is not pipelined, and with a pragma, or for a function, it is an error.
+    * @param called is the function called by the new call
+    * @param shared_in_callers are the shared functions that the running calls call in turn
+    * @param shared_direct are the functions pipelined with an II above 1 that are called directly by the running calls
+    *
+    * Tests: function_pipeline_phase.cpp in bambu_specific_test5.
+    */
+   bool SharedFunctionsOverlap(const std::string& called, const std::set<std::string>& shared_in_callers,
+                               const std::set<std::string>& shared_direct) const;
 
    /**
     * Decide whether the inputs of the function are registered: they are when the minimum slack of its schedule is below
