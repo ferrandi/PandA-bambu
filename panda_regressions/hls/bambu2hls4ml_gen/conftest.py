@@ -19,10 +19,6 @@ def pytest_addoption(parser):
     parser.addoption('--outdir', default='out_bambu2hls4ml_gen', help='directory of the generated hls4ml projects')
 
 
-def pytest_configure(config):
-    config.addinivalue_line('markers', 'quick: subset run by the minimal workflow')
-
-
 @pytest.fixture(scope='session')
 def outdir(request):
     path = Path(request.config.getoption('--outdir')).resolve()
@@ -35,14 +31,18 @@ def seed():
     tf.keras.utils.set_random_seed(0)
 
 
-def log_errors(prj_dir):
-    lines = []
+def report_failure(prj_dir, error):
+    lines = error.splitlines()
+    summary, details = lines[:5], lines[5:]
     for log in ('build_stdout.log', 'build_stderr.log'):
         path = prj_dir / log
         if path.exists():
-            with open(path, errors='replace') as f:
-                lines += [line for line in f if line.lower().startswith('error')]
-    return ''.join(lines[:MAX_ERROR_LINES])
+            details += path.read_text(errors='replace').splitlines()
+    errors = [line for line in details if re.search(r'error:|error ->|%error|undefined reference', line, re.IGNORECASE)]
+
+    # collect-post-mortem.sh archives the directories that contain a failure.log
+    (prj_dir / 'failure.log').write_text('\n'.join([error] + errors) + '\n')
+    pytest.fail('\n'.join(summary + errors[:MAX_ERROR_LINES]), pytrace=False)
 
 
 def convert_and_build(model, prj_dir, project_name, io_type, strategy, reuse_factor):
@@ -64,7 +64,7 @@ def convert_and_build(model, prj_dir, project_name, io_type, strategy, reuse_fac
         output_data_tb=str(prj_dir / 'output.npy'),
     )
     hls_model.write()
-    return hls_model.build(csim=True, synth=True, cosim=True, log_to_stdout=False)
+    return hls_model.build(csim=True, synth=True, cosim=True, log_to_stdout=False, args=['--simulator=VERILATOR'])
 
 
 @pytest.fixture
@@ -78,12 +78,12 @@ def run_bambu(request, outdir):
         error = None
         try:
             result = convert_and_build(model, prj_dir, project_name, io_type, strategy, reuse_factor)
+            assert len(result['CSimResults']) == N_SAMPLES
+            np.testing.assert_array_equal(result['CosimResults'], result['CSimResults'])
         except Exception as e:
-            error = str(e).splitlines()[0]
+            error = f'{type(e).__name__}: {e}'
 
         if error:
-            pytest.fail(f'{error} ({prj_dir})\n{log_errors(prj_dir)}', pytrace=False)
-        assert 'CSimResults' in result and 'CosimResults' in result, f'missing results: {sorted(result)}'
-        np.testing.assert_array_equal(result['CosimResults'], result['CSimResults'])
+            report_failure(prj_dir, error)
 
     return run

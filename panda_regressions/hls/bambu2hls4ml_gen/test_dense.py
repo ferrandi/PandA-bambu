@@ -10,7 +10,7 @@ def dense_model():
 @pytest.mark.parametrize(
     'io_type, strategy',
     [
-        pytest.param('io_stream', 'Latency', marks=pytest.mark.quick),
+        ('io_stream', 'Latency'),
         ('io_stream', 'Resource'),
         ('io_parallel', 'Latency'),
         ('io_parallel', 'Resource'),

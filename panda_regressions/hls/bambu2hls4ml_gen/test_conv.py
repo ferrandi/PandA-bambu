@@ -12,7 +12,7 @@ def conv2d_model():
 
 
 CONV_CASES = [
-    pytest.param('io_stream', 'Latency', marks=pytest.mark.quick),
+    ('io_stream', 'Latency'),
     ('io_stream', 'Resource'),
     ('io_parallel', 'Latency'),
     ('io_parallel', 'Resource'),

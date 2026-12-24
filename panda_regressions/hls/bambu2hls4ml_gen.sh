@@ -7,7 +7,7 @@ VENV="${HLS4ML_VENV:-$PWD/hls4ml_venv}"
 PYTEST_ARGS=()
 SUMMARY=""
 
-# --junitdir and --summary as in the mantis based scripts, anything else goes to pytest (-m quick, -k conv1d, ...)
+# --junitdir and --summary as in the mantis based scripts, anything else goes to pytest (-k conv1d, ...)
 for arg in "$@"; do
    case "$arg" in
       --junitdir=*) PYTEST_ARGS+=("--junitxml=${arg#*=}/test_report.xml") ;;
@@ -22,7 +22,7 @@ fi
 "$VENV/bin/python" -m pip install -q -r "$test_dir/requirements.txt" || exit 1
 
 "$VENV/bin/python" -m pytest "$test_dir" --rootdir="$test_dir" -p no:cacheprovider -p no:warnings --outdir="$OUT_DIR" \
-   --cov=hls4ml.backends.bambu --cov=hls4ml.writer.bambu_writer --cov-report=term \
+   --cov=hls4ml --cov-config="$test_dir/.coveragerc" --cov-report=term \
    --cov-report=xml:"$OUT_DIR/coverage.xml" "${PYTEST_ARGS[@]}"
 retval=$?
 

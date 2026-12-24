@@ -248,7 +248,6 @@ jobs:
     runs-on: [self-hosted]
     env:
       script: ./panda_regressions/hls/bambu2hls4ml_gen.sh
-      args: -m quick
     steps:
       - name: Checkout repository
         uses: actions/checkout@v5
@@ -268,8 +267,9 @@ jobs:
         shell: bash
         run: |
           source ${{env.dist-dir}}/settings.sh
+          export HLS4ML_VENV="$RUNNER_TEMP/hls4ml_venv"
           mkdir -p ${{env.report-dir}}
-          ${{env.script}} --junitdir="${{env.report-dir}}" --summary="${{env.report-dir}}/perf.xml" ${{env.args}}
+          ${{env.script}} --junitdir="${{env.report-dir}}" --summary="${{env.report-dir}}/perf.xml"
       - name: Collect post-mortem data
         if: ${{ failure() }}
         shell: bash
