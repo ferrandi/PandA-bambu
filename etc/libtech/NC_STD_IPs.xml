@@ -392,28 +392,28 @@ begin
           </port_o>
           <NP_functionality LIBRARY="SELECTOR_HOLD WINDOW in1 out1" VERILOG_PROVIDED="
 reg [BITSIZE_in1-1:0] held 1INIT_ZERO_VALUE;
-reg [WINDOW-2:0] window 1INIT_ZERO_VALUE;
-assign out1 = (1RESET_VALUE) ? {BITSIZE_out1{1'b0}} : (launch ? in1 : (window[0] ? held : {BITSIZE_out1{1'b0}}));
+reg [WINDOW-2:0] holding 1INIT_ZERO_VALUE;
+assign out1 = (1RESET_VALUE) ? {BITSIZE_out1{1'b0}} : (launch ? in1 : (holding[0] ? held : {BITSIZE_out1{1'b0}}));
 always @(posedge clock 1RESET_EDGE_FORCE)
   if (1RESET_VALUE) begin
     held &lt;= {BITSIZE_in1{1'b0}};
-    window &lt;= {(WINDOW-1){1'b0}};
+    holding &lt;= {(WINDOW-1){1'b0}};
   end else if (launch) begin
     held &lt;= in1;
-    window &lt;= {(WINDOW-1){1'b1}};
+    holding &lt;= {(WINDOW-1){1'b1}};
   end else
-    window &lt;= window &gt;&gt; 1;"
+    holding &lt;= holding &gt;&gt; 1;"
             VHDL_PROVIDED="
 signal held : std_logic_vector(BITSIZE_in1-1 downto 0) 1INIT_ZERO_VALUE;
-signal window : std_logic_vector(WINDOW-2 downto 0) 1INIT_ZERO_VALUE;
+signal holding : std_logic_vector(WINDOW-2 downto 0) 1INIT_ZERO_VALUE;
 begin
-  process(reset, launch, in1, held, window)
+  process(reset, launch, in1, held, holding)
   begin
     if(1RESET_VALUE) then
       out1 &lt;= (others =&gt; '0');
     elsif(launch = '1') then
       out1 &lt;= in1;
-    elsif(window(0) = '1') then
+    elsif(holding(0) = '1') then
       out1 &lt;= held;
     else
       out1 &lt;= (others =&gt; '0');
@@ -423,13 +423,13 @@ begin
   begin
     if(1RESET_VALUE) then
       held &lt;= (others =&gt; '0');
-      window &lt;= (others =&gt; '0');
+      holding &lt;= (others =&gt; '0');
     elsif(clock'event and clock = '1') then
       if(launch = '1') then
         held &lt;= in1;
-        window &lt;= (others =&gt; '1');
+        holding &lt;= (others =&gt; '1');
       else
-        window &lt;= std_logic_vector(shift_right(unsigned(window), 1));
+        holding &lt;= std_logic_vector(shift_right(unsigned(holding), 1));
       end if;
     end if;
   end process;
