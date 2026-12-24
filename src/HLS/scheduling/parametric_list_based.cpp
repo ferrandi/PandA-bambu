@@ -3203,33 +3203,52 @@ DesignFlowStep_Status parametric_list_based::InternalExec()
          /// A function that waits is unbounded for its callers, which start it again only when it is done: a call in
          /// its body cannot overlap the one of the previous start, only another call of the same function.
          const auto starts_overlap = !FB->is_function_pipelined() || wait_reason.empty();
+         /// true when no II can be a multiple: IIMultiple would not fit its type
+         auto IIMultiple_overflow = false;
          for(const auto& [fu_type, calls] : pipelined_calls)
          {
             if((!starts_overlap && calls.number == 1) || IIMultiple % calls.II == 0)
             {
                continue;
             }
-            IIMultiple = std::lcm(IIMultiple, calls.II);
+            const auto factor = calls.II / std::gcd(IIMultiple, calls.II);
+            if(factor > std::numeric_limits<unsigned>::max() / IIMultiple)
+            {
+               IIMultiple_overflow = true;
+            }
+            else
+            {
+               IIMultiple *= factor;
+            }
             IIMultipleReason += std::string(IIMultipleReason.empty() ? "" : ", ") + get_called_name(HLS, fu_type) +
                                 " (pipelined with II=" + STR(calls.II) + ")";
          }
+         /// The body cannot be pipelined with any II: an error when it was requested, otherwise the loop is not
+         /// pipelined
+         const auto not_possible = [&](const std::string& reason) {
+            const auto message =
+                (LPMode == bloc::PipelineMode::Fixed ?
+                     "Loop pipelining with II=" + STR(userII) + " requested by the user" :
+                     std::string(FB->is_function_pipelined() ? "Function pipelining" : "Loop pipelining")) +
+                " not possible for " + body_name + ": the " + body_kind + " calls " + reason;
+            if(LPMode != bloc::PipelineMode::None || FB->is_function_pipelined())
+            {
+               THROW_ERROR(message);
+            }
+            THROW_WARNING(message + ": the loop is not pipelined");
+            isLPBB = false;
+         };
          /// During the wait for an operation of unbounded latency, the calls of a pipelined function still in the
          /// pipeline go on, while the next call starts later: it would be out of phase.
          if(IIMultiple > 1 && !wait_reason.empty())
          {
-            const auto request =
-                LPMode == bloc::PipelineMode::Fixed ?
-                    "Loop pipelining with II=" + STR(userII) + " requested by the user" :
-                    std::string(FB->is_function_pipelined() ? "Function pipelining" : "Loop pipelining");
-            const auto reason = " not possible for " + body_name + ": the " + body_kind + " calls " + IIMultipleReason +
-                                (FB->is_function_pipelined() ? " more than once" : "") + " and can wait for " +
-                                wait_reason + ", which would put the calls out of phase";
-            if(LPMode != bloc::PipelineMode::None || FB->is_function_pipelined())
-            {
-               THROW_ERROR(request + reason);
-            }
-            THROW_WARNING(request + reason + ": the loop is not pipelined");
-            isLPBB = false;
+            not_possible(IIMultipleReason + (FB->is_function_pipelined() ? " more than once" : "") +
+                         " and can wait for " + wait_reason + ", which would put the calls out of phase");
+         }
+         else if(IIMultiple_overflow)
+         {
+            not_possible(IIMultipleReason +
+                         ", and the II must be a multiple of all of them: the least common multiple is too large");
          }
          /// The calls of the next iterations overlap the ones of this iteration: a function shared through the proxies
          /// cannot be used by two calls of the body when one of them calls it in turn (see SharedFunctionsOverlap)
@@ -3258,23 +3277,13 @@ DesignFlowStep_Status parametric_list_based::InternalExec()
                   {
                      continue;
                   }
-                  overlap_reason = " not possible for " + body_name + ": the " + body_kind + " calls " +
-                                   first_user->second + " and " + called + ", which share " + function +
+                  overlap_reason = first_user->second + " and " + called + ", which share " + function +
                                    " through a proxy, and their calls of it could overlap";
                }
             }
             if(!overlap_reason.empty())
             {
-               const auto request =
-                   LPMode == bloc::PipelineMode::Fixed ?
-                       "Loop pipelining with II=" + STR(userII) + " requested by the user" :
-                       std::string(FB->is_function_pipelined() ? "Function pipelining" : "Loop pipelining");
-               if(LPMode != bloc::PipelineMode::None || FB->is_function_pipelined())
-               {
-                  THROW_ERROR(request + overlap_reason);
-               }
-               THROW_WARNING(request + overlap_reason + ": the loop is not pipelined");
-               isLPBB = false;
+               not_possible(overlap_reason);
             }
          }
       }
