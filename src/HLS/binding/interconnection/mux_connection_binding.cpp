@@ -65,6 +65,7 @@
 #include "storage_value_information.hpp"
 #include "string_manipulation.hpp"
 #include "structural_manager.hpp"
+#include "technology_manager.hpp"
 #include "technology_node.hpp"
 #include "utility.hpp"
 
@@ -902,27 +903,30 @@ void mux_connection_binding::create_connections()
       }
    }
 
-   std::vector<generic_objRef> input_hold_units;
+   /// the units and the window of their selectors (see conn_binding::bind_input_hold_group)
+   std::vector<std::pair<generic_objRef, unsigned int>> input_hold_units;
    for(const auto op : data.vertices())
    {
       const auto fu_type = HLS->Rfu->get_assign(op);
-      if(HLS->allocation_information->is_operation_bounded(data, op, fu_type) &&
-         HLS->allocation_information->get_initiation_time(fu_type, op) > 1U)
+      const auto II = HLS->allocation_information->get_initiation_time(fu_type, op);
+      if(HLS->allocation_information->is_operation_bounded(data, op, fu_type) && II > 1U)
       {
          const auto fu_unit = HLS->Rfu->get(op);
-         if(std::find(input_hold_units.begin(), input_hold_units.end(), fu_unit) == input_hold_units.end())
+         if(std::none_of(input_hold_units.begin(), input_hold_units.end(),
+                         [&](const auto& hold_unit) { return hold_unit.first == fu_unit; }))
          {
-            input_hold_units.push_back(fu_unit);
+            const auto is_proxy = HLS->allocation_information->get_fu_name(fu_type).second == PROXY_LIBRARY;
+            input_hold_units.emplace_back(fu_unit, is_proxy ? II : 0U);
          }
       }
    }
 
-   for(const auto& fu_unit : input_hold_units)
+   for(const auto& [fu_unit, selector_window] : input_hold_units)
    {
       THROW_ASSERT(GetPointer<funit_obj>(fu_unit), "Pipelined resource assignment is not a functional unit instance");
       const auto group_name = "input_hold_" + fu_unit->get_string();
       const auto group = generic_objRef(new generic_obj(generic_obj::CONNECTION_ELEMENT, group_name));
-      HLS->Rconn->bind_input_hold_group(group, fu_unit);
+      HLS->Rconn->bind_input_hold_group(group, fu_unit, selector_window);
       const auto launch = HLS->Rconn->bind_selector_port(conn_binding::IN, commandport_obj::SELECTOR, group, 0);
 
       for(const auto op : data.vertices())

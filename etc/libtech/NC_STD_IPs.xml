@@ -365,6 +365,79 @@ begin
       </circuit>
     </cell>
     <cell>
+      <name>SELECTOR_HOLD</name>
+      <circuit>
+        <module_o id="SELECTOR_HOLD">
+          <description>Hold a selector of a pipelined unit for WINDOW cycles (WINDOW &gt; 1) from the launch, then drive 0</description>
+          <copyright>Copyright (C) 2026 Politecnico di Milano</copyright>
+          <authors>Fabrizio Ferrandi &lt;fabrizio.ferrandi@polimi.it&gt;</authors>
+          <license>MIT</license>
+          <structural_type_descriptor id_type="SELECTOR_HOLD"/>
+          <parameter name="BITSIZE_in1">1</parameter>
+          <parameter name="WINDOW">2</parameter>
+          <port_o id="clock" dir="IN" is_clock="1">
+            <structural_type_descriptor type="BOOL" size="1"/>
+          </port_o>
+          <port_o id="reset" dir="IN">
+            <structural_type_descriptor type="BOOL" size="1"/>
+          </port_o>
+          <port_o id="launch" dir="IN">
+            <structural_type_descriptor type="BOOL" size="1"/>
+          </port_o>
+          <port_o id="in1" dir="IN">
+            <structural_type_descriptor type="VECTOR_BOOL" size="1" vector_size="1"/>
+          </port_o>
+          <port_o id="out1" dir="OUT">
+            <structural_type_descriptor type="VECTOR_BOOL" size="1" vector_size="1"/>
+          </port_o>
+          <NP_functionality LIBRARY="SELECTOR_HOLD WINDOW in1 out1" VERILOG_PROVIDED="
+reg [BITSIZE_in1-1:0] held 1INIT_ZERO_VALUE;
+reg [WINDOW-2:0] window 1INIT_ZERO_VALUE;
+assign out1 = (1RESET_VALUE) ? {BITSIZE_out1{1'b0}} : (launch ? in1 : (window[0] ? held : {BITSIZE_out1{1'b0}}));
+always @(posedge clock 1RESET_EDGE_FORCE)
+  if (1RESET_VALUE) begin
+    held &lt;= {BITSIZE_in1{1'b0}};
+    window &lt;= {(WINDOW-1){1'b0}};
+  end else if (launch) begin
+    held &lt;= in1;
+    window &lt;= {(WINDOW-1){1'b1}};
+  end else
+    window &lt;= window &gt;&gt; 1;"
+            VHDL_PROVIDED="
+signal held : std_logic_vector(BITSIZE_in1-1 downto 0) 1INIT_ZERO_VALUE;
+signal window : std_logic_vector(WINDOW-2 downto 0) 1INIT_ZERO_VALUE;
+begin
+  process(reset, launch, in1, held, window)
+  begin
+    if(1RESET_VALUE) then
+      out1 &lt;= (others =&gt; '0');
+    elsif(launch = '1') then
+      out1 &lt;= in1;
+    elsif(window(0) = '1') then
+      out1 &lt;= held;
+    else
+      out1 &lt;= (others =&gt; '0');
+    end if;
+  end process;
+  process(clock, reset)
+  begin
+    if(1RESET_VALUE) then
+      held &lt;= (others =&gt; '0');
+      window &lt;= (others =&gt; '0');
+    elsif(clock'event and clock = '1') then
+      if(launch = '1') then
+        held &lt;= in1;
+        window &lt;= (others =&gt; '1');
+      else
+        window &lt;= std_logic_vector(shift_right(unsigned(window), 1));
+      end if;
+    end if;
+  end process;
+"/>
+        </module_o>
+      </circuit>
+    </cell>
+    <cell>
       <name>join_signal</name>
       <attribute name="area" value_type="float64">0</attribute>
       <circuit>
