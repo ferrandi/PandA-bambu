@@ -225,6 +225,78 @@ class parametric_list_based : public SchedulingStep
    bool BB_update_resources_use(unsigned int& used_resources, const unsigned int fu_type) const;
 
    /**
+    * The initiation interval of op when it is a call, direct or through a proxy, to a function pipelined by bambu with
+    * an initiation interval above 1, 0 otherwise. The controller of such a function runs its stages in a cycle of II
+    * states and takes a new start only in the first one, so its calls must start at a multiple of II cycles from the
+    * calls still running:
+    * - a loop that calls it is pipelined only with a multiple of its II (of the least common multiple, when the loop
+    *   calls several of these functions), and all the calls of one function start at the same cycle modulo its II.
+    *   Without a pragma, or with the bare one, the other loop IIs are skipped; an explicit II=N that is not a multiple
+    *   is an error;
+    * - outside pipelined loops, a call is delayed to the next cycle in phase with the running calls of the function;
+    * - a loop that calls it and can wait for an operation of unbounded latency (a call of a function whose latency is
+    *   not fixed, a channel access) is not pipelined, and with a pragma it is an error: the calls in the pipeline would
+    *   go on during the wait, and the next call would start out of phase.
+    *   A pipelined function that waits is started again only when it is done, so it is an error only when its body has
+    *   two or more calls of the same function; with one, its II does not have to be a multiple either.
+    * - a pipelined function whose II cannot be scheduled is an error, not a function with a larger II: its callers are
+    *   scheduled with the requested one.
+    * The caller holds the operands of a call for the II cycles in which the function reads them (the INPUT_HOLD cells
+    * of mux_connection_binding), so a call may start in any cycle of a stage of the loop.
+    *
+    * Tests: loop_pipeline_pipelined_callee.cpp in bambu_specific_test5.
+    */
+   unsigned int PipelinedFunctionII(OpGraph::vertex_descriptor op, unsigned int fu_type) const;
+
+   /// True when name is a function with a body that bambu pipelines
+   bool IsPipelinedFunction(const std::string& name) const;
+
+   /// The functions shared through the proxies that caller calls in turn, directly or not. Only the functions with a
+   /// body: the units of the interfaces (channels, buses) are shared in the same way, but they are single operations
+   std::set<std::string> SharedFunctionsCalledBy(const std::string& caller) const;
+
+   /**
+    * Check if a call can overlap, in a function shared through the proxies, the calls still running. The function has
+    * one unit for all its callers. When a running call, or the new one, calls it in turn, the cycles in which it does
+    * are not known here: the two calls could start it in the same cycle, out of phase when its II is above 1, or while
+    * it is still running when it is not pipelined. The new call must wait for the end of the running ones. It does not
+    * have to wait for:
+    * - a direct call, when it is a direct call too: the use of the unit and the phase already keep them apart;
+    * - a direct call of a function with II=1, which has already read its operands;
+    * - a call of the same pipelined caller, when the caller has one unit, or II=1: its own schedule already keeps apart
+    *   the starts made by its overlapped calls.
+    * In the body of a pipelined loop, or of a pipelined function, the calls of different iterations overlap too: such a
+    * loop is not pipelined, and with a pragma, or for a function, it is an error.
+    * @param called is the function called by the new call
+    * @param op is the new call
+    * @param fu_type is its functional unit type
+    * @param shared_in_callers are the shared functions that the running calls call in turn, with the functions that
+    * call them
+    * @param shared_direct are the functions that are called directly by the running calls: those that are not pipelined
+    * and those pipelined with an II above 1
+    *
+    * Tests: function_pipeline_phase.cpp in bambu_specific_test5.
+    */
+   bool SharedFunctionsOverlap(const std::string& called, OpGraph::vertex_descriptor op, unsigned int fu_type,
+                               const std::map<std::string, std::set<std::string>>& shared_in_callers,
+                               const std::set<std::string>& shared_direct) const;
+
+   /**
+    * Decide whether the inputs of the function are registered: they are when the minimum slack of its schedule is below
+    * the returned value. Everything but the slack is known before the scheduling: only when many call sites share the
+    * function the slack matters, because their multiplexers must fit in it.
+    * - A function that is not pipelined gets one more state before its first block (HLS->registered_inputs).
+    * - A pipelined function gets one step before its first operation (HLS->input_steps). Its latency must stay a
+    *   multiple of its II, because the controller asserts done in the last of its II states and takes the next start in
+    *   the first one: the return is therefore scheduled counting this step too. The step takes one of those the return
+    *   would wait anyway, and only when there is none the latency grows, by II. All the operations start one step
+    *   later, so the resources they share and the phases of the calls of pipelined functions do not change.
+    * It also sets HLS->call_sites_number when it counts the call sites.
+    * @return the maximum double when the inputs are always registered, 0 when they never are
+    */
+   double RegisteredInputsSlack() const;
+
+   /**
     * Adds the vertex v to the priority queues
     * @param priority_queue stores ready operations ordered by priority
     * @param ready_resources is the set of resources which have at least one ready operation

@@ -169,6 +169,8 @@ class conn_binding
    {
       generic_objRef selector;
       generic_objRef fu_unit;
+      /// 0, or the number of cycles after which the selectors of the unit go back to 0 (see bind_input_hold_group)
+      unsigned int selector_window;
       std::vector<structural_objectRef> launch_ports;
    };
    std::vector<InputHoldGroup> input_hold_groups;
@@ -276,7 +278,17 @@ class conn_binding
 
    generic_objRef bind_result_forwarding(gc_vertex_descriptor op, unsigned int reg, unsigned int bitsize,
                                          const std::string& operation_name);
-   void bind_input_hold_group(const generic_objRef selector, const generic_objRef fu_unit);
+   /**
+    * Hold the inputs of a unit from the start of an operation to the start of the next one.
+    * @param selector is the launch signal, active in the states that start an operation
+    * @param fu_unit is the unit
+    * @param selector_window is the initiation time of a unit that shares a function with other callers through the
+    * proxies, 0 for the other units. The proxy drives the function while its selector is active, and its outputs are
+    * ORed with those of the other callers: its selector must be active only while the function reads the operands, in
+    * the selector_window cycles from the start.
+    */
+   void bind_input_hold_group(const generic_objRef selector, const generic_objRef fu_unit,
+                              unsigned int selector_window);
    structural_objectRef get_input_hold_input(const structural_objectRef fu_input) const;
    generic_objRef bind_stallable_fu_input(const generic_objRef fu_unit);
    bool is_stallable_fu_bound(const generic_objRef fu_unit) const;

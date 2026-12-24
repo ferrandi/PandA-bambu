@@ -33,15 +33,12 @@
 #include "allocation_information.hpp"
 #include "basic_block.hpp"
 #include "behavioral_helper.hpp"
-#include "call_graph.hpp"
-#include "call_graph_manager.hpp"
 #include "cpu_time.hpp"
 #include "custom_map.hpp"
 #include "custom_set.hpp"
 #include "dbgPrintHelper.hpp"
 #include "fu_binding.hpp"
 #include "function_behavior.hpp"
-#include "functions.hpp"
 #include "hls.hpp"
 #include "hls_constraints.hpp"
 #include "ir_basic_block.hpp"
@@ -229,7 +226,6 @@ DesignFlowStep_Status buildFSM::InternalExec()
    std::map<unsigned, std::map<unsigned, std::list<FSMInfo::state_descriptor>>> last_LP_states;
 
    const auto is_function_pipelined = FB->is_function_pipelined();
-   const auto is_stallable_pipelined = FB->is_stp();
    auto pipelined_function_latency = 0u;
 
    /// initialize the state entry and exit
@@ -254,76 +250,6 @@ DesignFlowStep_Status buildFSM::InternalExec()
    /// contains the list of operations which are executing, starting, ending and "on-fly" in every state of the FSM
    std::map<FSMInfo::state_descriptor, std::list<operation_descriptor>> global_executing_ops, global_starting_ops,
        global_ending_ops, global_onfly_ops;
-
-   const auto& CGM = HLSMgr->CGetCallGraphManager();
-   const bool is_top = CGM.GetRootFunctions().count(funId);
-   const auto needMemoryMappedRegisters =
-       is_top ? parameters->getOption<bool>(OPT_memory_mapped_top) : HLSMgr->hasToBeInterfaced(funId);
-   auto has_registered_inputs = HLS->registered_inputs && !needMemoryMappedRegisters;
-   if(is_top && parameters->getOption<std::string>(OPT_registered_inputs) == "top")
-   {
-      has_registered_inputs = true;
-   }
-   const auto fu_name = functions::GetFUName(funId, HLSMgr);
-   if(HLSMgr->Rfuns->is_a_proxied_function(functions::GetFUName(funId, HLSMgr)) && !needMemoryMappedRegisters)
-   {
-      if(parameters->getOption<std::string>(OPT_registered_inputs) != "no")
-      {
-         has_registered_inputs = true;
-      }
-   }
-   else if(parameters->getOption<std::string>(OPT_registered_inputs) == "yes" && !needMemoryMappedRegisters)
-   {
-      has_registered_inputs = true;
-   }
-   else if(HLSMgr->isOmpLambdaFunction(funId))
-   {
-      if(parameters->getOption<std::string>(OPT_registered_inputs) != "no")
-      {
-         has_registered_inputs = true;
-      }
-   }
-   if(parameters->getOption<std::string>(OPT_registered_inputs) != "no" && !has_registered_inputs &&
-      !needMemoryMappedRegisters)
-   {
-      /// the analysis has to be performed only on the reachable functions
-      /// functions to be analyzed
-      const auto sort_list = CGM.GetReachedBodyFunctions();
-      CustomUnorderedSet<operation_descriptor> vertex_subset;
-      for(auto cvertex : sort_list)
-      {
-         vertex_subset.insert(CGM.GetVertex(cvertex));
-      }
-      const auto subgraph = CGM.CGetCallSubGraph(vertex_subset);
-      const auto current_vertex = CGM.GetVertex(funId);
-      size_t n_call_sites = 0;
-      for(const auto& ie : subgraph.in_edges(current_vertex))
-      {
-         const auto& info = subgraph.CGetEdgeInfo(ie);
-         n_call_sites += info.direct_call_points.size() + info.indirect_call_points.size();
-      }
-      HLS->call_sites_number = n_call_sites;
-      INDENT_OUT_MEX(OUTPUT_LEVEL_VERBOSE, output_level, "---Number of function call sites = " + STR(n_call_sites));
-      unsigned int n_levels = 0;
-      const auto controller_delay = HLS->allocation_information->EstimateControllerDelay();
-      for(; n_call_sites > (1u << n_levels); ++n_levels)
-      {
-         ;
-      }
-      auto dfp_P =
-          parameters->isOption(OPT_disable_function_proxy) && parameters->getOption<bool>(OPT_disable_function_proxy);
-      auto key_c = std::make_pair(fu_name, WORK_LIBRARY);
-      bool has_constraint = HLSMgr->global_resource_constraints.count(key_c);
-      double mux_time_estimation =
-          (n_levels * HLS->allocation_information->mux_time_unit(32)) + (n_levels > 0 ? controller_delay : 0);
-      if(mux_time_estimation > HLS->allocation_information->getMinimumSlack() && (!is_function_pipelined || !dfp_P) &&
-         has_constraint)
-      {
-         has_registered_inputs = true;
-      }
-   }
-   /// in case the function is pipelined the inputs are register in a different way
-   HLS->registered_inputs = has_registered_inputs && !is_function_pipelined;
 
    /// build portion of the FSM associated with each BBs
    for(const auto v : fbb.vertices())
@@ -355,7 +281,7 @@ DesignFlowStep_Status buildFSM::InternalExec()
          {
             for(auto stmt : ordered_operations)
             {
-               if((has_registered_inputs && !is_function_pipelined) || (dfg.CGetNodeInfo(stmt).node_type & TYPE_PHI))
+               if(HLS->registered_inputs || (dfg.CGetNodeInfo(stmt).node_type & TYPE_PHI))
                {
                   /// add an empty state before the current basic block
                   std::list<operation_descriptor> exec_ops, start_ops, end_ops;
@@ -452,11 +378,9 @@ DesignFlowStep_Status buildFSM::InternalExec()
          ending_ops[end_step].push_back(op);
          INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level, "<--Analyzed operation " + op_info.vertex_name);
       }
-      /// in case we reserve a stage where the inputs are registered
-      if(is_function_pipelined && has_registered_inputs)
-      {
-         --min_cstep;
-      }
+      /// the steps where the inputs of a pipelined function are registered: the scheduling has already counted them, so
+      /// the steps of the function are still a multiple of II
+      min_cstep -= HLS->input_steps;
 
       CustomOrderedMap<unsigned int, FSMInfo::state_descriptor> s_cur;
       auto BBIndex = fbb.CGetNodeInfo(v).block->number;
@@ -524,7 +448,8 @@ DesignFlowStep_Status buildFSM::InternalExec()
       CustomOrderedMap<unsigned int, FSMInfo::state_descriptor> next_LP_first_state;
       INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
                      "---n_iter_LP_FSM_building=" + STR(n_iter_LP_FSM_building) + " LPII=" + STR(LPII));
-      for(unsigned LP_Index = (is_function_pipelined && !is_stallable_pipelined) ? (n_iter_LP_FSM_building - 1) : 0;
+      /// a pipelined function has no prologue states, whatever its style: the controller has one valid bit per stage
+      for(unsigned LP_Index = is_function_pipelined ? (n_iter_LP_FSM_building - 1) : 0;
           LP_Index < n_iter_LP_FSM_building; ++LP_Index)
       {
          INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level, "---LP_Index " + STR(LP_Index));
@@ -850,8 +775,8 @@ DesignFlowStep_Status buildFSM::InternalExec()
                   if(is_function_pipelined && isLP && LP_Index == n_iter_LP_FSM_building - 1 &&
                      l == min_cstep + (LPII - 1))
                   {
-                     edgeInfoObj = FSMInfo::buildUnboundedCondition(doneVariableLatencyOpEdgeCondition, ops,
-                                                                    current_LP_first_state, stEdgeFeedback);
+                     edgeInfoObj = FSMInfo::buildUnboundedCondition(doneVariableLatencyOpEdgeCondition, ops, s_curState,
+                                                                    stEdgeFeedback);
                      fsm_info->createEdge(waiting_state, current_LP_first_state, edgeInfoObj);
                   }
                }
@@ -883,7 +808,8 @@ DesignFlowStep_Status buildFSM::InternalExec()
                if(call_states.count(s_curState))
                {
                   const auto ops = ordered_unique_ops(call_operations.at(s_curState), dfg);
-                  ed = FSMInfo::buildUnboundedCondition(doneVariableLatencyOpEdgeCondition, ops, current_LP_first_state,
+                  /// the condition belongs to the state that waits, not to the first state that it goes back to
+                  ed = FSMInfo::buildUnboundedCondition(doneVariableLatencyOpEdgeCondition, ops, s_curState,
                                                         stEdgeFeedback);
                }
                fsm_info->createEdge(s_curState, current_LP_first_state, ed);
@@ -1110,7 +1036,7 @@ DesignFlowStep_Status buildFSM::InternalExec()
    INDENT_OUT_MEX(OUTPUT_LEVEL_VERBOSE, output_level,
                   "---Number of basic blocks: " + STR(FB->GetBBGraph(FunctionBehavior::BB).num_vertices() - 2));
    print_statistics();
-   if(has_registered_inputs)
+   if(HLS->registered_inputs || HLS->input_steps)
    {
       INDENT_OUT_MEX(OUTPUT_LEVEL_MINIMUM, output_level, "---Parameters are registered");
    }

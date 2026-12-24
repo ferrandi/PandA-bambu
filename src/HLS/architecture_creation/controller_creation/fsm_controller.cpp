@@ -733,7 +733,7 @@ void fsm_controller::add_FSM_stages(structural_managerRef SM)
    const auto get_fsm_state = [&](FSMInfo::state_descriptor state) -> const FSMInfo::stateData& {
       return fsm_info->getState(state);
    };
-   if(is_function_pipelined && !FB->is_stp())
+   if(is_function_pipelined)
    {
       const auto data = FB->GetOpGraph(FunctionBehavior::CFG);
       std::list<FSMInfo::state_descriptor> working_list;
@@ -743,7 +743,8 @@ void fsm_controller::add_FSM_stages(structural_managerRef SM)
       const auto IRM = HLSMgr->get_ir_manager();
       const auto entry_state = fsm_info->entryNode;
       const auto exit_state = fsm_info->exitNode;
-      bool first_ds_state = false;
+      /// true when the function waits for operations of unbounded latency
+      bool has_wait_state = false;
       bool done_port_is_registered = HLS->registered_done_port;
 
       for(const auto& v : working_list)
@@ -755,9 +756,9 @@ void fsm_controller::add_FSM_stages(structural_managerRef SM)
          const auto& state_data = get_fsm_state(v);
          if(state_data.isDummy)
          {
-            if(!first_ds_state)
+            if(!has_wait_state)
             {
-               first_ds_state = true;
+               has_wait_state = true;
             }
             else
             {
@@ -849,6 +850,32 @@ void fsm_controller::add_FSM_stages(structural_managerRef SM)
                   const auto op_port = 1 + out_ports[selector_obj];
                   auto op_stage = 1 + HLS->fsm_info->GetStepOp(data, v, op);
                   stage_table += state_data.name + ":" + std::to_string(op_port) + ":" + std::to_string(op_stage) + ";";
+               }
+            }
+         }
+         if(has_wait_state)
+         {
+            /// a value captured while the pipeline waits is consumed later: launch and consume only for the calls that
+            /// are in the pipeline, otherwise a stage that holds no call leaves a value in the capture queue, or takes
+            /// one from it, and the next results come out of order
+            for(const auto& op : state_data.startingOperations)
+            {
+               if(const auto adapter = HLS->Rconn->get_timed_capture(op))
+               {
+                  const auto launch =
+                      HLS->Rconn->bind_selector_port(conn_binding::IN, commandport_obj::SELECTOR, adapter, 0);
+                  stage_table += state_data.name + ":" + std::to_string(1 + out_ports.at(launch)) + ":" +
+                                 std::to_string(1 + HLS->fsm_info->GetStepOp(data, v, op)) + ";";
+               }
+            }
+            for(const auto& op : state_data.endingOperations)
+            {
+               if(const auto adapter = HLS->Rconn->get_timed_capture(op))
+               {
+                  const auto consume =
+                      HLS->Rconn->bind_selector_port(conn_binding::IN, commandport_obj::SELECTOR, adapter, 1);
+                  stage_table += state_data.name + ":" + std::to_string(1 + out_ports.at(consume)) + ":" +
+                                 std::to_string(HLS->fsm_info->GetStepWrite(data, op)) + ";";
                }
             }
          }

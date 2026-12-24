@@ -170,7 +170,7 @@ The remaining task is the creation of the structural representation of the datap
   - \c HLS_D and \c HLS_C, referencing \c HLS_device and \c HLS_constraints, respectively, so device pins and constraints remain tied to the flow state.
   - \c allocation_information (\c AllocationInformationRef), \c Rsch (\c Schedule), \c Rfu (\c fu_binding), \c Rreg / \c RregGroup (\c reg_binding), \c Rconn (\c conn_binding), and \c chaining_information (\c ChainingInformation), which materialize the progressively populated scheduling, binding, and chaining results.
   - \c Rliv (\c liveVariablesRef), \c storage_value_information (\c StorageValueInformation), and \c call_sites_number, which track live-variable sets, storage metadata, and the number of call sites considered for the current function.
-  - \c registered_inputs and \c registered_done_port, which flag whether the synthesized top module exposes registered handshake inputs or a registered done signal.
+  - \c registered_inputs and \c registered_done_port, which flag whether the synthesized top module exposes registered handshake inputs or a registered done signal, and \c input_steps, the steps that a pipelined function reserves to register its inputs.
   - \c datapath, \c controller, and \c top, each a \c structural_manager describing the synthesized structural RTL for datapath, controller, and top-level composition.
   - \c Param (\c ParameterConstRef), \c debug_level, \c output_level, and \c HLS_execution_time, which control verbosity and record how long the HLS flow took to complete.
 
