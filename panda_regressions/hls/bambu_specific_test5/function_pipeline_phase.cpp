@@ -11,6 +11,7 @@
  * - FP_PHASE_SHARED: a second caller, so that with the proxies fp_chain is not a unit of its callers;
  * - FP_PHASE_OVERLAP: the top function calls caller, other and fp_chain. The proxies give them the same unit, and the
  *   starts of fp_chain in caller and other are not known to the top function, so these calls must not overlap;
+ * - FP_PHASE_SAME_CALLER: the same with two calls of caller, which can be two units: their starts must not overlap;
  * - FP_PHASE_OVERLAP_LOOP: the same calls in a pipelined loop, whose iterations overlap: an error.
  * FP_PHASE_II is the II of fp_chain, 3 by default.
  * Testbench: tb_function_pipeline_phase.cpp, the result is checked against the C execution by the co-simulation. */
@@ -84,7 +85,11 @@ extern "C" unsigned fp_top(unsigned a, unsigned b)
    {
       x = x * (b + i) + i;
    }
+#if defined(FP_PHASE_SAME_CALLER)
+   return other(caller(a, b) ^ caller(x, a) ^ caller(b, x + 1), a);
+#else
    return caller(a, b) ^ other(x, a) ^ fp_chain(b, a + 1);
+#endif
 #elif defined(FP_PHASE_OVERLAP_LOOP)
    unsigned acc = 0;
    for(unsigned j = 0; j < 8; ++j)

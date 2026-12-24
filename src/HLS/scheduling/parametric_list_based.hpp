@@ -248,21 +248,35 @@ class parametric_list_based : public SchedulingStep
     */
    unsigned int PipelinedFunctionII(OpGraph::vertex_descriptor op, unsigned int fu_type) const;
 
+   /// True when name is a function with a body that bambu pipelines
+   bool IsPipelinedFunction(const std::string& name) const;
+
+   /// The functions shared through the proxies that caller calls in turn, directly or not. Only the functions with a
+   /// body: the units of the interfaces (channels, buses) are shared in the same way, but they are single operations
+   std::set<std::string> SharedFunctionsCalledBy(const std::string& caller) const;
+
    /**
     * Check if a call can overlap, in a function shared through the proxies, the calls still running. The function has
     * one unit for all its callers. When a running call, or the new one, calls it in turn, the cycles in which it does
     * are not known here: the two calls could start it in the same cycle, or out of phase when its II is above 1. The
-    * new call must wait for the end of the running ones. Two direct calls only need different cycles in phase, and a
-    * direct call with II=1 has already given its operands when a caller starts in a later cycle.
+    * new call must wait for the end of the running ones. It does not have to wait for:
+    * - a direct call, when it is a direct call too: they only need different cycles in phase;
+    * - a direct call of a function with II=1, which has already read its operands;
+    * - a call of the same pipelined caller, when the caller has one unit, or II=1: its own schedule already keeps apart
+    *   the starts made by its overlapped calls.
     * In the body of a pipelined loop, or of a pipelined function, the calls of different iterations overlap too: such a
     * loop is not pipelined, and with a pragma, or for a function, it is an error.
     * @param called is the function called by the new call
-    * @param shared_in_callers are the shared functions that the running calls call in turn
+    * @param op is the new call
+    * @param fu_type is its functional unit type
+    * @param shared_in_callers are the shared functions that the running calls call in turn, with the functions that
+    * call them
     * @param shared_direct are the functions pipelined with an II above 1 that are called directly by the running calls
     *
     * Tests: function_pipeline_phase.cpp in bambu_specific_test5.
     */
-   bool SharedFunctionsOverlap(const std::string& called, const std::set<std::string>& shared_in_callers,
+   bool SharedFunctionsOverlap(const std::string& called, OpGraph::vertex_descriptor op, unsigned int fu_type,
+                               const std::map<std::string, std::set<std::string>>& shared_in_callers,
                                const std::set<std::string>& shared_direct) const;
 
    /**

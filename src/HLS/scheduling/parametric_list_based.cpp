@@ -1186,7 +1186,7 @@ bool parametric_list_based::exec(
       std::set<unsigned int> out_of_phase_units;
       /// The functions shared through the proxies that the calls still running use (see SharedFunctionsOverlap): those
       /// that a running call calls in turn, at cycles not known here, and those called directly with an II above 1
-      std::set<std::string> shared_in_callers;
+      std::map<std::string, std::set<std::string>> shared_in_callers;
       std::set<std::string> shared_direct;
       auto live_vertex_it = live_vertices.begin();
       PRINT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level, "         Considering live vertices...");
@@ -1292,10 +1292,9 @@ bool parametric_list_based::exec(
             if(live_vertex_type & TYPE_EXTERNAL)
             {
                const auto live_function = live_info.GetOperation();
-               if(const auto shared = reachable_proxy_functions.find(live_function);
-                  shared != reachable_proxy_functions.end())
+               for(const auto& shared : SharedFunctionsCalledBy(live_function))
                {
-                  shared_in_callers.insert(shared->second.begin(), shared->second.end());
+                  shared_in_callers[shared].insert(live_function);
                }
                if(PipelinedFunctionII(*live_vertex_it, fu_name) > 1u)
                {
@@ -1417,7 +1416,8 @@ bool parametric_list_based::exec(
                }
 
                if(schedulable && (current_info.node_type & TYPE_EXTERNAL) &&
-                  SharedFunctionsOverlap(current_info.GetOperation(), shared_in_callers, shared_direct))
+                  SharedFunctionsOverlap(current_info.GetOperation(), current_vertex, fu_type, shared_in_callers,
+                                         shared_direct))
                {
                   schedulable = false;
                   INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
@@ -2742,17 +2742,52 @@ unsigned int parametric_list_based::PipelinedFunctionII(OpGraph::vertex_descript
    return II > 1u ? II : 0u;
 }
 
-bool parametric_list_based::SharedFunctionsOverlap(const std::string& called,
-                                                   const std::set<std::string>& shared_in_callers,
-                                                   const std::set<std::string>& shared_direct) const
+bool parametric_list_based::IsPipelinedFunction(const std::string& name) const
+{
+   const auto function = HLSMgr->get_ir_manager()->GetFunction(name);
+   return function && HLSMgr->CGetCallGraphManager().GetReachedBodyFunctions().count(function->index) &&
+          HLSMgr->CGetFunctionBehavior(function->index)->is_function_pipelined();
+}
+
+std::set<std::string> parametric_list_based::SharedFunctionsCalledBy(const std::string& caller) const
+{
+   std::set<std::string> functions;
+   const auto shared = reachable_proxy_functions.find(caller);
+   if(shared != reachable_proxy_functions.end())
+   {
+      const auto& body_functions = HLSMgr->CGetCallGraphManager().GetReachedBodyFunctions();
+      for(const auto& name : shared->second)
+      {
+         const auto function = HLSMgr->get_ir_manager()->GetFunction(name);
+         if(function && body_functions.count(function->index))
+         {
+            functions.insert(name);
+         }
+      }
+   }
+   return functions;
+}
+
+bool parametric_list_based::SharedFunctionsOverlap(
+    const std::string& called, OpGraph::vertex_descriptor op, unsigned int fu_type,
+    const std::map<std::string, std::set<std::string>>& shared_in_callers,
+    const std::set<std::string>& shared_direct) const
 {
    if(shared_in_callers.count(called))
    {
       return true;
    }
-   const auto shared = reachable_proxy_functions.find(called);
-   return shared != reachable_proxy_functions.end() && (has_element_in_common(shared_in_callers, shared->second) ||
-                                                        has_element_in_common(shared_direct, shared->second));
+   const auto& allocation_information = HLS->allocation_information;
+   const auto same_caller_allowed =
+       IsPipelinedFunction(called) && (allocation_information->get_number_fu(fu_type) == 1 ||
+                                       allocation_information->get_initiation_time(fu_type, op) == 1);
+   const auto shared_functions = SharedFunctionsCalledBy(called);
+   return std::any_of(shared_functions.begin(), shared_functions.end(), [&](const auto& shared) {
+      const auto callers = shared_in_callers.find(shared);
+      return shared_direct.count(shared) ||
+             (callers != shared_in_callers.end() &&
+              (callers->second != std::set<std::string>{called} || !same_caller_allowed));
+   });
 }
 
 double parametric_list_based::RegisteredInputsSlack() const
@@ -3210,19 +3245,22 @@ DesignFlowStep_Status parametric_list_based::InternalExec()
                   continue;
                }
                const auto called = op_graph.CGetNodeInfo(op).GetOperation();
-               const auto shared = reachable_proxy_functions.find(called);
-               auto used = shared != reachable_proxy_functions.end() ? shared->second : std::set<std::string>();
+               auto used = SharedFunctionsCalledBy(called);
                in_callers.insert(used.begin(), used.end());
                used.insert(called);
+               const auto one_unit =
+                   HLS->allocation_information->get_number_fu(HLS->allocation_information->GetFuType(op)) == 1;
                for(const auto& function : used)
                {
                   const auto [first_user, is_first] = users.emplace(function, called);
-                  if(!is_first && in_callers.count(function) && overlap_reason.empty())
+                  if(is_first || !in_callers.count(function) || !overlap_reason.empty() ||
+                     (first_user->second == called && one_unit && IsPipelinedFunction(called)))
                   {
-                     overlap_reason = " not possible for " + body_name + ": the " + body_kind + " calls " +
-                                      first_user->second + " and " + called + ", which share " + function +
-                                      " through a proxy, and their calls of it could overlap";
+                     continue;
                   }
+                  overlap_reason = " not possible for " + body_name + ": the " + body_kind + " calls " +
+                                   first_user->second + " and " + called + ", which share " + function +
+                                   " through a proxy, and their calls of it could overlap";
                }
             }
             if(!overlap_reason.empty())
