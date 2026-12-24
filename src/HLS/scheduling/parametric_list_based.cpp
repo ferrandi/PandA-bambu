@@ -261,9 +261,11 @@ class edge_integer_order_by_map
 /// mux_connection_binding gives that unit an INPUT_HOLD on every input, which keeps the operands of the operation for
 /// the whole window, so the stage may end during the window. The start of an unbounded operation still waits for the
 /// end of the window.
+/// The window is counted in control steps: a starting time divided by the clock period can fall just below the step
+/// (12 * 5.6 / 5.6 < 12).
 static bool
 check_if_is_live_in_next_cycle(const std::set<OpGraph::vertex_descriptor, cs_ordering_functor>& live_vertices,
-                               const unsigned int current_cycle, const vertex2float<>& starting_time,
+                               const unsigned int current_cycle, const Schedule& schedule,
                                const OpVertexMap<double>& ending_time, double clock_cycle, bool LPBB_predicate,
                                const OpGraph& flow_graph, hlsRef HLS, bool skip_held_windows)
 {
@@ -278,9 +280,7 @@ check_if_is_live_in_next_cycle(const std::set<OpGraph::vertex_descriptor, cs_ord
          const auto inputs_held =
              skip_held_windows && II > 1u &&
              HLS->allocation_information->is_operation_bounded(flow_graph, *live_vertex_it, fu_type);
-         if(II == 0u || (!inputs_held &&
-                         (current_cycle + 1) <
-                             (II + static_cast<unsigned int>(floor(starting_time.at(*live_vertex_it) / clock_cycle)))))
+         if(II == 0u || (!inputs_held && (current_cycle + 1) < (II + schedule.get_cstep(*live_vertex_it).second)))
          {
             considerVertex = true;
          }
@@ -1218,8 +1218,9 @@ bool parametric_list_based::exec(
                return false;
             }
 
-            if(II == 0u ||
-               current_cycle < (II + static_cast<unsigned int>(floor(starting_time[*live_vertex_it] / clock_cycle))))
+            /// the control step, not the starting time divided by the clock period, which can fall just below it
+            const auto live_start_cycle = schedule.get_cstep(*live_vertex_it).second;
+            if(II == 0u || current_cycle < II + live_start_cycle)
             {
                bool schedulable;
                if(!used_resources.hasResource(res_binding->get_assign(*live_vertex_it)))
@@ -1262,8 +1263,6 @@ bool parametric_list_based::exec(
             /// multiple of II after it. Its latency is a multiple of II, also with the step that registers its
             /// inputs, so it is idle, back in its first state, once the call has ended. Only the start is forbidden:
             /// the unit is not busy (see PipelinedFunctionII).
-            const auto live_start_cycle =
-                static_cast<unsigned int>(floor(starting_time[*live_vertex_it] / clock_cycle));
             if(PipelinedFunctionII(*live_vertex_it, fu_name) > 1u && current_cycle >= II + live_start_cycle &&
                (current_cycle - live_start_cycle) % II != 0)
             {
@@ -1473,15 +1472,13 @@ bool parametric_list_based::exec(
                bool is_current_vertex_bounded =
                    HLS->allocation_information->is_operation_bounded(flow_graph, current_vertex, fu_type);
 
-               bool is_live = check_if_is_live_in_next_cycle(live_vertices, current_cycle, starting_time, ending_time,
+               bool is_live = check_if_is_live_in_next_cycle(live_vertices, current_cycle, schedule, ending_time,
                                                              clock_cycle, LPBB_predicate, flow_graph, HLS, false);
                /// the loop branch may close a stage while a unit with held inputs is in its initiation window
-               bool is_live_branch =
-                   check_if_is_live_in_next_cycle(live_vertices, current_cycle, starting_time, ending_time, clock_cycle,
-                                                  LPBB_predicate, flow_graph, HLS, true);
-               bool is_live_chaining =
-                   check_if_is_live_in_next_cycle(live_vertices, current_cycle, starting_time, ending_time, clock_cycle,
-                                                  false, flow_graph, HLS, false);
+               bool is_live_branch = check_if_is_live_in_next_cycle(live_vertices, current_cycle, schedule, ending_time,
+                                                                    clock_cycle, LPBB_predicate, flow_graph, HLS, true);
+               bool is_live_chaining = check_if_is_live_in_next_cycle(
+                   live_vertices, current_cycle, schedule, ending_time, clock_cycle, false, flow_graph, HLS, false);
                /// put these type of operations as last operation scheduled for the basic block
                if((curr_vertex_type & (TYPE_RET | TYPE_GOTO)) &&
                   (unbounded_chaining || unbounded_RW_chaining || is_live_chaining))
