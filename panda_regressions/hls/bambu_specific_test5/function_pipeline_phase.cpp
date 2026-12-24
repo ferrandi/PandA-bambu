@@ -13,7 +13,9 @@
  *   starts of fp_chain in caller and other are not known to the top function, so these calls must not overlap;
  * - FP_PHASE_SAME_CALLER: the same with two calls of caller, which can be two units: their starts must not overlap;
  * - FP_PHASE_OVERLAP_LOOP: the same calls in a pipelined loop, whose iterations overlap: an error.
- * FP_PHASE_II is the II of fp_chain, 3 by default.
+ * - FP_PHASE_DIRECT: the top function calls fp_chain, and then caller while fp_chain is still running;
+ * - FP_PHASE_VARIABLE: the number of cycles of fp_chain depends on its arguments.
+ * FP_PHASE_II is the II of fp_chain, 3 by default; with 0 it is not pipelined.
  * Testbench: tb_function_pipeline_phase.cpp, the result is checked against the C execution by the co-simulation. */
 
 #ifndef FP_PHASE_II
@@ -23,8 +25,22 @@
 /* Not inlined, so that it stays a pipelined function */
 extern "C" __attribute__((noinline)) unsigned fp_chain(unsigned a, unsigned b)
 {
+#if FP_PHASE_II > 0
 #pragma HLS pipeline II=FP_PHASE_II
+#endif
+#if defined(FP_PHASE_VARIABLE)
+   unsigned acc = 0;
+   for(unsigned i = 0; i <= (a & 3); ++i)
+   {
+      acc += (i + b) * a;
+   }
+   return acc;
+#elif defined(FP_PHASE_DIRECT)
+   /* short enough to have a bounded latency also when it is not pipelined */
+   return (a * b + 1) * (b + 2);
+#else
    return (((a * b + 1) * (b + 2) + 2) * (b + 3) + 3) * (b + 4);
+#endif
 }
 
 extern "C" __attribute__((noinline)) unsigned caller(unsigned a, unsigned b)
@@ -50,6 +66,8 @@ extern "C" __attribute__((noinline)) unsigned caller(unsigned a, unsigned b)
    }
 #if defined(FP_PHASE_OVERLAP) || defined(FP_PHASE_OVERLAP_LOOP)
    return fp_chain(x, b);
+#elif defined(FP_PHASE_DIRECT)
+   return fp_chain(x, b) + 1;
 #elif defined(FP_PHASE_WINDOW)
    return fp_chain(x, b) + fp_chain(y, a);
 #else
@@ -98,6 +116,9 @@ extern "C" unsigned fp_top(unsigned a, unsigned b)
       acc += caller(a + j, b) ^ other(b, j);
    }
    return acc;
+#elif defined(FP_PHASE_DIRECT)
+   const unsigned x = fp_chain(a, b);
+   return x * a * b * a + caller(a * b, b);
 #else
    return caller(a, b);
 #endif

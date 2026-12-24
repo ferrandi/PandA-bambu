@@ -1185,7 +1185,7 @@ bool parametric_list_based::exec(
       /// Adding information about operation still live
       std::set<unsigned int> out_of_phase_units;
       /// The functions shared through the proxies that the calls still running use (see SharedFunctionsOverlap): those
-      /// that a running call calls in turn, at cycles not known here, and those called directly with an II above 1
+      /// that a running call calls in turn, at cycles not known here, and those called directly, unless their II is 1
       std::map<std::string, std::set<std::string>> shared_in_callers;
       std::set<std::string> shared_direct;
       auto live_vertex_it = live_vertices.begin();
@@ -1296,7 +1296,8 @@ bool parametric_list_based::exec(
                {
                   shared_in_callers[shared].insert(live_function);
                }
-               if(PipelinedFunctionII(*live_vertex_it, fu_name) > 1u)
+               /// II is 0 for a function that is not pipelined, which uses its unit until the call ends
+               if(II == 0u || PipelinedFunctionII(*live_vertex_it, fu_name) > 1u)
                {
                   shared_direct.insert(live_function);
                }

@@ -258,9 +258,10 @@ class parametric_list_based : public SchedulingStep
    /**
     * Check if a call can overlap, in a function shared through the proxies, the calls still running. The function has
     * one unit for all its callers. When a running call, or the new one, calls it in turn, the cycles in which it does
-    * are not known here: the two calls could start it in the same cycle, or out of phase when its II is above 1. The
-    * new call must wait for the end of the running ones. It does not have to wait for:
-    * - a direct call, when it is a direct call too: they only need different cycles in phase;
+    * are not known here: the two calls could start it in the same cycle, out of phase when its II is above 1, or while
+    * it is still running when it is not pipelined. The new call must wait for the end of the running ones. It does not
+    * have to wait for:
+    * - a direct call, when it is a direct call too: the use of the unit and the phase already keep them apart;
     * - a direct call of a function with II=1, which has already read its operands;
     * - a call of the same pipelined caller, when the caller has one unit, or II=1: its own schedule already keeps apart
     *   the starts made by its overlapped calls.
@@ -271,7 +272,8 @@ class parametric_list_based : public SchedulingStep
     * @param fu_type is its functional unit type
     * @param shared_in_callers are the shared functions that the running calls call in turn, with the functions that
     * call them
-    * @param shared_direct are the functions pipelined with an II above 1 that are called directly by the running calls
+    * @param shared_direct are the functions that are called directly by the running calls: those that are not pipelined
+    * and those pipelined with an II above 1
     *
     * Tests: function_pipeline_phase.cpp in bambu_specific_test5.
     */
