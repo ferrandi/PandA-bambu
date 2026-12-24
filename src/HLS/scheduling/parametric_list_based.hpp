@@ -233,10 +233,10 @@ class parametric_list_based : public SchedulingStep
     * - in a pipelined loop, all the calls of one function start at the same cycle modulo its II. A loop whose II is a
     *   multiple of the II of the function calls it as it is;
     * - a loop whose II is not a multiple stalls the function in the cycles in excess (see StalledCycles). The loop
-    *   cannot do it when it has more than one call of the function per iteration, or when StallUnsupportedReason gives
-    *   a reason: then only the multiples of the II of the function are possible (of the least common multiple, with
-    *   several of these functions). Without a pragma, or with the bare one, the other loop IIs are skipped; an explicit
-    *   II=N that is not a multiple is an error;
+    *   cannot do it when it has more than one call of the function per iteration, when the function is shared through a
+    *   proxy, or when StallUnsupportedReason gives a reason: then only the multiples of the II of the function are
+    *   possible (of the least common multiple, with several of these functions). Without a pragma, or with the bare
+    *   one, the other loop IIs are skipped; an explicit II=N that is not a multiple is an error;
     * - a loop that waits for an operation of unbounded latency (a call of a function whose latency is not fixed, a
     *   channel access) while a call is running stalls the function during the wait: otherwise the calls in the pipeline
     *   would go on, and the next call would start out of phase. When the loop cannot stall the function, the loop II

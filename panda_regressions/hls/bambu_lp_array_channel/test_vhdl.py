@@ -9,6 +9,8 @@
 - vhdl_input_hold: calls of a function pipelined with II>1, whose arguments go through INPUT_HOLD cells. VHDL does not
   allow a type conversion on the net that an output drives, so the net after an INPUT_HOLD must have the type of the
   cell output, a std_logic_vector, also when the unit input is signed or unsigned.
+- vhdl_proxy_*: a function pipelined with II>1 that several callers share through proxies: a SELECTOR_HOLD cell keeps
+  the selector of the proxy while the function reads its operands.
 - vhdl_openmp_*: OpenMP designs, whose memory and synchronization components have inputs that nothing drives. VHDL does
   not allow to leave an input open.
 """
@@ -57,6 +59,18 @@ def check_stall_input(rtl):
         raise RuntimeError("the controller of fp_kernel has no stall input in the generated VHDL")
 
 
+def check_selector_holds(rtl):
+    """Without a SELECTOR_HOLD the calls do not go through a proxy, and the simulation would prove nothing."""
+    if not re.search(r"^\s*input_hold_\w+\s*:\s*(?:entity\s+\w+\.)?SELECTOR_HOLD\b", rtl, re.MULTILINE | re.IGNORECASE):
+        raise RuntimeError("no SELECTOR_HOLD in the generated VHDL")
+
+
+def proxy_case(*defines):
+    return (["--top-fname=fp_top", str(TEST5 / "function_pipeline_phase.cpp"), "-DFP_PHASE_SHARED", *defines,
+             "--enable-function-proxy", "--registered-inputs=no", "--clock-period=5",
+             f"--generate-tb={TEST5 / 'tb_function_pipeline_phase.cpp'}"], [check_selector_holds])
+
+
 def stall_case(define):
     return (["--top-fname=lp_sum", str(TEST5 / "loop_pipeline_pipelined_callee.cpp"), define, "--clock-period=5",
              f"--generate-tb={TEST5 / 'tb_loop_pipeline_callee.cpp'}"], [check_stall_input])
@@ -84,6 +98,8 @@ CASES = {
     "vhdl_stall_wait": stall_case("-DLP_CALLEE_WAIT_II4"),
     "vhdl_input_hold": (["--top-fname=hold_top", str(HERE / "vhdl_input_hold.cpp"), "--clock-period=5",
                          f"--generate-tb={HERE / 'tb_vhdl_input_hold.cpp'}"], [check_input_holds]),
+    "vhdl_proxy_loop": proxy_case("-DFP_PHASE_LOOP=3"),
+    "vhdl_proxy_straight_line": proxy_case("-DFP_PHASE_STRAIGHT", "-DFP_PHASE_DEPTH=2"),
     "vhdl_openmp_fork": openmp_case("fork", "M_tag", "kmp_bambu_barrier_reached_we"),
     "vhdl_openmp_critical": openmp_case("critical", "M_tag", "kmp_lock_acquired_tag"),
 }
