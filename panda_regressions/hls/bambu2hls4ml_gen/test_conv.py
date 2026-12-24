@@ -4,7 +4,7 @@ from tensorflow.keras.models import Sequential
 
 
 def conv1d_model():
-    return Sequential([Input(shape=(16, 2)), Conv1D(4, 3), Activation('relu')])
+    return Sequential([Input(shape=(8, 2)), Conv1D(4, 3), Activation('relu')])
 
 
 def conv2d_model():
@@ -12,7 +12,7 @@ def conv2d_model():
 
 
 CONV_CASES = [
-    pytest.param('io_stream', 'Latency', marks=pytest.mark.quick),
+    ('io_stream', 'Latency'),
     ('io_stream', 'Resource'),
     ('io_parallel', 'Latency'),
     ('io_parallel', 'Resource'),
