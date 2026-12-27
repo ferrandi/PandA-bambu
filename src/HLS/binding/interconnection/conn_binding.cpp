@@ -55,6 +55,7 @@
 #include "mux_obj.hpp"
 #include "string_manipulation.hpp"
 #include "structural_manager.hpp"
+#include "structural_objects.hpp"
 #include "technology_manager.hpp"
 #include "technology_node.hpp"
 
@@ -264,11 +265,12 @@ generic_objRef conn_binding::bind_result_forwarding(gc_vertex_descriptor op, uns
    return adapter;
 }
 
-void conn_binding::bind_input_hold_group(const generic_objRef selector, const generic_objRef fu_unit)
+void conn_binding::bind_input_hold_group(const generic_objRef selector, const generic_objRef fu_unit,
+                                         unsigned int selector_window)
 {
    THROW_ASSERT(selector, "Input hold group requires a launch selector");
    THROW_ASSERT(fu_unit, "Input hold group requires a functional unit");
-   input_hold_groups.push_back({selector, fu_unit, {}});
+   input_hold_groups.push_back({selector, fu_unit, selector_window, {}});
 }
 
 generic_objRef conn_binding::bind_stallable_fu_input(const generic_objRef fu_unit)
@@ -510,9 +512,12 @@ void conn_binding::add_input_holds(const hlsRef HLS, const structural_managerRef
       {
          auto fu_input = fu_module->get_in_port(i);
          const auto port_id = fu_input->get_id();
+         /// the PROXY_PREFIX ports connect the unit to a function shared through the proxies: they are not operands,
+         /// and the caller at their other end already holds what it sends
          if(port_id == CLOCK_PORT_NAME || port_id == RESET_PORT_NAME || port_id == START_PORT_NAME ||
-            port_id == STALL_PORT_NAME || GetPointer<port_o>(fu_input)->get_is_memory() ||
-            GetPointer<port_o>(fu_input)->get_is_global() || GetPointer<port_o>(fu_input)->get_is_extern())
+            port_id == STALL_PORT_NAME || starts_with(port_id, PROXY_PREFIX) ||
+            GetPointer<port_o>(fu_input)->get_is_memory() || GetPointer<port_o>(fu_input)->get_is_global() ||
+            GetPointer<port_o>(fu_input)->get_is_extern())
          {
             continue;
          }
@@ -525,8 +530,14 @@ void conn_binding::add_input_holds(const hlsRef HLS, const structural_managerRef
          const auto bitsize = GET_TYPE_SIZE(fu_input);
          const auto name =
              "input_hold_" + group.selector->get_string() + "_" + fu_input->get_id() + "_" + STR(unique_id++);
-         const auto module = SM->add_module_from_technology_library(name, "INPUT_HOLD", LIBRARY_STD, circuit, TM);
+         const auto is_windowed = group.selector_window != 0 && starts_with(port_id, "sel_");
+         const auto module = SM->add_module_from_technology_library(name, is_windowed ? "SELECTOR_HOLD" : "INPUT_HOLD",
+                                                                    LIBRARY_STD, circuit, TM);
          module->SetParameter("BITSIZE_in1", STR(bitsize));
+         if(is_windowed)
+         {
+            module->SetParameter("WINDOW", STR(group.selector_window));
+         }
          const auto hold_clock = module->find_member(CLOCK_PORT_NAME, port_o_K, module);
          const auto hold_reset = module->find_member(RESET_PORT_NAME, port_o_K, module);
          const auto launch = module->find_member("launch", port_o_K, module);

@@ -37,6 +37,7 @@
 #include "allocation_information.hpp"
 #include "basic_block.hpp"
 #include "behavioral_helper.hpp"
+#include "call_graph.hpp"
 #include "call_graph_manager.hpp"
 #include "cpu_time.hpp"
 #include "design_flow_graph.hpp"
@@ -59,12 +60,15 @@
 #include "schedule.hpp"
 #include "string_manipulation.hpp"
 #include "structural_objects.hpp"
+#include "technology_manager.hpp"
 #include "technology_node.hpp"
 #include "utility.hpp"
 #include "xml_document.hpp"
 
 #include <algorithm>
 #include <limits>
+#include <map>
+#include <numeric>
 #include <utility>
 
 PrioritySorter::PrioritySorter(refcount<priority_data<int>> _priority, const OpGraph& _op_graph)
@@ -252,11 +256,35 @@ class edge_integer_order_by_map
    }
 };
 
+/// The name of the unit for the messages: a proxy has the name of the function it stands for
+static std::string get_called_name(const hlsRef HLS, unsigned int fu_type)
+{
+   const auto [fu_name, library] = HLS->allocation_information->get_fu_name(fu_type);
+   if(library == PROXY_LIBRARY)
+   {
+      for(const std::string prefix : {WRAPPED_PROXY_PREFIX, PROXY_PREFIX})
+      {
+         if(starts_with(fu_name, prefix))
+         {
+            return fu_name.substr(prefix.size());
+         }
+      }
+   }
+   return fu_name;
+}
+
+/// In a pipelined loop, a pipelined operation is live only while it is in its initiation window. With
+/// skip_held_windows it is not live even then when it is bounded with an initiation time above 1:
+/// mux_connection_binding gives that unit an INPUT_HOLD on every input, which keeps the operands of the operation for
+/// the whole window, so the stage may end during the window. The start of an unbounded operation still waits for the
+/// end of the window.
+/// The window is counted in control steps: a starting time divided by the clock period can fall just below the step
+/// (12 * 5.6 / 5.6 < 12).
 static bool
 check_if_is_live_in_next_cycle(const std::set<OpGraph::vertex_descriptor, cs_ordering_functor>& live_vertices,
-                               const unsigned int current_cycle, const vertex2float<>& starting_time,
+                               const unsigned int current_cycle, const Schedule& schedule,
                                const OpVertexMap<double>& ending_time, double clock_cycle, bool LPBB_predicate,
-                               hlsRef HLS)
+                               const OpGraph& flow_graph, hlsRef HLS, bool skip_held_windows)
 {
    auto live_vertex_it = live_vertices.begin();
    while(live_vertex_it != live_vertices.end())
@@ -264,10 +292,12 @@ check_if_is_live_in_next_cycle(const std::set<OpGraph::vertex_descriptor, cs_ord
       bool considerVertex = true;
       if(LPBB_predicate)
       {
-         const auto II =
-             HLS->allocation_information->get_initiation_time(HLS->Rfu->get_assign(*live_vertex_it), *live_vertex_it);
-         if(II == 0u || (current_cycle + 1) <
-                            (II + static_cast<unsigned int>(floor(starting_time.at(*live_vertex_it) / clock_cycle))))
+         const auto fu_type = HLS->Rfu->get_assign(*live_vertex_it);
+         const auto II = HLS->allocation_information->get_initiation_time(fu_type, *live_vertex_it);
+         const auto inputs_held =
+             skip_held_windows && II > 1u &&
+             HLS->allocation_information->is_operation_bounded(flow_graph, *live_vertex_it, fu_type);
+         if(II == 0u || (!inputs_held && (current_cycle + 1) < (II + schedule.get_cstep(*live_vertex_it).second)))
          {
             considerVertex = true;
          }
@@ -1107,6 +1137,8 @@ bool parametric_list_based::exec(
        n_resources, std::set<OpGraph::vertex_descriptor, PrioritySorter>(PrioritySorter(Priority, flow_graph)));
    unsigned int cstep_vuses_others = 0;
    bool cstep_has_RET_conflict = false;
+   /// phase (start cycle modulo its II) of the calls of each pipelined function scheduled in a pipelined loop
+   CustomMap<unsigned int, unsigned int> start_phase;
 
    for(const auto rv : ready_vertices)
    {
@@ -1151,6 +1183,11 @@ bool parametric_list_based::exec(
       CustomMap<unsigned int, OpVertexSet> black_list;
 
       /// Adding information about operation still live
+      std::set<unsigned int> out_of_phase_units;
+      /// The functions shared through the proxies that the calls still running use (see SharedFunctionsOverlap): those
+      /// that a running call calls in turn, at cycles not known here, and those called directly, unless their II is 1
+      std::map<std::string, std::set<std::string>> shared_in_callers;
+      std::set<std::string> shared_direct;
       auto live_vertex_it = live_vertices.begin();
       PRINT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level, "         Considering live vertices...");
       while(live_vertex_it != live_vertices.end())
@@ -1202,8 +1239,9 @@ bool parametric_list_based::exec(
                return false;
             }
 
-            if(II == 0u ||
-               current_cycle < (II + static_cast<unsigned int>(floor(starting_time[*live_vertex_it] / clock_cycle))))
+            /// the control step, not the starting time divided by the clock period, which can fall just below it
+            const auto live_start_cycle = schedule.get_cstep(*live_vertex_it).second;
+            if(II == 0u || current_cycle < II + live_start_cycle)
             {
                bool schedulable;
                if(!used_resources.hasResource(res_binding->get_assign(*live_vertex_it)))
@@ -1241,13 +1279,35 @@ bool parametric_list_based::exec(
                   return false;
                }
             }
+            /// A pipelined function runs its stages in a cycle of II states and takes a new start only in the first
+            /// one: while this call is running, no other call of the same function may start at a cycle that is not a
+            /// multiple of II after it. Its latency is a multiple of II, also with the step that registers its
+            /// inputs, so it is idle, back in its first state, once the call has ended. Only the start is forbidden:
+            /// the unit is not busy (see PipelinedFunctionII).
+            if(PipelinedFunctionII(*live_vertex_it, fu_name) > 1u && current_cycle >= II + live_start_cycle &&
+               (current_cycle - live_start_cycle) % II != 0)
+            {
+               out_of_phase_units.insert(fu_name);
+            }
+            if(live_vertex_type & TYPE_EXTERNAL)
+            {
+               const auto live_function = live_info.GetOperation();
+               for(const auto& shared : SharedFunctionsCalledBy(live_function))
+               {
+                  shared_in_callers[shared].insert(live_function);
+               }
+               /// II is 0 for a function that is not pipelined, which uses its unit until the call ends
+               if(II == 0u || PipelinedFunctionII(*live_vertex_it, fu_name) > 1u)
+               {
+                  shared_direct.insert(live_function);
+               }
+            }
             PRINT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
                           "            Vertex " + live_info.vertex_name + " lives until " +
                               STR(ending_time.find(*live_vertex_it)->second));
             ++live_vertex_it;
          }
       }
-
       for(unsigned int fu_type = 0; fu_type < n_resources; ++fu_type)
       {
          if(priority_queues[fu_type].size())
@@ -1340,6 +1400,31 @@ bool parametric_list_based::exec(
                   INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
                                  "---too early for " + current_info.vertex_name + " " + STR(current_cycle));
                }
+               if(const auto phase_II = PipelinedFunctionII(current_vertex, fu_type); schedulable && phase_II > 1u)
+               {
+                  /// In a pipelined loop the II is a multiple of phase_II, so the starts of the next iterations keep
+                  /// the phase of the starts of this one: all the calls of the function must have the same phase.
+                  const auto phase_it = start_phase.find(fu_type);
+                  if(LPBB_predicate ? (phase_it != start_phase.end() && current_cycle % phase_II != phase_it->second) :
+                                      out_of_phase_units.count(fu_type) != 0)
+                  {
+                     schedulable = false;
+                     INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
+                                    "---" + current_info.vertex_name + " out of phase with the running calls of " +
+                                        HLS->allocation_information->get_fu_name(fu_type).first + " at cycle " +
+                                        STR(current_cycle));
+                  }
+               }
+
+               if(schedulable && (current_info.node_type & TYPE_EXTERNAL) &&
+                  SharedFunctionsOverlap(current_info.GetOperation(), current_vertex, fu_type, shared_in_callers,
+                                         shared_direct))
+               {
+                  schedulable = false;
+                  INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
+                                 "---" + current_info.vertex_name +
+                                     " uses a function shared with a running call at cycle " + STR(current_cycle));
+               }
 
                if(LPBB_predicate)
                {
@@ -1431,10 +1516,13 @@ bool parametric_list_based::exec(
                bool is_current_vertex_bounded =
                    HLS->allocation_information->is_operation_bounded(flow_graph, current_vertex, fu_type);
 
-               bool is_live = check_if_is_live_in_next_cycle(live_vertices, current_cycle, starting_time, ending_time,
-                                                             clock_cycle, LPBB_predicate, HLS);
-               bool is_live_chaining = check_if_is_live_in_next_cycle(live_vertices, current_cycle, starting_time,
-                                                                      ending_time, clock_cycle, false, HLS);
+               bool is_live = check_if_is_live_in_next_cycle(live_vertices, current_cycle, schedule, ending_time,
+                                                             clock_cycle, LPBB_predicate, flow_graph, HLS, false);
+               /// the loop branch may close a stage while a unit with held inputs is in its initiation window
+               bool is_live_branch = check_if_is_live_in_next_cycle(live_vertices, current_cycle, schedule, ending_time,
+                                                                    clock_cycle, LPBB_predicate, flow_graph, HLS, true);
+               bool is_live_chaining = check_if_is_live_in_next_cycle(
+                   live_vertices, current_cycle, schedule, ending_time, clock_cycle, false, flow_graph, HLS, false);
                /// put these type of operations as last operation scheduled for the basic block
                if((curr_vertex_type & (TYPE_RET | TYPE_GOTO)) &&
                   (unbounded_chaining || unbounded_RW_chaining || is_live_chaining))
@@ -1449,7 +1537,7 @@ bool parametric_list_based::exec(
                                     " postponed to the next cycle(1)");
                   continue;
                }
-               else if((curr_vertex_type & TYPE_MULTIIF) && is_live)
+               else if((curr_vertex_type & TYPE_MULTIIF) && is_live_branch)
                {
                   if(black_list.find(fu_type) == black_list.end())
                   {
@@ -1504,7 +1592,7 @@ bool parametric_list_based::exec(
                }
                else if(LPBB_predicate && (curr_vertex_type & TYPE_RET) &&
                        ((schedule.num_scheduled() - already_sch) == operations_number - 1) &&
-                       (((current_cycle - initialCycle) % LP_II) != (LP_II - 1)))
+                       (((current_cycle - initialCycle + HLS->input_steps) % LP_II) != (LP_II - 1)))
                {
                   if(black_list.find(fu_type) == black_list.end())
                   {
@@ -1922,6 +2010,10 @@ bool parametric_list_based::exec(
                INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
                               "---" + current_info.vertex_name + " scheduled at " + STR(current_cycle_starting_time));
                schedule.set_execution(current_vertex, current_cycle);
+               if(const auto phase_II = PipelinedFunctionII(current_vertex, fu_type); phase_II > 1u)
+               {
+                  start_phase.emplace(fu_type, current_cycle % phase_II);
+               }
                starting_time[current_vertex] = current_starting_time;
                if(!is_current_vertex_bounded &&
                   (current_ending_time + setup_hold_time + phi_extra_time + scheduling_mux_margins >
@@ -2638,6 +2730,127 @@ void parametric_list_based::compute_exec_stage_time(const unsigned int fu_type, 
    INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level, "<--Execution time is " + STR(op_execution_time));
 }
 
+unsigned int parametric_list_based::PipelinedFunctionII(OpGraph::vertex_descriptor op, unsigned int fu_type) const
+{
+   /// the proxy of a function shared by several callers has the timing of the function
+   const auto library = HLS->allocation_information->get_fu_name(fu_type).second;
+   if(!HLS->allocation_information->is_operation_bounded(flow_graph, op, fu_type) ||
+      (library != WORK_LIBRARY && library != PROXY_LIBRARY))
+   {
+      return 0;
+   }
+   const auto II = HLS->allocation_information->get_initiation_time(fu_type, op);
+   return II > 1u ? II : 0u;
+}
+
+bool parametric_list_based::IsPipelinedFunction(const std::string& name) const
+{
+   const auto function = HLSMgr->get_ir_manager()->GetFunction(name);
+   return function && HLSMgr->CGetCallGraphManager().GetReachedBodyFunctions().count(function->index) &&
+          HLSMgr->CGetFunctionBehavior(function->index)->is_function_pipelined();
+}
+
+std::set<std::string> parametric_list_based::SharedFunctionsCalledBy(const std::string& caller) const
+{
+   std::set<std::string> functions;
+   const auto shared = reachable_proxy_functions.find(caller);
+   if(shared != reachable_proxy_functions.end())
+   {
+      const auto& body_functions = HLSMgr->CGetCallGraphManager().GetReachedBodyFunctions();
+      for(const auto& name : shared->second)
+      {
+         const auto function = HLSMgr->get_ir_manager()->GetFunction(name);
+         if(function && body_functions.count(function->index))
+         {
+            functions.insert(name);
+         }
+      }
+   }
+   return functions;
+}
+
+bool parametric_list_based::SharedFunctionsOverlap(
+    const std::string& called, OpGraph::vertex_descriptor op, unsigned int fu_type,
+    const std::map<std::string, std::set<std::string>>& shared_in_callers,
+    const std::set<std::string>& shared_direct) const
+{
+   if(shared_in_callers.count(called))
+   {
+      return true;
+   }
+   const auto& allocation_information = HLS->allocation_information;
+   const auto same_caller_allowed =
+       IsPipelinedFunction(called) && (allocation_information->get_number_fu(fu_type) == 1 ||
+                                       allocation_information->get_initiation_time(fu_type, op) == 1);
+   const auto shared_functions = SharedFunctionsCalledBy(called);
+   return std::any_of(shared_functions.begin(), shared_functions.end(), [&](const auto& shared) {
+      const auto callers = shared_in_callers.find(shared);
+      return shared_direct.count(shared) ||
+             (callers != shared_in_callers.end() &&
+              (callers->second != std::set<std::string>{called} || !same_caller_allowed));
+   });
+}
+
+double parametric_list_based::RegisteredInputsSlack() const
+{
+   constexpr auto always = std::numeric_limits<double>::max();
+   constexpr auto never = 0.0;
+   const auto& CGM = HLSMgr->CGetCallGraphManager();
+   const auto option = parameters->getOption<std::string>(OPT_registered_inputs);
+   const bool is_top = CGM.GetRootFunctions().count(funId);
+   if(is_top && option == "top")
+   {
+      return always;
+   }
+   if(option == "no")
+   {
+      return never;
+   }
+   if(HLSMgr->isOmpLambdaFunction(funId))
+   {
+      return always;
+   }
+   if(is_top ? parameters->getOption<bool>(OPT_memory_mapped_top) : HLSMgr->hasToBeInterfaced(funId))
+   {
+      return never;
+   }
+   const auto fu_name = functions::GetFUName(funId, HLSMgr);
+   if(option == "yes" || HLSMgr->Rfuns->is_a_proxied_function(fu_name))
+   {
+      return always;
+   }
+   /// the analysis has to be performed only on the reachable functions
+   CustomUnorderedSet<CallGraph::vertex_descriptor> vertex_subset;
+   for(const auto function_id : CGM.GetReachedBodyFunctions())
+   {
+      vertex_subset.insert(CGM.GetVertex(function_id));
+   }
+   const auto subgraph = CGM.CGetCallSubGraph(vertex_subset);
+   size_t n_call_sites = 0;
+   for(const auto& ie : subgraph.in_edges(CGM.GetVertex(funId)))
+   {
+      const auto& info = subgraph.CGetEdgeInfo(ie);
+      n_call_sites += info.direct_call_points.size() + info.indirect_call_points.size();
+   }
+   HLS->call_sites_number = n_call_sites;
+   INDENT_OUT_MEX(OUTPUT_LEVEL_VERBOSE, output_level, "---Number of function call sites = " + STR(n_call_sites));
+   const auto has_constraint = HLSMgr->global_resource_constraints.count(std::make_pair(fu_name, WORK_LIBRARY)) != 0;
+   const auto no_proxy =
+       parameters->isOption(OPT_disable_function_proxy) && parameters->getOption<bool>(OPT_disable_function_proxy);
+   if(n_call_sites <= 1 || !has_constraint ||
+      (no_proxy && HLSMgr->CGetFunctionBehavior(funId)->is_function_pipelined()))
+   {
+      return never;
+   }
+   unsigned int n_levels = 0;
+   for(; n_call_sites > (1u << n_levels); ++n_levels)
+   {
+      ;
+   }
+   return (n_levels * HLS->allocation_information->mux_time_unit(32)) +
+          HLS->allocation_information->EstimateControllerDelay();
+}
+
 bool parametric_list_based::BB_update_resources_use(unsigned int& used_resources, const unsigned int fu_type) const
 {
    if(used_resources == HLS->allocation_information->get_number_fu(fu_type))
@@ -2889,6 +3102,37 @@ DesignFlowStep_Status parametric_list_based::InternalExec()
       }
    }
 
+   /// The least slack of the operations scheduled so far
+   const auto minimum_slack = [&]() {
+      double min_slack = std::numeric_limits<double>::max();
+      for(const auto& operation : ending_time)
+      {
+         double realClock = HLS->HLS_C->get_clock_period();
+
+         double endingTime = operation.second;
+         const auto endControlStep = HLS->Rsch->get_cstep_end(operation.first).second;
+         double slack = double(endControlStep + 1) * clock_cycle - endingTime + realClock - clock_cycle -
+                        HLS->allocation_information->get_setup_hold_time();
+         if(slack < 0)
+         {
+            slack = EPSILON / 2;
+         }
+         if(min_slack > slack)
+         {
+            PRINT_DBG_MEX(DEBUG_LEVEL_VERBOSE, debug_level,
+                          std::string("Operation constraining the maximum frequency:") +
+                              op_graph.CGetNodeInfo(operation.first).vertex_name + " slack=" + STR(slack));
+         }
+         min_slack = std::min(min_slack, slack);
+      }
+      return min_slack;
+   };
+   /// Registered inputs of a pipelined function: its return is scheduled after counting their step, so the decision
+   /// comes first. The slack is not known yet: when it is what decides, try_II schedules the function again.
+   HLS->registered_inputs = false;
+   const auto pipelined_inputs_slack = FB->is_function_pipelined() ? RegisteredInputsSlack() : 0.0;
+   HLS->input_steps = pipelined_inputs_slack == std::numeric_limits<double>::max() ? 1u : 0u;
+
    /// initialize topological_sorted_functions
    compute_function_topological_order();
    for(const auto vi : vertices)
@@ -2908,6 +3152,26 @@ DesignFlowStep_Status parametric_list_based::InternalExec()
       }
       /// some simple checks to avoid waste of time
       unsigned minIIBC = 1;
+      /// The II of the loop, or of the function that is pipelined, must be a multiple of the II of each pipelined
+      /// function called in its body. The controller of such a function runs its stages in a cycle of II states and
+      /// takes a new start only in the first one: a start in the next iteration, while the one of this iteration is
+      /// still running, would be out of phase.
+      unsigned IIMultiple = 1;
+      std::string IIMultipleReason;
+      /// the pipelined functions called in the body (see PipelinedFunctionII) and the number of their calls
+      struct pipelined_function_calls
+      {
+         unsigned int II = 0;
+         unsigned int number = 0;
+      };
+      std::map<unsigned int, pipelined_function_calls> pipelined_calls;
+      /// an operation of unbounded latency in the body, for which the loop or the function can wait
+      std::string wait_reason;
+      /// what is pipelined, for the messages
+      const std::string body_kind = FB->is_function_pipelined() ? "function" : "loop";
+      const auto body_name =
+          body_kind + (FB->is_function_pipelined() ? " " + FB->CGetBehavioralHelper()->GetFunctionName() :
+                                                     " (BB" + STR(BBI.block->number) + ")");
       if(isLPBB)
       {
          for(auto op : operations)
@@ -2916,6 +3180,12 @@ DesignFlowStep_Status parametric_list_based::InternalExec()
             if(HLS->allocation_information->is_operation_bounded(op_graph, op, fu_type))
             {
                const auto II = HLS->allocation_information->get_initiation_time(fu_type, op);
+               if(const auto phase_II = PipelinedFunctionII(op, fu_type); phase_II > 1u)
+               {
+                  auto& calls = pipelined_calls[fu_type];
+                  calls.II = phase_II;
+                  ++calls.number;
+               }
                auto latency = II == 0 ? HLS->allocation_information->get_cycles(fu_type, op, op_graph) : II;
                minIIBC = std::max(minIIBC, latency);
                if(latency > 1)
@@ -2925,6 +3195,96 @@ DesignFlowStep_Status parametric_list_based::InternalExec()
                       "---  Minimum II=" + STR(latency) + " for (BB" + STR(BBI.block->number) +
                           ") due to multi-cycles operations: " + HLS->allocation_information->get_string_name(fu_type));
                }
+            }
+            else if(wait_reason.empty())
+            {
+               wait_reason = get_called_name(HLS, fu_type);
+            }
+         }
+         /// A function that waits is unbounded for its callers, which start it again only when it is done: a call in
+         /// its body cannot overlap the one of the previous start, only another call of the same function.
+         const auto starts_overlap = !FB->is_function_pipelined() || wait_reason.empty();
+         /// true when no II can be a multiple: IIMultiple would not fit its type
+         auto IIMultiple_overflow = false;
+         for(const auto& [fu_type, calls] : pipelined_calls)
+         {
+            if((!starts_overlap && calls.number == 1) || IIMultiple % calls.II == 0)
+            {
+               continue;
+            }
+            const auto factor = calls.II / std::gcd(IIMultiple, calls.II);
+            if(factor > std::numeric_limits<unsigned>::max() / IIMultiple)
+            {
+               IIMultiple_overflow = true;
+            }
+            else
+            {
+               IIMultiple *= factor;
+            }
+            IIMultipleReason += std::string(IIMultipleReason.empty() ? "" : ", ") + get_called_name(HLS, fu_type) +
+                                " (pipelined with II=" + STR(calls.II) + ")";
+         }
+         /// The body cannot be pipelined with any II: an error when it was requested, otherwise the loop is not
+         /// pipelined
+         const auto not_possible = [&](const std::string& reason) {
+            const auto message =
+                (LPMode == bloc::PipelineMode::Fixed ?
+                     "Loop pipelining with II=" + STR(userII) + " requested by the user" :
+                     std::string(FB->is_function_pipelined() ? "Function pipelining" : "Loop pipelining")) +
+                " not possible for " + body_name + ": the " + body_kind + " calls " + reason;
+            if(LPMode != bloc::PipelineMode::None || FB->is_function_pipelined())
+            {
+               THROW_ERROR(message);
+            }
+            THROW_WARNING(message + ": the loop is not pipelined");
+            isLPBB = false;
+         };
+         /// During the wait for an operation of unbounded latency, the calls of a pipelined function still in the
+         /// pipeline go on, while the next call starts later: it would be out of phase.
+         if(IIMultiple > 1 && !wait_reason.empty())
+         {
+            not_possible(IIMultipleReason + (FB->is_function_pipelined() ? " more than once" : "") +
+                         " and can wait for " + wait_reason + ", which would put the calls out of phase");
+         }
+         else if(IIMultiple_overflow)
+         {
+            not_possible(IIMultipleReason +
+                         ", and the II must be a multiple of all of them: the least common multiple is too large");
+         }
+         /// The calls of the next iterations overlap the ones of this iteration: a function shared through the proxies
+         /// cannot be used by two calls of the body when one of them calls it in turn (see SharedFunctionsOverlap)
+         if(isLPBB && starts_overlap)
+         {
+            std::map<std::string, std::string> users;
+            std::set<std::string> in_callers;
+            std::string overlap_reason;
+            for(auto op : operations)
+            {
+               if(!(op_graph.CGetNodeInfo(op).node_type & TYPE_EXTERNAL))
+               {
+                  continue;
+               }
+               const auto called = op_graph.CGetNodeInfo(op).GetOperation();
+               auto used = SharedFunctionsCalledBy(called);
+               in_callers.insert(used.begin(), used.end());
+               used.insert(called);
+               const auto one_unit =
+                   HLS->allocation_information->get_number_fu(HLS->allocation_information->GetFuType(op)) == 1;
+               for(const auto& function : used)
+               {
+                  const auto [first_user, is_first] = users.emplace(function, called);
+                  if(is_first || !in_callers.count(function) || !overlap_reason.empty() ||
+                     (first_user->second == called && one_unit && IsPipelinedFunction(called)))
+                  {
+                     continue;
+                  }
+                  overlap_reason = first_user->second + " and " + called + ", which share " + function +
+                                   " through a proxy, and their calls of it could overlap";
+               }
+            }
+            if(!overlap_reason.empty())
+            {
+               not_possible(overlap_reason);
             }
          }
       }
@@ -2944,20 +3304,31 @@ DesignFlowStep_Status parametric_list_based::InternalExec()
             THROW_WARNING("Useless loop pipelining requested by the user for loop (BB" + STR(BBI.block->number) +
                           "): minII=" + STR(minII) + " >= maxII=" + STR(maxII) + ", the loop is not pipelined");
          }
+         const auto IIMultipleError = [&](unsigned II) {
+            return " the II must be a multiple of " + STR(IIMultiple) + " because the " + body_kind + " calls " +
+                   IIMultipleReason + ", not " + STR(II);
+         };
+         /// The callers start a pipelined function every requested II cycles, so no other II is accepted
+         const auto functionII = FB->is_function_pipelined() ? FB->get_initiation_time() : 0u;
+         const auto function_II_error = [&](const std::string& reason) {
+            THROW_ERROR("Function pipelining not possible with II=" + STR(functionII) + " for " + body_name + reason);
+         };
          if(FB->is_function_pipelined())
          {
-            if(!doLP && FB->get_initiation_time() != maxII)
+            if(functionII % IIMultiple != 0)
             {
-               THROW_ERROR("Function pipelining not possible with II=" + STR(FB->get_initiation_time()));
+               function_II_error(":" + IIMultipleError(functionII));
             }
-            if(FB->get_initiation_time() > minII)
+            if(functionII < minII)
             {
-               minII = FB->get_initiation_time();
+               function_II_error(": minII=" + STR(minII));
             }
-            else if(FB->get_initiation_time() < minII)
+            if(functionII > maxII || (doLP && functionII == maxII))
             {
-               THROW_ERROR("Function pipelining not possible with II=" + STR(FB->get_initiation_time()));
+               function_II_error(": it is not below maxII=" + STR(maxII) +
+                                 ", the cycles of the function scheduled alone");
             }
+            minII = functionII;
          }
          auto clean_sched = [&]() {
             /// revert to the no solution case
@@ -2972,8 +3343,7 @@ DesignFlowStep_Status parametric_list_based::InternalExec()
             CustomUnorderedMap<OpGraph::vertex_descriptor, unsigned> tabu_table;
             /// schedule with exactly this II, retrying while the tabu table changes; on failure no operation is left
             /// scheduled
-            const auto try_II = [&](unsigned II) {
-               PRINT_DBG_MEX(DEBUG_LEVEL_VERBOSE, debug_level, "  .trying II=" + STR(II));
+            const auto schedule_with_II = [&](unsigned II) {
                bool res_sched = false;
                do
                {
@@ -2986,7 +3356,24 @@ DesignFlowStep_Status parametric_list_based::InternalExec()
                if(!res_sched)
                {
                   clean_sched();
+               }
+               return res_sched;
+            };
+            const auto try_II = [&](unsigned II) {
+               PRINT_DBG_MEX(DEBUG_LEVEL_VERBOSE, debug_level, "  .trying II=" + STR(II));
+               if(!schedule_with_II(II))
+               {
                   return false;
+               }
+               if(FB->is_function_pipelined() && HLS->input_steps == 0 && minimum_slack() < pipelined_inputs_slack)
+               {
+                  /// The slack asks for registered inputs: schedule again, counting their step
+                  HLS->input_steps = 1;
+                  clean_sched();
+                  if(!schedule_with_II(II))
+                  {
+                     return false;
+                  }
                }
                INDENT_OUT_MEX(
                    OUTPUT_LEVEL_MINIMUM, output_level,
@@ -2997,6 +3384,11 @@ DesignFlowStep_Status parametric_list_based::InternalExec()
             };
             if(LPMode == bloc::PipelineMode::Fixed)
             {
+               if(userII % IIMultiple != 0)
+               {
+                  THROW_ERROR("Loop pipelining with II=" + STR(userII) + " requested by the user for loop (BB" +
+                              STR(BBI.block->number) + ") not possible:" + IIMultipleError(userII));
+               }
                if(userII < minII)
                {
                   THROW_ERROR("Loop pipelining with II=" + STR(userII) + " requested by the user for loop (BB" +
@@ -3019,20 +3411,35 @@ DesignFlowStep_Status parametric_list_based::InternalExec()
             }
             else
             {
-               for(unsigned II = minII; II < maxII && !doLP; ++II)
+               /// for a function the first II is the requested one: the others are tried only to name one that works
+               unsigned II = minII;
+               for(; II < maxII && !doLP; ++II)
                {
+                  if(II % IIMultiple != 0)
+                  {
+                     INDENT_OUT_MEX(OUTPUT_LEVEL_VERY_PEDANTIC, output_level,
+                                    "---  II=" + STR(II) + " skipped for loop (BB" + STR(BBI.block->number) +
+                                        "):" + IIMultipleError(II));
+                     continue;
+                  }
                   doLP = try_II(II);
+               }
+               if(FB->is_function_pipelined() && (!doLP || II - 1u != functionII))
+               {
+                  function_II_error(doLP ? ": the first II that can be scheduled is " + STR(II - 1u) :
+                                           ": no II below maxII=" + STR(maxII) + " can be scheduled");
                }
             }
             if(!doLP)
             {
-               if(FB->is_function_pipelined())
-               {
-                  THROW_ERROR("Function pipelining not possible with II=" + STR(minII));
-               }
                if(LPMode == bloc::PipelineMode::Auto)
                {
-                  THROW_ERROR("Loop pipelining not possible for loop (BB" + STR(BBI.block->number) + ")");
+                  THROW_ERROR("Loop pipelining not possible for loop (BB" + STR(BBI.block->number) + ")" +
+                              (IIMultiple > 1 ? ": only multiples of " + STR(IIMultiple) +
+                                                    " were tried, because the "
+                                                    "loop calls " +
+                                                    IIMultipleReason :
+                                                std::string()));
                }
                INDENT_OUT_MEX(OUTPUT_LEVEL_MINIMUM, output_level,
                               "---  Loop pipelining not possible for loop (BB" + STR(BBI.block->number) + ")");
@@ -3044,6 +3451,7 @@ DesignFlowStep_Status parametric_list_based::InternalExec()
             clean_sched();
             exec<false>(operations, ctrl_steps, 0, emptyVector, 0, tabu_table_dummy);
             FB->disable_function_pipelining();
+            HLS->input_steps = 0;
             THROW_WARNING("Disabled function pipelining: minII=" + STR(minII) + " >= maxII=" + STR(maxII) +
                           ", pipelining cannot beat the plain schedule");
          }
@@ -3065,29 +3473,12 @@ DesignFlowStep_Status parametric_list_based::InternalExec()
       }
    }
 
-   /// Find the minimum slack
-   double min_slack = std::numeric_limits<double>::max();
-   for(auto operation : ending_time)
-   {
-      double realClock = HLS->HLS_C->get_clock_period();
-
-      double endingTime = operation.second;
-      const auto endControlStep = HLS->Rsch->get_cstep_end(operation.first).second;
-      double slack = double(endControlStep + 1) * clock_cycle - endingTime + realClock - clock_cycle -
-                     HLS->allocation_information->get_setup_hold_time();
-      if(slack < 0)
-      {
-         slack = EPSILON / 2;
-      }
-      if(min_slack > slack)
-      {
-         PRINT_DBG_MEX(DEBUG_LEVEL_VERBOSE, debug_level,
-                       std::string("Operation constraining the maximum frequency:") +
-                           op_graph.CGetNodeInfo(operation.first).vertex_name + " slack=" + STR(slack));
-      }
-      min_slack = std::min(min_slack, slack);
-   }
+   const auto min_slack = minimum_slack();
    HLS->allocation_information->setMinimumSlack(min_slack);
+   if(!FB->is_function_pipelined())
+   {
+      HLS->registered_inputs = min_slack < RegisteredInputsSlack();
+   }
    INDENT_OUT_MEX(OUTPUT_LEVEL_MINIMUM, output_level, "---Number of control steps: " + STR(ctrl_steps));
 
    if(output_level >= OUTPUT_LEVEL_VERY_PEDANTIC)

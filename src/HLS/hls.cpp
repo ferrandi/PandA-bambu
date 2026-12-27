@@ -82,6 +82,7 @@ hls::hls(const ParameterConstRef _Param, unsigned int _function_id, OpVertexSet 
       Rconn(nullptr),
       chaining_information(nullptr),
       registered_inputs(false),
+      input_steps(0),
       registered_done_port(false),
       call_sites_number(0),
       datapath(nullptr),

@@ -1928,6 +1928,16 @@ void VHDL_writer::write_transition_output_functions(
                                  first_test_or = false;
                               }
 
+                              /// the operation runs only when its stage holds a call: otherwise it never ends
+                              const auto has_stage = stages_relations_in.count(present_state) &&
+                                                     stages_relations_in.at(present_state).count(static_cast<int>(ind));
+                              if(has_stage)
+                              {
+                                 res_or_conditions +=
+                                     "(current_stages(" +
+                                     std::to_string(stages_relations_in.at(present_state).at(static_cast<int>(ind))) +
+                                     ") = '1' and ";
+                              }
                               res_or_conditions += port_name;
                               if((*in_or_conditions_tokens_it)[0] == '&')
                               {
@@ -1950,6 +1960,10 @@ void VHDL_writer::write_transition_output_functions(
                                  {
                                     res_or_conditions += "'" + *in_or_conditions_tokens_it + "'";
                                  }
+                              }
+                              if(has_stage)
+                              {
+                                 res_or_conditions += ")";
                               }
                            }
                            if(need_parenthesis)
