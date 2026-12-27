@@ -1,7 +1,6 @@
 /* Nine functions pipelined with different IIs, called by the same loop. The loop stalls them, so its II does not need
    to be a multiple of theirs. With multi-proc-fsm=1 it cannot stall them, and its II must be a multiple of all of them,
-   but their least common multiple, 5354228880, does not fit 32 bits: without the pragma the loop is not pipelined and
-   the result is correct; with LP_MULTIPLE_PRAGMA it is an error.
+   but their least common multiple, 5354228880, does not fit 32 bits: with LP_MULTIPLE_PRAGMA it is an error.
    Testbench: tb_function_pipeline_phase.cpp, the result is checked against the C execution by the co-simulation. */
 
 extern "C" __attribute__((noinline)) unsigned f1(unsigned a, unsigned b)
