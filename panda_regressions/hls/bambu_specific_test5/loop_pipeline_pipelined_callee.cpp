@@ -60,7 +60,7 @@ extern "C" __attribute__((noinline)) int stp_wait_kernel(const int in[CHUNK], in
 }
 #endif
 
-#if defined(LP_CALLEE_TWO_FUNCTION_II3) || defined(LP_CALLEE_TWO_FUNCTION_II6)
+#if defined(LP_CALLEE_TWO_FUNCTION_II3) || defined(LP_CALLEE_TWO_FUNCTION_II6) || defined(LP_CALLEE_WAIT_UNSTALLABLE)
 /* A pipelined function that calls fp_kernel twice needs II=6. With II=3 it is an error: its callers would start it
  * every 3 cycles, whatever II is scheduled */
 extern "C" __attribute__((noinline)) int two_kernel(const int in[CHUNK], int a, int n)
@@ -198,6 +198,16 @@ extern "C" int lp_sum(const int in[N], int a, int n)
    {
 #pragma HLS pipeline II=14
       acc += slow(fp_kernel(in + j, a, n - j) + 1) * (a + j);
+   }
+   return acc;
+#elif defined(LP_CALLEE_WAIT_UNSTALLABLE)
+   /* the loop cannot stall two_kernel, which calls fp_kernel, and every II has a wait while a call of it runs or cannot
+    * be scheduled: the error says why, also when the last II tried cannot be scheduled */
+   int acc = 0;
+   for(int j = 0; j < N; j += CHUNK)
+   {
+#pragma HLS pipeline
+      acc += two_kernel(in + j, a, n - j) + fp_kernel(in + j, a + j, n) + slow(a + (j >> 2));
    }
    return acc;
 #elif defined(LP_CALLEE_WAIT_TWO)

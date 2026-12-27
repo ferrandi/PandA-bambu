@@ -3536,11 +3536,11 @@ DesignFlowStep_Status parametric_list_based::InternalExec()
                }
                return res_sched;
             };
-            /// why the last II tried was rejected after its schedule was found
+            /// why an II was rejected after its schedule was found. It is the last reason, kept also when the next IIs
+            /// cannot be scheduled
             std::string wait_conflict;
             const auto try_II = [&](unsigned II) {
                PRINT_DBG_MEX(DEBUG_LEVEL_VERBOSE, debug_level, "  .trying II=" + STR(II));
-               wait_conflict.clear();
                /// the functions whose II does not divide II are stalled
                stalled_fu_types.clear();
                for(const auto& [fu_type, function_II] : stallable_fu_types)
