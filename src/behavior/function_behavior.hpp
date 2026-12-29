@@ -44,6 +44,7 @@
 #include "refcount.hpp"
 #include <deque>
 #include <iosfwd>
+#include <set>
 #include <typeindex>
 
 class BasicBlocksGraphConstructor;
@@ -219,6 +220,15 @@ class FunctionBehavior
 
    /// true when functional pipelining uses STP style
    bool is_stallable_pipelined_function;
+
+   /// true when a caller needs to stall the pipelined function, so its controller gets a stall input
+   bool pipeline_stall_port;
+
+   /// the steps of a call before which a caller may freeze the pipelined function (step 0 is the start of the call)
+   std::set<unsigned int> pipeline_stall_steps;
+
+   /// version of the requests that callers made on the hardware of this function (see pipeline_stall_port)
+   unsigned int hls_version;
 
    /// initiation time of the pipelined function
    unsigned initiation_time;
@@ -636,6 +646,52 @@ class FunctionBehavior
    bool is_stp() const
    {
       return is_stallable_pipelined_function;
+   }
+
+   /**
+    * @return true when the controller of the pipelined function has a stall input
+    */
+   bool has_pipeline_stall_port() const
+   {
+      return pipeline_stall_port;
+   }
+
+   /**
+    * Ask for a stall input on the controller of the pipelined function, and record the steps of a call before which
+    * the caller may freeze it. When something changes, the HLS steps of the function are executed again, and so are
+    * those of its callers.
+    * @param steps are the steps of a call (step 0 is the start of the call) before which the caller may freeze it
+    * @return true when the request adds something
+    */
+   bool request_pipeline_stall_port(const std::set<unsigned int>& steps)
+   {
+      auto changed = !pipeline_stall_port;
+      pipeline_stall_port = true;
+      for(const auto step : steps)
+      {
+         changed = pipeline_stall_steps.insert(step).second || changed;
+      }
+      if(changed)
+      {
+         ++hls_version;
+      }
+      return changed;
+   }
+
+   /**
+    * @return the steps of a call before which a caller may freeze the pipelined function
+    */
+   const std::set<unsigned int>& GetPipelineStallSteps() const
+   {
+      return pipeline_stall_steps;
+   }
+
+   /**
+    * @return the version of the requests that callers made on the hardware of this function
+    */
+   unsigned int GetHLSVersion() const
+   {
+      return hls_version;
    }
 
    unsigned int get_initiation_time() const

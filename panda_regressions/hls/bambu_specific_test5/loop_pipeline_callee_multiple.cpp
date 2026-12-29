@@ -1,6 +1,8 @@
-/* Nine functions pipelined with different IIs, called by the same loop: the loop II must be a multiple of all of them,
-   but their least common multiple, 5354228880, does not fit 32 bits.
-   Without the pragma the loop is not pipelined and the result is correct; with LP_MULTIPLE_PRAGMA it is an error.
+/* Nine functions pipelined with different IIs, called by the same loop. The loop stalls them, so its II does not need
+   to be a multiple of theirs. The loop cannot stall them with LP_MULTIPLE_TWICE, which calls each of them twice, and
+   with multi-proc-fsm=1. Then its II must be a multiple of all of them, but their least common multiple, 5354228880,
+   does not fit 32 bits: without the pragma the loop is not pipelined and the result is correct; with
+   LP_MULTIPLE_PRAGMA it is an error.
    Testbench: tb_function_pipeline_phase.cpp, the result is checked against the C execution by the co-simulation. */
 
 extern "C" __attribute__((noinline)) unsigned f1(unsigned a, unsigned b)
@@ -112,6 +114,9 @@ extern "C" unsigned fp_top(unsigned a, unsigned b)
 #endif
       const unsigned x = a + i;
       acc += f1(x, b) ^ f2(x, b) ^ f3(x, b) ^ f4(x, b) ^ f5(x, b) ^ f6(x, b) ^ f7(x, b) ^ f8(x, b) ^ f9(x, b);
+#if defined(LP_MULTIPLE_TWICE)
+      acc ^= f1(b, x) ^ f2(b, x) ^ f3(b, x) ^ f4(b, x) ^ f5(b, x) ^ f6(b, x) ^ f7(b, x) ^ f8(b, x) ^ f9(b, x);
+#endif
    }
    return acc;
 }

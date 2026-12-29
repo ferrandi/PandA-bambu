@@ -47,10 +47,12 @@
 #include "reg_binding.hpp"
 #include "string_manipulation.hpp"
 #include "structural_manager.hpp"
+#include "structural_objects.hpp"
 #include "technology_manager.hpp"
 #include "technology_node.hpp"
 #include "time_info.hpp"
 
+#include <algorithm>
 #include <tuple>
 
 AddLibrarySpecialization::AddLibrarySpecialization(const bool _interfaced) : interfaced(_interfaced)
@@ -171,6 +173,16 @@ DesignFlowStep_Status add_library::InternalExec()
    const auto fu = GetPointerS<functional_unit>(TechM->get_fu(module_name, WORK_LIBRARY));
    fu->set_clock_period(clock_period_value);
    fu->set_clock_period_resource_fraction(cprf);
+   if(HLS->top->get_circ()->find_member(STALL_PORT_NAME, port_o_K, HLS->top->get_circ()))
+   {
+      /// a pipelined function with a stall input: its callers drive the input like the one of any stallable unit
+      if(std::find(fu->ordered_attributes.begin(), fu->ordered_attributes.end(), "Stallable") ==
+         fu->ordered_attributes.end())
+      {
+         fu->ordered_attributes.push_back("Stallable");
+      }
+      fu->attributes["Stallable"] = attributeRef(new attribute(attribute::BOOLEAN, "true"));
+   }
    auto module_parameters = (HLS->top->get_circ() && GetPointer<module_o>(HLS->top->get_circ()) &&
                              GetPointerS<module_o>(HLS->top->get_circ())->get_NP_functionality()) ?
                                 GetPointerS<module_o>(HLS->top->get_circ())

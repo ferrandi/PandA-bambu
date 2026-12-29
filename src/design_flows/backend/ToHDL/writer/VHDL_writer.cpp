@@ -687,6 +687,19 @@ void VHDL_writer::write_module_definition_end(const structural_objectRef& cir, b
        "\nend " + HDL_manager::convert_to_identifier(HDL_manager::get_mod_typename(cir) + "_arch") + ";\n\n");
 }
 
+/// Number of elements of a port vector in the generated VHDL. A vector without ports keeps one element, as in its
+/// component declaration: the range of the port would be null otherwise.
+static unsigned long long get_vhdl_ports_size(const structural_objectRef& port_vector)
+{
+   return std::max(1ULL, static_cast<unsigned long long>(GetPointer<port_o>(port_vector)->get_ports_size()));
+}
+
+/// String literal of size zero bits. It drives the unconnected inputs, which VHDL does not allow to leave open.
+static std::string get_zero_literal(unsigned long long size)
+{
+   return "\"" + std::string(size, '0') + "\"";
+}
+
 void VHDL_writer::write_vector_port_binding(const structural_objectRef& port, bool first_port_analyzed)
 {
    INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level, "-->Writing vector port binding of " + port->get_id());
@@ -731,7 +744,10 @@ void VHDL_writer::write_vector_port_binding(const structural_objectRef& port, bo
       if(open)
       {
          indented_output_stream->Append(HDL_manager::convert_to_identifier(port->get_id()));
-         indented_output_stream->Append(" => open");
+         indented_output_stream->Append(" => " +
+                                        (port_vector->get_port_direction() == port_o::IN ?
+                                             get_zero_literal(GET_TYPE_SIZE(port) * get_vhdl_ports_size(port)) :
+                                             "open"));
       }
       else
       {
@@ -840,19 +856,13 @@ void VHDL_writer::write_port_binding(const structural_objectRef& port, const str
 
    if(!object_bounded and GetPointer<port_o>(port)->get_port_direction() == port_o::IN)
    {
-      auto size = GET_TYPE_SIZE(port);
       if(port->get_typeRef()->type == structural_type_descriptor::BOOL)
       {
          indented_output_stream->Append("'0'");
       }
       else
       {
-         std::string null;
-         for(unsigned int s = 0; s < size; s++)
-         {
-            null += "0";
-         }
-         indented_output_stream->Append("\"" + null + "\"");
+         indented_output_stream->Append(get_zero_literal(GET_TYPE_SIZE(port)));
       }
       INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
                      "<--Written port binding " + port->get_id() + " => " +
@@ -1215,7 +1225,7 @@ void VHDL_writer::write_module_parametrization(const structural_objectRef& cir)
                if(obj->get_kind() == port_vector_o_K)
                {
                   indented_output_stream->Append(", " + HDL_manager::convert_to_identifier(PORTSIZE_PREFIX + name) +
-                                                 "=>" + STR(GetPointer<port_o>(obj)->get_ports_size()));
+                                                 "=>" + STR(get_vhdl_ports_size(obj)));
                }
             }
          }
@@ -1568,15 +1578,23 @@ void VHDL_writer::write_transition_output_functions(
    boost::char_separator<char> sep(" ", nullptr);
    using tokenizer = boost::tokenizer<boost::char_separator<char>>;
 
+   /// a pipelined function that a caller can stall has a stall input: it is not a transition condition
+   const auto has_stall_port = mod->find_member(STALL_PORT_NAME, port_o_K, cir) != nullptr;
+   const unsigned int numInputIgnored = has_stall_port ? 4U : 3U;
    /// initialization of the stage data structures
    std::set<std::string> dummy_states;
    std::map<std::string, std::map<int, int>> stages_relations_out;
    std::map<std::string, std::map<int, int>> stages_relations_in;
+   /// output driving the stall inputs of the stallable units (-1 when there is none)
+   int stall_selector_output = -1;
+   /// outputs that a stall forces to zero
+   std::set<unsigned int> stall_gated_outputs;
    int nStages = 0;
    if(fsm_stage_i.size())
    {
       const auto StageVec = string_to_container<std::vector<std::string>>(fsm_stage_i, "|", false);
-      THROW_ASSERT(StageVec.size() == 4, "unexpected stage format");
+      THROW_ASSERT(StageVec.size() == 4 || StageVec.size() == 6, "unexpected stage format");
+      THROW_ASSERT((StageVec.size() == 6) == has_stall_port, "stall fields and stall input do not match");
       nStages = std::stoi(StageVec.at(0));
       THROW_ASSERT(nStages > 1, "at least two stages are needed in a pipelined function");
       const auto DS = string_to_container<std::vector<std::string>>(StageVec.at(1), ";", false);
@@ -1602,7 +1620,19 @@ void VHDL_writer::write_transition_output_functions(
          THROW_ASSERT(cmd_stage >= 0, "Unexpected stage value");
          stages_relations_in[tuple.at(0)][std::stoi(tuple.at(1))] = cmd_stage;
       }
+      if(StageVec.size() == 6)
+      {
+         if(!StageVec.at(4).empty())
+         {
+            stall_selector_output = std::stoi(StageVec.at(4));
+         }
+         for(const auto& gated : string_to_container<std::vector<std::string>>(StageVec.at(5), ";", true))
+         {
+            stall_gated_outputs.insert(static_cast<unsigned int>(std::stoul(gated)));
+         }
+      }
    }
+   THROW_ASSERT(!has_stall_port || single_proc, "a stall input requires a single-process FSM");
 
    /// get the default output of the reset state
 
@@ -1619,6 +1649,10 @@ void VHDL_writer::write_transition_output_functions(
    if(fsm_stage_i.size())
    {
       indented_output_stream->Append(", current_stages");
+      if(has_stall_port)
+      {
+         indented_output_stream->Append(", present_stages");
+      }
    }
    indented_output_stream->Append(")\n");
 
@@ -1696,7 +1730,7 @@ void VHDL_writer::write_transition_output_functions(
             // std::string current_input;
             tokenizer::const_iterator current_input_it;
             std::string input_string = *itt;
-            if(mod->get_in_port_size() - 3) // clock and reset are always present
+            if(mod->get_in_port_size() - numInputIgnored) // clock, reset and start are always present
             {
                boost::char_separator<char> comma_sep(",", nullptr);
                tokenizer current_input_tokens(input_string, comma_sep);
@@ -1854,7 +1888,7 @@ void VHDL_writer::write_transition_output_functions(
             // std::string current_input;
             tokenizer::const_iterator current_input_it;
             std::string input_string = *itt;
-            if(mod->get_in_port_size() - 3) // clock and reset are always present
+            if(mod->get_in_port_size() - numInputIgnored) // clock, reset and start are always present
             {
                boost::char_separator<char> comma_sep(",", nullptr);
                tokenizer current_input_tokens(input_string, comma_sep);
@@ -1893,7 +1927,8 @@ void VHDL_writer::write_transition_output_functions(
                      INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level, "-->Considering port " + port_name);
                      auto port_size = mod->get_in_port(ind)->get_typeRef()->size;
                      auto vec_size = mod->get_in_port(ind)->get_typeRef()->vector_size;
-                     if(port_name != reset_port && port_name != clock_port && port_name != start_port)
+                     if(port_name != reset_port && port_name != clock_port && port_name != start_port &&
+                        port_name != STALL_PORT_NAME)
                      {
                         std::string in_or_conditions = *current_input_it;
                         boost::char_separator<char> pipe_sep("|", nullptr);
@@ -2122,6 +2157,30 @@ void VHDL_writer::write_transition_output_functions(
 
    indented_output_stream->Deindent();
    indented_output_stream->Append("end case;\n");
+   if(has_stall_port)
+   {
+      /// a stall freezes the pipeline: state and stages hold, the commands are suppressed and the stallable units
+      /// stall too
+      indented_output_stream->Append("if(" STALL_PORT_NAME " = '1') then\n");
+      indented_output_stream->Indent();
+      indented_output_stream->Append("next_state <= present_state;\n");
+      indented_output_stream->Append("next_stages <= present_stages;\n");
+      for(const auto gated : stall_gated_outputs)
+      {
+         THROW_ASSERT(gated < mod->get_out_port_size(), "unexpected stall output");
+         indented_output_stream->Append(HDL_manager::convert_to_identifier(mod->get_out_port(gated)->get_id()) +
+                                        " <= '0';\n");
+      }
+      if(stall_selector_output >= 0)
+      {
+         indented_output_stream->Append(
+             HDL_manager::convert_to_identifier(
+                 mod->get_out_port(static_cast<unsigned int>(stall_selector_output))->get_id()) +
+             " <= '1';\n");
+      }
+      indented_output_stream->Deindent();
+      indented_output_stream->Append("end if;\n");
+   }
    indented_output_stream->Deindent();
    indented_output_stream->Append("end process;\n");
    INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level, "<--Written transition output function");
@@ -2249,13 +2308,8 @@ void VHDL_writer::write_module_parametrization_decl(const structural_objectRef& 
                                               ": integer := " + STR(GET_TYPE_SIZE(obj)));
                if(obj->get_kind() == port_vector_o_K)
                {
-                  auto ports_size = GetPointer<port_o>(obj)->get_ports_size();
-                  if(ports_size == 0)
-                  {
-                     ports_size = 1;
-                  }
                   indented_output_stream->Append(";\n " + HDL_manager::convert_to_identifier(PORTSIZE_PREFIX + name) +
-                                                 ": integer := " + STR(ports_size));
+                                                 ": integer := " + STR(get_vhdl_ports_size(obj)));
                }
             }
          }

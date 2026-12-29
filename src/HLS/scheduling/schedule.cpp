@@ -291,10 +291,12 @@ void Schedule::clear()
    op_starting_cycle.clear();
    starting_cycles_to_ops.clear();
    loopPipelinedMap.clear();
+   stalledPipelinedCalls.clear();
 }
 
 void Schedule::remove_sched(OpGraph::vertex_descriptor op)
 {
+   stalledPipelinedCalls.erase(op);
    const auto operation_index = op_graph.CGetNodeInfo(op).GetNodeId();
    remove_sched(operation_index);
 }
@@ -1141,4 +1143,5 @@ void Schedule::Initialize()
    ending_times.clear();
    op_slack.clear();
    loopPipelinedMap.clear();
+   stalledPipelinedCalls.clear();
 }
