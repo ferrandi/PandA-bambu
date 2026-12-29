@@ -899,6 +899,8 @@ void mux_connection_binding::create_connections()
          {
             const auto [loop_II, function_II] = IIs;
             THROW_ASSERT(start_step.count(op), "stalled call is never started");
+            THROW_ASSERT(HLS->allocation_information->is_stallable(HLS->Rfu->get_assign(op)),
+                         "stalled call on a unit without a stall input");
             /// the function runs k*function_II cycles out of every loop_II, starting with the call, and is frozen in
             /// the others; all the calls in the pipeline have the same phase
             const auto active_cycles = (loop_II / function_II) * function_II;

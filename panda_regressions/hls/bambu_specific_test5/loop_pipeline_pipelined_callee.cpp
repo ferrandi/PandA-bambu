@@ -74,6 +74,19 @@ extern "C" __attribute__((noinline)) int two_kernel(const int in[CHUNK], int a, 
 }
 #endif
 
+#if defined(LP_CALLEE_STORE)
+/* A pipelined function that writes memory */
+extern "C" __attribute__((noinline)) void fp_store(int out[CHUNK], int a, int j)
+{
+#pragma HLS pipeline II=4
+   const int x = a * j + 1;
+   for(int i = 0; i < CHUNK; ++i)
+   {
+      out[i] = x + i * 7;
+   }
+}
+#endif
+
 #if defined(LP_CALLEE_SHARED_TWO)
 /* Another pipelined function that reads memory */
 extern "C" __attribute__((noinline)) int fp_pair(const int in[CHUNK], int a)
@@ -83,7 +96,42 @@ extern "C" __attribute__((noinline)) int fp_pair(const int in[CHUNK], int a)
 }
 #endif
 
+#if defined(LP_CALLEE_CALLERS)
+/* Three callers of fp_kernel: two loops that stall it in different patterns, and a function that waits for slow while a
+ * call runs */
+extern "C" __attribute__((noinline)) int loop_caller_ii4(const int in[N], int a, int n)
+{
+   int acc = 0;
+   for(int j = 0; j < N; j += CHUNK)
+   {
+#pragma HLS pipeline II=4
+      acc += fp_kernel(in + j, a, n - j);
+   }
+   return acc;
+}
+
+extern "C" __attribute__((noinline)) int loop_caller_ii5(const int in[N], int a, int n)
+{
+   int acc = 0;
+   for(int j = 0; j < N; j += CHUNK)
+   {
+#pragma HLS pipeline II=5
+      acc ^= fp_kernel(in + j, a + 1, n - j);
+   }
+   return acc;
+}
+
+extern "C" __attribute__((noinline)) int wait_caller(const int in[N], int a, int n)
+{
+   return fp_kernel(in, a + 2, n) + slow((a + n) ^ (n * 5 + 1));
+}
+#endif
+
+#if defined(LP_CALLEE_STORE)
+extern "C" int lp_sum(const int in[N], int a, int n, int out[N])
+#else
 extern "C" int lp_sum(const int in[N], int a, int n)
+#endif
 {
 #if defined(LP_CALLEE_STRAIGHT)
    /* Straight-line calls whose arguments are ready at different times: without the phase constraint the second and the
@@ -226,6 +274,48 @@ extern "C" int lp_sum(const int in[N], int a, int n)
    {
 #pragma HLS pipeline II=6
       acc += fp_kernel(in + j, a, n - j) + fp_kernel(in + j + CHUNK, a, n - j - CHUNK) + slow(a + (j >> 3));
+   }
+   return acc;
+#elif defined(LP_CALLEE_STORE)
+   /* the frozen function writes memory: each write is done once, also when a stall falls on it. Nothing reads out[]
+    * here, otherwise each call would have to wait for the end of the previous one */
+   for(int j = 0; j < N; j += CHUNK)
+   {
+#pragma HLS pipeline II=6
+      fp_store(out + j, (a * j) * a + n, j);
+   }
+   return a;
+#elif defined(LP_CALLEE_NESTED)
+   /* the outer loop enters the loop that stalls fp_kernel many times: every time the calls must start in phase, and for
+    * some values of n the loop has no iterations */
+   int acc = 0;
+   for(int k = 0; k < 4; ++k)
+   {
+      for(int j = k * CHUNK; j < n; j += CHUNK)
+      {
+#pragma HLS pipeline II=4
+         acc += fp_kernel(in + j, a + k, n - j);
+      }
+      acc ^= k;
+   }
+   return acc;
+#elif defined(LP_CALLEE_CALLERS)
+   /* three functions stall fp_kernel at different steps, which must all be known when it is synthesized again */
+   return loop_caller_ii4(in, a, n) + loop_caller_ii5(in, a, n) + wait_caller(in, a, n);
+#elif defined(LP_CALLEE_CONDITIONAL)
+   /* some iterations do not call fp_kernel, while the stall pattern goes on */
+   int acc = 0;
+   for(int j = 0; j < N; j += CHUNK)
+   {
+#pragma HLS pipeline II=4
+      if((j ^ a) & CHUNK)
+      {
+         acc += fp_kernel(in + j, a, n - j);
+      }
+      else
+      {
+         acc ^= j;
+      }
    }
    return acc;
 #elif defined(LP_CALLEE_SHARED_READ)

@@ -1448,8 +1448,9 @@ bool parametric_list_based::exec(
                }
                if(const auto phase_II = PipelinedFunctionII(current_vertex, fu_type); schedulable && phase_II > 1u)
                {
-                  /// In a pipelined loop the II is a multiple of phase_II, so the starts of the next iterations keep
+                  /// The II of a pipelined loop is a multiple of phase_II, so the starts of the next iterations keep
                   /// the phase of the starts of this one: all the calls of the function must have the same phase.
+                  /// Otherwise the loop stalls the function in a pattern, and then calls it only once per iteration.
                   const auto phase_it = start_phase.find(fu_type);
                   if(LPBB_predicate ? (phase_it != start_phase.end() && current_cycle % phase_II != phase_it->second) :
                                       out_of_phase_units.count(fu_type) != 0)

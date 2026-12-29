@@ -256,6 +256,9 @@ class parametric_list_based : public SchedulingStep
     * holds the state and the stages of the controller and suppresses the register writes, the memory requests and the
     * starts (fsm_controller and the HDL writers). The results that can arrive while the function is frozen are kept in
     * a queue, and the unit gets its stall selector (mux_connection_binding).
+    * The timing estimates do not include the path of the stall: from the state of the caller, through stall_port, to
+    * the next state, the register enables and the memory requests of the function. With a tight clock the slack of a
+    * large function that gets the stall input can be lower than the estimated one.
     *
     * Tests: loop_pipeline_pipelined_callee.cpp in bambu_specific_test5.
     */
