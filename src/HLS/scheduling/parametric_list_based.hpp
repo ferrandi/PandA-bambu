@@ -33,7 +33,11 @@
 #define PARAMETRIC_LIST_BASED_HPP
 
 #include <iosfwd>
+#include <limits>
+#include <map>
 #include <set>
+#include <string>
+#include <utility>
 #include <vector>
 
 #include "SchedulingStep.hpp"
@@ -45,6 +49,7 @@
 #include "priority.hpp"
 #include "refcount.hpp"
 
+class AllocationInformation;
 class resource_ordering_functor;
 class Schedule;
 REF_FORWARD_DECL(fu_binding);
@@ -255,6 +260,9 @@ class parametric_list_based : public SchedulingStep
     * holds the state and the stages of the controller and suppresses the register writes, the memory requests and the
     * starts (fsm_controller and the HDL writers). The results that can arrive while the function is frozen are kept in
     * a queue, and the unit gets its stall selector (mux_connection_binding).
+    * The timing estimates do not include the path of the stall: from the state of the caller, through stall_port, to
+    * the next state, the register enables and the memory requests of the function. With a tight clock the slack of a
+    * large function that gets the stall input can be lower than the estimated one.
     *
     * Tests: loop_pipeline_pipelined_callee.cpp in bambu_specific_test5.
     */
@@ -353,6 +361,60 @@ class parametric_list_based : public SchedulingStep
     * @return the maximum double when the inputs are always registered, 0 when they never are
     */
    double RegisteredInputsSlack() const;
+
+   /// What the memory accesses of a function share with those of the functions it calls: the memory bus, and the ports
+   /// of each memory that more functions access directly, through a proxy (its resource is the id of the variable)
+   static constexpr unsigned int MEMORY_BUS = 0U;
+   /// The resource of the accesses that are not known: it may be any of them
+   static constexpr unsigned int ANY_BUS_RESOURCE = std::numeric_limits<unsigned int>::max();
+
+   /// An access to memory: its cycle, counted from the start of the operation, and the resource it uses
+   using bus_access = std::pair<unsigned int, unsigned int>;
+
+   /**
+    * The accesses that the call op may do to the resources shared with the memory operations of this function: those of
+    * PipelinedFunctionBusSteps, delayed when the current loop stalls the function (see StalledCycles), or any access in
+    * every cycle of the latency when they are not known. An unbounded call may access memory only in the cycle of its
+    * start and in the wait that follows, in which this function does not start other operations.
+    * The cycles are those of a call that runs without waits: when this function waits for another operation and the
+    * call goes on, exec keeps the resource busy from the start of the call.
+    * @param op is a call to a function that accesses memory
+    * @param fu_type is the functional unit of op
+    */
+   std::set<bus_access> CallBusCycles(OpGraph::vertex_descriptor op, unsigned int fu_type) const;
+
+   /**
+    * The accesses of a pipelined function: those of its memory operations and of its calls that access memory (of a
+    * call to another pipelined function, only the accesses of that one)
+    * @param called_id is the function
+    * @param latency is the latency of the function
+    * @param steps is where the accesses are added, with their steps counted from the start of the call
+    * @return false when the function is not pipelined, or its steps are not known
+    */
+   bool PipelinedFunctionBusSteps(unsigned int called_id, unsigned int latency, std::set<bus_access>& steps) const;
+
+   /**
+    * The accesses of a memory operation
+    * @param allocation_information is the one of the function that contains the operation
+    * @param node_type is the type of the operation
+    * @param fu_type is its functional unit
+    */
+   std::set<bus_access> MemoryOperationBusCycles(const AllocationInformation& allocation_information,
+                                                 unsigned int node_type, unsigned int fu_type) const;
+
+   /**
+    * Return true when the memory controllers register their requests, which then reach the memory bus one cycle after
+    * the step of the memory operation
+    */
+   bool RegistersBusRequests() const;
+
+   /**
+    * The shared resources used by a memory unit: none for a memory that only the function containing it accesses
+    */
+   std::set<unsigned int> BusResources(const AllocationInformation& allocation_information, unsigned int fu_type) const;
+
+   /// The accesses of the calls run by each functional unit, before any stall
+   mutable std::map<unsigned int, std::set<bus_access>> call_bus_steps;
 
    /**
     * Adds the vertex v to the priority queues

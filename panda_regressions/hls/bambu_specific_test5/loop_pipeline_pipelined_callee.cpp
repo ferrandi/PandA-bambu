@@ -74,7 +74,153 @@ extern "C" __attribute__((noinline)) int two_kernel(const int in[CHUNK], int a, 
 }
 #endif
 
+#if defined(LP_CALLEE_STORE)
+/* A pipelined function that writes memory */
+extern "C" __attribute__((noinline)) void fp_store(int out[CHUNK], int a, int j)
+{
+#pragma HLS pipeline II=4
+   const int x = a * j + 1;
+   for(int i = 0; i < CHUNK; ++i)
+   {
+      out[i] = x + i * 7;
+   }
+}
+#endif
+
+#if defined(LP_CALLEE_SHARED_TWO)
+/* Another pipelined function that reads memory */
+extern "C" __attribute__((noinline)) int fp_pair(const int in[CHUNK], int a)
+{
+#pragma HLS pipeline II=3
+   return (in[0] ^ a) * in[1];
+}
+#endif
+
+#if defined(LP_CALLEE_PRIVATE_READ) || defined(LP_CALLEE_PROXY_READ)
+/* A pipelined function that uses the memory bus in every cycle */
+extern "C" __attribute__((noinline)) int fp_dense(const int in[N], int a)
+{
+#pragma HLS pipeline II=2
+   const int x = in[(a * a) & (N - 1)];
+   const int y = in[(x * a + 5) & (N - 1)];
+   const int z = in[(a + 9) & (N - 1)] ^ in[(a * 3 + 2) & (N - 1)];
+   return x ^ (y * 3) ^ z;
+}
+#endif
+
+#if defined(LP_CALLEE_PROXY_READ)
+/* A memory that two functions access directly: other reads it through a proxy, not through the bus */
+static int shared[N];
+extern "C" __attribute__((noinline)) int other(int a)
+{
+   int acc = 0;
+   for(int i = 0; i < 7; ++i)
+   {
+      acc = (acc ^ shared[(a + i) & (N - 1)]) * 3;
+   }
+   return acc;
+}
+#endif
+
+#if defined(LP_CALLEE_SHARED_NESTED)
+/* A pipelined function that reads memory only through the function it calls */
+extern "C" __attribute__((noinline)) int fp_inner(const int in[N], int a)
+{
+#pragma HLS pipeline II=2
+   const int k = (a * 7) * (a + 3) * (a + 11);
+   const int v = in[k & (N - 1)];
+   return v * a * (v + 1);
+}
+
+extern "C" __attribute__((noinline)) int fp_outer(const int in[N], int a)
+{
+#pragma HLS pipeline II=2
+   return fp_inner(in, a) * 5 + a;
+}
+#endif
+
+#if defined(LP_CALLEE_SHARED_LOCAL)
+/* The address of the second load is the value of the first one */
+extern "C" __attribute__((noinline)) int fp_chase(const int* p, int a)
+{
+#pragma HLS pipeline II=4
+   const int v = p[a & (N - 1)];
+   const int w = p[(v ^ a) & (N - 1)];
+   return v * a * (w + 1);
+}
+#endif
+
+#if defined(LP_CALLEE_WAIT_II1_READ)
+/* A function with II=1 that reads memory some cycles after its start */
+extern "C" __attribute__((noinline)) int fp_one(const int in[N], int a, int b)
+{
+#pragma HLS pipeline II=1
+   const int k = ((a * b) * (a + 7)) * b;
+   return in[k & (N - 1)] * a + b;
+}
+#endif
+
+#if defined(LP_CALLEE_WAIT_FUNCTION_READ)
+/* Its loads leave a free cycle between them */
+extern "C" __attribute__((noinline)) int fp_gap(const int in[N], int a)
+{
+#pragma HLS pipeline II=4
+   const int x = in[a & (N - 1)];
+   const int z = in[(a + 5) & (N - 1)];
+   const int y = in[(x ^ a) & (N - 1)];
+   return x ^ (y * 3) ^ z;
+}
+
+/* A pipelined function that waits for slow: the call of fp_gap goes on during the wait */
+extern "C" __attribute__((noinline)) int wait_reader(const int in[N], int a, int n)
+{
+#pragma HLS pipeline II=8
+   return fp_gap(in, a) + in[(slow(a) + n) & (N - 1)];
+}
+#endif
+
+#if defined(LP_CALLEE_CALLERS)
+/* Three callers of fp_kernel: two loops that stall it in different patterns, and a loop that stalls it when it waits
+ * for slow */
+extern "C" __attribute__((noinline)) int loop_caller_ii4(const int in[N], int a, int n)
+{
+   int acc = 0;
+   for(int j = 0; j < N; j += CHUNK)
+   {
+#pragma HLS pipeline II=4
+      acc += fp_kernel(in + j, a, n - j);
+   }
+   return acc;
+}
+
+extern "C" __attribute__((noinline)) int loop_caller_ii5(const int in[N], int a, int n)
+{
+   int acc = 0;
+   for(int j = 0; j < N; j += CHUNK)
+   {
+#pragma HLS pipeline II=5
+      acc ^= fp_kernel(in + j, a + 1, n - j);
+   }
+   return acc;
+}
+
+extern "C" __attribute__((noinline)) int wait_caller(const int in[N], int a, int n)
+{
+   int acc = 0;
+   for(int j = 0; j < N; j += CHUNK)
+   {
+#pragma HLS pipeline
+      acc += fp_kernel(in + j, a + 2, n - j) + slow(a * (j >> 2) + n);
+   }
+   return acc;
+}
+#endif
+
+#if defined(LP_CALLEE_STORE)
+extern "C" int lp_sum(const int in[N], int a, int n, int out[N])
+#else
 extern "C" int lp_sum(const int in[N], int a, int n)
+#endif
 {
 #if defined(LP_CALLEE_STRAIGHT)
    /* Straight-line calls whose arguments are ready at different times: without the phase constraint the second and the
@@ -217,6 +363,152 @@ extern "C" int lp_sum(const int in[N], int a, int n)
    {
 #pragma HLS pipeline II=6
       acc += fp_kernel(in + j, a, n - j) + fp_kernel(in + j + CHUNK, a, n - j - CHUNK) + slow(a + (j >> 3));
+   }
+   return acc;
+#elif defined(LP_CALLEE_STORE)
+   /* the frozen function writes memory: each write is done once, also when a stall falls on it. Nothing reads out[]
+    * here, otherwise each call would have to wait for the end of the previous one */
+   for(int j = 0; j < N; j += CHUNK)
+   {
+#pragma HLS pipeline II=6
+      fp_store(out + j, (a * j) * a + n, j);
+   }
+   return a;
+#elif defined(LP_CALLEE_NESTED)
+   /* the outer loop enters the loop that stalls fp_kernel many times: every time the calls must start in phase, and for
+    * some values of n the loop has no iterations */
+   int acc = 0;
+   for(int k = 0; k < 4; ++k)
+   {
+      for(int j = k * CHUNK; j < n; j += CHUNK)
+      {
+#pragma HLS pipeline II=4
+         acc += fp_kernel(in + j, a + k, n - j);
+      }
+      acc ^= k;
+   }
+   return acc;
+#elif defined(LP_CALLEE_CALLERS)
+   /* the three functions together stall fp_kernel at more steps than each of them: all the steps must be known when it
+    * is synthesized again */
+   return loop_caller_ii4(in, a, n) + loop_caller_ii5(in, a, n) + wait_caller(in, a, n);
+#elif defined(LP_CALLEE_CONDITIONAL)
+   /* some iterations do not call fp_kernel, while the stall pattern goes on */
+   int acc = 0;
+   for(int j = 0; j < N; j += CHUNK)
+   {
+#pragma HLS pipeline II=4
+      if((j ^ a) & CHUNK)
+      {
+         acc += fp_kernel(in + j, a, n - j);
+      }
+      else
+      {
+         acc ^= j;
+      }
+   }
+   return acc;
+#elif defined(LP_CALLEE_SHARED_READ)
+   /* The loop reads in[] while fp_kernel reads it through the same memory bus: the load of the loop must not fall in
+    * the same cycle modulo II as those of fp_kernel, which a stall (LP_CALLEE_II4) and the step that registers the
+    * inputs delay. With LP_CALLEE_WAIT the loop also waits for slow. The two never read the same element, which would
+    * hide two loads in the same cycle */
+   int acc = 0;
+   for(int j = 0; j < N; j += CHUNK)
+   {
+#if defined(LP_CALLEE_II4)
+#pragma HLS pipeline II=4
+#endif
+      acc += fp_kernel(in + j, a, n - j) + (in[(j + 17) & (N - 1)] + j);
+#if defined(LP_CALLEE_WAIT)
+      acc += slow(a + (j >> 2));
+#endif
+   }
+   return acc;
+#elif defined(LP_CALLEE_SHARED_TWO)
+   /* fp_kernel and fp_pair read in[] through the same memory bus: their loads must not fall in the same cycle modulo
+    * II */
+   int acc = 0;
+   for(int j = 0; j < N; j += CHUNK)
+   {
+      acc += fp_kernel(in + j, a, n - j) ^ fp_pair(in + j, a);
+   }
+   return acc;
+#elif defined(LP_CALLEE_SHARED_STRAIGHT)
+   /* outside loops, each load gives the address of the next one, so they are spread over the cycles of the call */
+   const int acc = fp_kernel(in, a, n);
+   const int x = in[a & (N - 1)];
+   const int y = in[(x + a) & (N - 1)];
+   const int z = in[(y + a) & (N - 1)];
+   return acc ^ (x + 3 * y + 5 * z);
+#elif defined(LP_CALLEE_SHARED_INSTANCES)
+   /* With two instances of fp_kernel (-Cfp_kernel=2) the calls can start less than 3 cycles apart: the loads of an
+    * instance must not fall in the same cycle as those of the other one */
+   return fp_kernel(in, a, n) ^ (fp_kernel(in + 9, n + 5, n - 1) * 7);
+#elif defined(LP_CALLEE_SHARED_NESTED)
+   /* fp_outer uses the bus only in one cycle out of 2, although its call of fp_inner lasts longer: the II stays 2 */
+   int acc = 0;
+   for(int j = 0; j < N; ++j)
+   {
+#pragma HLS pipeline II=2
+      acc += fp_outer(in, a + j) ^ in[j];
+   }
+   return acc;
+#elif defined(LP_CALLEE_SHARED_LOCAL)
+   /* The loop reads its arrays directly, and fp_chase reads them through the bus. With --memory-ctrl-type=D11 the
+    * requests of fp_chase reach the bus one cycle later, also when the loop stalls it */
+   int x[N], y[N];
+   for(int j = 0; j < N; ++j)
+   {
+      x[j] = in[j] + a;
+      y[j] = in[j] * a;
+   }
+   int acc = 0;
+   for(int j = 0; j < N; ++j)
+   {
+      acc += fp_chase(((j * n) & 2) ? x : y, a + j) ^ x[j];
+      acc ^= y[(j * 3) & (N - 1)] + x[(j * 5 + 1) & (N - 1)];
+   }
+   return acc;
+#elif defined(LP_CALLEE_PRIVATE_READ)
+   /* t[] has a memory of its own, not on the bus that fp_dense keeps busy: the II stays 2 */
+   static const int t[8] = {3, -7, 12, 5, -1, 9, -20, 4};
+   int acc = 0;
+   for(int j = 0; j < N; ++j)
+   {
+#pragma HLS pipeline II=2
+      acc += fp_dense(in, t[(j ^ a) & 7] + n);
+   }
+   return acc;
+#elif defined(LP_CALLEE_PROXY_READ)
+   /* shared[] has ports of its own, that fp_dense does not use: the II stays 2 */
+   for(int j = 0; j < N; ++j)
+   {
+      shared[j] = in[j] ^ (a + j);
+   }
+   int acc = other(n);
+   for(int j = 0; j < N; ++j)
+   {
+#pragma HLS pipeline II=2
+      acc += fp_dense(in, shared[j] + j);
+   }
+   return acc;
+#elif defined(LP_CALLEE_WAIT_FUNCTION_READ)
+   /* fp_gap goes on while wait_reader waits, so its last load can come in a cycle that is free without the wait: the
+    * load of wait_reader must come after it */
+   int acc = 0;
+   for(int j = 0; j < 8; ++j)
+   {
+      acc = acc * 3 + wait_reader(in, a + j, n + j);
+   }
+   return acc;
+#elif defined(LP_CALLEE_WAIT_II1_READ)
+   /* nothing freezes fp_one while the loop waits for slow: its load must not meet the one of the loop */
+   int acc = 0;
+   for(int j = 0; j < N; ++j)
+   {
+      const int s = slow(a + (j >> 1));
+      acc += fp_one(in, a + j, j + n) ^ (in[(s + j) & (N - 1)] * 3 + s);
    }
    return acc;
 #else
