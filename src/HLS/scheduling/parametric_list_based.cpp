@@ -1218,9 +1218,16 @@ bool parametric_list_based::exec(
    };
    const auto has_bus_conflict = [&](OpGraph::vertex_descriptor call, unsigned int fu) -> bool {
       const auto start_slot = bus_slot(current_cycle);
-      /// the calls of a pipelined function that start in different cycles overlap as the iterations of its pipeline,
-      /// whose schedule keeps their accesses apart, also when different instances of the function run them
-      const auto may_overlap = is_pipelined_bus_call(call, fu);
+      /// the calls of a pipelined function whose starts are a multiple of its II apart overlap as the iterations of its
+      /// pipeline, whose schedule keeps their accesses apart. Different instances of the function can also start out of
+      /// phase: then nothing keeps their accesses apart, and they are compared as those of any other call
+      const auto function_II = is_pipelined_bus_call(call, fu) ?
+                                   std::max(1U, HLS->allocation_information->get_initiation_time(fu, call)) :
+                                   0U;
+      const auto may_overlap = [&](const bus_call& other) -> bool {
+         const auto distance = std::max(start_slot, other.start_slot) - std::min(start_slot, other.start_slot);
+         return function_II != 0U && other.fu_type == fu && distance != 0U && distance % function_II == 0U;
+      };
       const auto cycles = call_cycles(call, fu);
       return std::any_of(cycles.begin(), cycles.end(), [&](const bus_access& access) {
          const auto slot = bus_slot(current_cycle + access.first);
@@ -1234,8 +1241,7 @@ bool parametric_list_based::exec(
          const auto calls = bus_calls.find(slot);
          return calls != bus_calls.end() &&
                 std::any_of(calls->second.begin(), calls->second.end(), [&](const bus_call& other) {
-                   return same_resource(other.resource, access.second) &&
-                          (!may_overlap || other.fu_type != fu || other.start_slot == start_slot);
+                   return same_resource(other.resource, access.second) && !may_overlap(other);
                 });
       });
    };

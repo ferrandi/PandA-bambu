@@ -441,6 +441,10 @@ extern "C" int lp_sum(const int in[N], int a, int n)
    const int y = in[(x + a) & (N - 1)];
    const int z = in[(y + a) & (N - 1)];
    return acc ^ (x + 3 * y + 5 * z);
+#elif defined(LP_CALLEE_SHARED_INSTANCES)
+   /* With two instances of fp_kernel (-Cfp_kernel=2) the calls can start less than 3 cycles apart: the loads of an
+    * instance must not fall in the same cycle as those of the other one */
+   return fp_kernel(in, a, n) ^ (fp_kernel(in + 9, n + 5, n - 1) * 7);
 #elif defined(LP_CALLEE_SHARED_NESTED)
    /* fp_outer uses the bus only in one cycle out of 2, although its call of fp_inner lasts longer: the II stays 2 */
    int acc = 0;
