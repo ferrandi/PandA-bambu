@@ -1256,6 +1256,16 @@ bool parametric_list_based::exec(
                             [&](const bus_call& call) { return same_resource(call.resource, access.second); });
       });
    };
+   /// the calls of each pipelined function that access memory and are still to be scheduled
+   std::map<unsigned int, unsigned int> pending_bus_calls;
+   for(const auto v : operations)
+   {
+      const auto fu = HLS->allocation_information->GetFuType(v);
+      if(PipelinedFunctionII(v, fu) > 1U && is_pipelined_bus_call(v, fu))
+      {
+         ++pending_bus_calls[fu];
+      }
+   }
    while((schedule.num_scheduled() - already_sch) != operations_number)
    {
       used_resources.init(current_cycle - initialCycle, LP_II);
@@ -1286,6 +1296,8 @@ bool parametric_list_based::exec(
 
       /// Adding information about operation still live
       std::set<unsigned int> out_of_phase_units;
+      /// the same, also within the first II cycles of the running call, when only another instance can take a start
+      std::set<unsigned int> out_of_phase_instances;
       /// The functions shared through the proxies that the calls still running use (see SharedFunctionsOverlap): those
       /// that a running call calls in turn, at cycles not known here, and those called directly, unless their II is 1
       std::map<std::string, std::set<std::string>> shared_in_callers;
@@ -1387,10 +1399,13 @@ bool parametric_list_based::exec(
             /// multiple of II after it. Its latency is a multiple of II, also with the step that registers its
             /// inputs, so it is idle, back in its first state, once the call has ended. Only the start is forbidden:
             /// the unit is not busy (see PipelinedFunctionII).
-            if(PipelinedFunctionII(*live_vertex_it, fu_name) > 1u && current_cycle >= II + live_start_cycle &&
-               (current_cycle - live_start_cycle) % II != 0)
+            if(PipelinedFunctionII(*live_vertex_it, fu_name) > 1u && (current_cycle - live_start_cycle) % II != 0)
             {
-               out_of_phase_units.insert(fu_name);
+               out_of_phase_instances.insert(fu_name);
+               if(current_cycle >= II + live_start_cycle)
+               {
+                  out_of_phase_units.insert(fu_name);
+               }
             }
             if(live_vertex_type & TYPE_EXTERNAL)
             {
@@ -1508,9 +1523,14 @@ bool parametric_list_based::exec(
                   /// The II of a pipelined loop is a multiple of phase_II, so the starts of the next iterations keep
                   /// the phase of the starts of this one: all the calls of the function must have the same phase.
                   /// Otherwise the loop stalls the function in a pattern, and then calls it only once per iteration.
+                  /// Outside these loops another instance of the function could start out of phase, but then no cycle
+                  /// is in phase with both running calls and the next ones wait for their end: only the last call does.
                   const auto phase_it = start_phase.find(fu_type);
-                  if(LPBB_predicate ? (phase_it != start_phase.end() && current_cycle % phase_II != phase_it->second) :
-                                      out_of_phase_units.count(fu_type) != 0)
+                  if(LPBB_predicate ?
+                         (phase_it != start_phase.end() && current_cycle % phase_II != phase_it->second) :
+                         out_of_phase_units.count(fu_type) != 0 ||
+                             (is_pipelined_bus_call(current_vertex, fu_type) && pending_bus_calls[fu_type] > 1U &&
+                              out_of_phase_instances.count(fu_type) != 0))
                   {
                      schedulable = false;
                      INDENT_DBG_MEX(DEBUG_LEVEL_VERY_PEDANTIC, debug_level,
@@ -2142,6 +2162,10 @@ bool parametric_list_based::exec(
                if(const auto phase_II = PipelinedFunctionII(current_vertex, fu_type); phase_II > 1u)
                {
                   start_phase.emplace(fu_type, current_cycle % phase_II);
+                  if(is_pipelined_bus_call(current_vertex, fu_type))
+                  {
+                     --pending_bus_calls[fu_type];
+                  }
                }
                starting_time[current_vertex] = current_starting_time;
                if(!is_current_vertex_bounded &&
