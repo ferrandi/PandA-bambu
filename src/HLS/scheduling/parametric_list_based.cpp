@@ -3403,6 +3403,20 @@ DesignFlowStep_Status parametric_list_based::InternalExec()
    INDENT_OUT_MEX(OUTPUT_LEVEL_MINIMUM, output_level,
                   "-->Scheduling Information of function " + FB->CGetBehavioralHelper()->GetFunctionName() + ":");
 
+   /// A single-block loop that only branches to itself: it ends, if ever, inside a function that it calls. The
+   /// controller of a pipelined loop needs the exit edge.
+   const auto never_exits = [&](const LoopConstRef& loop) {
+      const auto header = loop->getHeader();
+      for(const auto& oe : bbg.out_edges(header))
+      {
+         if(bbg.target(oe) != header)
+         {
+            return false;
+         }
+      }
+      return true;
+   };
+
    /// discrepancy not supported when loop pipelining is active
    if(!HLS->Param->isOption(OPT_discrepancy) || !HLS->Param->getOption<bool>(OPT_discrepancy))
    {
@@ -3421,7 +3435,13 @@ DesignFlowStep_Status parametric_list_based::InternalExec()
                                         "block" :
                                     std::string("it contains other loops; unroll them fully to pipeline it")));
          }
-         if(loop->isPipelinable())
+         if(loop->isPipelinable() && never_exits(loop))
+         {
+            INDENT_OUT_MEX(OUTPUT_LEVEL_VERY_PEDANTIC, output_level,
+                           "---  Loop (BB" + STR(bbg.CGetNodeInfo(loop->getHeader()).block->number) +
+                               ") not considered for loop pipelining: it never exits");
+         }
+         else if(loop->isPipelinable())
          {
             if(parameters->IsParameter("LP-BB-list"))
             {
@@ -3524,6 +3544,10 @@ DesignFlowStep_Status parametric_list_based::InternalExec()
       else if(loop->numBlocks() != 1)
       {
          THROW_ERROR(request + " not possible: the loop body has " + STR(loop->numBlocks()) + " basic blocks");
+      }
+      else if(never_exits(loop))
+      {
+         THROW_ERROR(request + " not possible: the loop never exits");
       }
       else
       {
