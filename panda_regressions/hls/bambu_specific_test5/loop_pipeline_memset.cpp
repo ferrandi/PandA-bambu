@@ -82,3 +82,31 @@ extern "C" int lp_mem_disabled(int n, unsigned c)
    }
    return sum;
 }
+
+/* the memset of 1500 bytes needs a loop, so the function is not pipelined: the other one stays a loop too */
+extern "C" int lp_mem_long(int x, unsigned c)
+{
+#pragma HLS pipeline II = 8
+   int buf[256] = {0};
+   unsigned char bytes[1500] = {0};
+   bytes[x & 1023] = c;
+   buf[c & 255] = bytes[(x + 1) & 1023];
+   buf[x & 255] += c;
+   return buf[(c + 1) & 255];
+}
+
+static const int lp_mem_values[64] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20};
+
+/* a constant table copied into a part of an array, in a loop: it is not the initialization of the array, so the copy
+ * stays a loop */
+extern "C" int lp_mem_table(int n, unsigned c)
+{
+   int sum = 0;
+   for(int k = 0; k < n; ++k)
+   {
+      int buf[128];
+      __builtin_memcpy(buf, lp_mem_values, sizeof lp_mem_values);
+      sum += buf[(c + k) & 63];
+   }
+   return sum;
+}

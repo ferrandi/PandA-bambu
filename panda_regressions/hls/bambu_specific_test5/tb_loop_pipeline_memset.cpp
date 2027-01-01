@@ -13,6 +13,8 @@ extern "C" int lp_mem_struct(int x, struct lp_mem_record* out);
 extern "C" int lp_mem_interface(struct lp_mem_record out[4], int i, int x);
 extern "C" int lp_mem_move(int x, unsigned c);
 extern "C" int lp_mem_disabled(int n, unsigned c);
+extern "C" int lp_mem_long(int x, unsigned c);
+extern "C" int lp_mem_table(int n, unsigned c);
 
 int main()
 {
@@ -33,6 +35,10 @@ int main()
       }
 #elif defined(LP_MEM_DISABLED)
       sum += lp_mem_disabled(t * 3, t * 7 + 1);
+#elif defined(LP_MEM_LONG)
+      sum += lp_mem_long(t * 37 - 5, t * 3 + 1);
+#elif defined(LP_MEM_TABLE)
+      sum += lp_mem_table(t, t * 7 + 1);
 #elif defined(LP_MEM_MOVE)
       sum += lp_mem_move(t * 37 - 5, t * 3 + 1);
 #else

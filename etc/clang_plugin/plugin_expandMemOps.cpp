@@ -648,11 +648,12 @@ namespace llvm
        * loop. Arrays are copied element by element, when both sides are arrays of integers or floating point values
        * of the same size; the copy from a whole local or global object is peeled when it has few elements, otherwise
        * it is a loop. With NoLoop (the memcpy is in a pipelined function or loop, where every loop must be unrolled)
-       * it is peeled when it has at most NOLOOP_THRESHOLD elements.
+       * it is peeled when it has at most NOLOOP_THRESHOLD elements. InLoop tells whether the memcpy is in a loop.
        */
       void createMemCpyLoopKnownSizeLocal(llvm::Instruction* InsertBefore, llvm::Value* src_addr, llvm::Value* dst_addr,
                                           llvm::ConstantInt* CopyLen, unsigned src_align, unsigned dst_align,
-                                          bool src_volatile, bool dst_volatile, const llvm::DataLayout* DL, bool NoLoop)
+                                          bool src_volatile, bool dst_volatile, const llvm::DataLayout* DL, bool NoLoop,
+                                          bool InLoop)
       {
          LLVM_DEBUG(llvm::dbgs() << "src: align: " << src_align << ", volatile: " << src_volatile << "\n");
          LLVM_DEBUG(llvm::dbgs() << "dst: align: " << dst_align << ", volatile: " << dst_volatile << "\n");
@@ -750,16 +751,17 @@ namespace llvm
 #endif
          // Peel the copy from a whole local or global object into a non-global destination, only when it has few
          // elements: longer copies stay a loop, also from a constant global. The copy of a constant global into a
-         // local object that is only read afterwards is peeled whatever its length: bambu turns these stores of
-         // constants into the initialization of the memory.
+         // whole local object that is only read afterwards is peeled whatever its length, unless it is in a loop:
+         // bambu turns these stores of constants into the initialization of the memory.
          const auto src_base = src_addr->stripPointerCasts();
          const auto dst_base = dst_addr->stripPointerCasts();
          const auto srcIsAlloca = llvm::isa<llvm::AllocaInst>(src_base);
          const auto srcGlobal = llvm::isa<llvm::GlobalVariable>(src_base);
          llvm::SmallPtrSet<const llvm::Value*, 16> Visited;
          const auto fromConstant = srcGlobal && llvm::cast<llvm::GlobalVariable>(src_base)->isConstant();
-         do_unrolling &= LoopEndCount <= PEEL_THRESHOLD || (fromConstant && llvm::isa<llvm::AllocaInst>(dst_base) &&
-                                                            isOnlyRead(dst_base, InsertBefore, Visited));
+         do_unrolling &= LoopEndCount <= PEEL_THRESHOLD ||
+                         (fromConstant && !InLoop && isWholeLocalObject(dst_base, CopyLen->getZExtValue(), DL) &&
+                          isOnlyRead(dst_base, InsertBefore, Visited));
 
          // At least the alignment of the type, but the one of the object when it is greater: with -m32 a 64-bit integer
          // is aligned to 4, also in an array aligned to 8
@@ -922,7 +924,16 @@ namespace llvm
          return true;
       }
 
-      /// Whether the object at Addr is only read, also by the functions it is passed to, apart from the intrinsic Copy
+      /// Whether V is a local variable of Size bytes
+      static bool isWholeLocalObject(const llvm::Value* V, uint64_t Size, const llvm::DataLayout* DL)
+      {
+         const auto AI = llvm::dyn_cast<llvm::AllocaInst>(V);
+         return AI && !AI->isArrayAllocation() &&
+                static_cast<uint64_t>(DL->getTypeAllocSize(AI->getAllocatedType())) == Size;
+      }
+
+      /// Whether the object at Addr is only read, also by the functions it is passed to, apart from the intrinsic Copy.
+      /// A volatile read does not count: bambu keeps the writes before it.
       static bool isOnlyRead(const llvm::Value* Addr, const llvm::Instruction* Copy,
                              llvm::SmallPtrSetImpl<const llvm::Value*>& Visited)
       {
@@ -932,8 +943,16 @@ namespace llvm
          }
          for(const auto U : Addr->users())
          {
-            if(U == Copy || llvm::isa<llvm::LoadInst>(U))
+            if(U == Copy)
             {
+               continue;
+            }
+            if(const auto LI = llvm::dyn_cast<llvm::LoadInst>(U))
+            {
+               if(LI->isVolatile())
+               {
+                  return false;
+               }
                continue;
             }
             if(llvm::isa<llvm::BitCastInst>(U) || llvm::isa<llvm::GetElementPtrInst>(U))
@@ -988,6 +1007,57 @@ namespace llvm
          }
       }
 
+      /// Size of the stores of a memset of Len bytes that is not set field by field
+      uint64_t getMemsetStoreSize(llvm::MemSetInst* Memset, uint64_t Len, const llvm::DataLayout* DL)
+      {
+         // A volatile memset keeps writing bytes: the number and the size of its accesses do not change
+         if(Memset->isVolatile() || !llvm::isa<llvm::ConstantInt>(Memset->getValue()))
+         {
+            return 1;
+         }
+         const auto dst_addr = Memset->getRawDest();
+         const auto DstAlign = getDestAlignLocal(Memset, DL);
+         auto NoPointer = true;
+         auto StoreSize = getAccessedElementSize(dst_addr, Len, DL, NoPointer);
+         if(StoreSize == 0 || StoreSize > 8 || !llvm::isPowerOf2_64(StoreSize))
+         {
+            StoreSize = std::min<uint64_t>(DstAlign, 8);
+         }
+         // An object that is not local or global may be an interface, which takes only aligned accesses
+         if(!pointsIntoLocalOrGlobal(dst_addr))
+         {
+            StoreSize = std::min<uint64_t>(StoreSize, DstAlign);
+         }
+         while(StoreSize > 1 && Len % StoreSize != 0)
+         {
+            StoreSize /= 2;
+         }
+         return std::max<uint64_t>(StoreSize, 1);
+      }
+
+      /// Whether the expansion of a memory intrinsic has a loop also in pipelined code
+      bool alwaysNeedsLoop(llvm::MemIntrinsic* MemCall, const llvm::DataLayout* DL)
+      {
+         const auto ConstLen = llvm::dyn_cast<llvm::ConstantInt>(MemCall->getLength());
+         // no access is wider than 8 bytes
+         if(!ConstLen || ConstLen->getValue().ugt(8 * NOLOOP_THRESHOLD))
+         {
+            return true;
+         }
+         const auto Len = ConstLen->getZExtValue();
+         if(const auto Memset = llvm::dyn_cast<llvm::MemSetInst>(MemCall))
+         {
+            return Len / getMemsetStoreSize(Memset, Len, DL) > NOLOOP_THRESHOLD;
+         }
+         const auto Transfer = llvm::cast<llvm::MemTransferInst>(MemCall);
+         const auto IsMove = llvm::isa<llvm::MemMoveInst>(MemCall);
+         bool Optimize = false;
+         const auto OpSize = getLoopOperandSizeInBytesLocal(getMemcpyLoopLoweringTypeLocal(
+             MemCall->getContext(), ConstLen, getSourceAlignLocal(Transfer, DL), getDestAlignLocal(Transfer, DL),
+             Transfer->getRawSource(), Transfer->getRawDest(), DL, Transfer->isVolatile(), Optimize));
+         return (IsMove && Transfer->isVolatile()) || Len / OpSize + (IsMove ? Len % OpSize : 0) > NOLOOP_THRESHOLD;
+      }
+
       /**
        * Expands a memset. A constant byte set over a constant length is stored with the size of the elements of the
        * destination, so that the destination keeps being accessed with one data size; when they are not known, with
@@ -1022,27 +1092,7 @@ namespace llvm
                }
                else
                {
-                  auto NoPointer = true;
-                  StoreSize = getAccessedElementSize(dst_addr, Len, DL, NoPointer);
-                  if(StoreSize == 0 || StoreSize > 8 || !llvm::isPowerOf2_64(StoreSize))
-                  {
-                     StoreSize = std::min<uint64_t>(DstAlign, 8);
-                  }
-                  // An object that is not local or global may be an interface, which takes only aligned accesses
-                  if(!pointsIntoLocalOrGlobal(dst_addr))
-                  {
-                     StoreSize = std::min<uint64_t>(StoreSize, DstAlign);
-                  }
-                  // A volatile memset keeps writing bytes: the number and the size of its accesses do not change
-                  if(IsVolatile)
-                  {
-                     StoreSize = 1;
-                  }
-                  while(StoreSize > 1 && Len % StoreSize != 0)
-                  {
-                     StoreSize /= 2;
-                  }
-                  StoreSize = std::max<uint64_t>(StoreSize, 1);
+                  StoreSize = getMemsetStoreSize(Memset, Len, DL);
                   if(NoLoop && Len / StoreSize <= NOLOOP_THRESHOLD)
                   {
                      getUniformPieces(Len, StoreSize, Pieces);
@@ -1265,6 +1315,7 @@ namespace llvm
             // every loop there must be unrolled, and these loops are created after the unrolling. Decided before the
             // CFG changes.
             llvm::SmallVector<bool, 4> NoLoop;
+            llvm::SmallVector<bool, 4> InLoop;
             if(!MemCalls.empty())
             {
                llvm::DominatorTree DT(F);
@@ -1273,13 +1324,11 @@ namespace llvm
                // is not pipelined by bambu: its intrinsics are expanded as in any other function.
                const auto FunctionPipelined =
                    isPipelinedFunction(F, PipelinedFunctions, AllPipelined) && LI.empty() &&
-                   std::none_of(MemCalls.begin(), MemCalls.end(), [](const llvm::MemIntrinsic* MemCall) {
-                      const auto Len = llvm::dyn_cast<llvm::ConstantInt>(MemCall->getLength());
-                      // no access is wider than 8 bytes
-                      return !Len || Len->getValue().ugt(8 * NOLOOP_THRESHOLD);
-                   });
+                   std::none_of(MemCalls.begin(), MemCalls.end(),
+                                [&](llvm::MemIntrinsic* MemCall) { return alwaysNeedsLoop(MemCall, DL); });
                for(auto MemCall : MemCalls)
                {
+                  InLoop.push_back(LI.getLoopFor(MemCall->getParent()) != nullptr);
                   NoLoop.push_back(FunctionPipelined || isInPipelinedLoop(LI.getLoopFor(MemCall->getParent())));
                   LLVM_DEBUG(if(NoLoop.back()) llvm::dbgs() << "    in pipelined code: expanded without loops\n");
                }
@@ -1299,7 +1348,7 @@ namespace llvm
                      createMemCpyLoopKnownSizeLocal(Memcpy, Memcpy->getRawSource(), Memcpy->getRawDest(), CI,
                                                     getSourceAlignLocal(Memcpy, DL), getDestAlignLocal(Memcpy, DL),
                                                     Memcpy->isVolatile(), Memcpy->isVolatile(), DL,
-                                                    NoLoop[MemCallIndex]);
+                                                    NoLoop[MemCallIndex], InLoop[MemCallIndex]);
                      do_erase = true;
                      res = true;
                   }
