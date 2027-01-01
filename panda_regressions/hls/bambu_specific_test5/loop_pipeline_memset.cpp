@@ -68,3 +68,17 @@ extern "C" int lp_mem_move(int x, unsigned c)
    __builtin_memmove(buf + 1, buf, 3 * sizeof(int));
    return buf[(c + 1) & 3] + buf[x & 3];
 }
+
+/* the loop keeps the function from being pipelined: the memset stays a loop too, instead of 256 stores */
+extern "C" int lp_mem_disabled(int n, unsigned c)
+{
+#pragma HLS pipeline II = 8
+   int buf[256] = {0};
+   int sum = 0;
+   for(unsigned k = 0; k < n + 5u; ++k)
+   {
+      buf[(n * k) & 255] += k;
+      sum += buf[(k * c) & 255];
+   }
+   return sum;
+}
