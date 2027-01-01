@@ -485,7 +485,18 @@ std::deque<bit_lattice> Bit_Value::backward_transfer(const assign_stmt* ga, cons
             }
             if(lhs_size > op_size)
             {
-               if(op_size < 32 && op_size > 1)
+               if(op_signed)
+               {
+                  // The bits above the operand are copies of its sign: it is needed when any of them is.
+                  auto sign_bit = bit_lattice::X;
+                  while(res.size() > op_size)
+                  {
+                     sign_bit = bit_inf(sign_bit, res.front());
+                     res.pop_front();
+                  }
+                  res.front() = bit_inf(sign_bit, res.front());
+               }
+               else if(op_size < 32 && op_size > 1)
                {
                   const auto sign_bit = res.front();
                   res.pop_front();
