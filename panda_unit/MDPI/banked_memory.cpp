@@ -18,6 +18,9 @@ static void check(bool condition, const char* message)
 
 int main()
 {
+   // multiple_omp ends its fixed-address storage with a char at offset 3072.
+   check(__m_banked_padding(3073, 4) == 3, "float argument after a byte is misaligned");
+   check(__m_banked_padding(3076, 4) == 0, "aligned argument moved");
    const size_t sizes[] = {1, 7, 8, 9, 17, 31, 32, 33, 65};
    const unsigned counts[] = {1, 2, 3, 5, 8};
    const unsigned chunks[] = {8, 64, 1024};
@@ -40,22 +43,31 @@ int main()
             size_t required[8] = {}, used[8] = {};
             char* banks[8] = {};
             char* objects[9];
-            size_t aligned[9];
+            size_t padding[9], aligned[9];
             std::vector<unsigned char> expected[8];
             size_t global_offset = 0;
             for(unsigned obj = 0; obj < 9; ++obj)
             {
                const size_t size = sizes[obj];
-               aligned[obj] = ((size + align - 1) / align) * align;
+               // The first object models a fixed-address byte, followed by aligned arguments.
+               const unsigned alignment = obj == 0 ? 1 : align;
+               padding[obj] = __m_banked_padding(global_offset, alignment);
+               aligned[obj] = size + __m_banked_padding(size, alignment);
                // Exact-size allocations expose even one-byte source overreads under ASan.
                objects[obj] = static_cast<char*>(std::malloc(size));
                for(size_t i = 0; i < size; ++i)
                {
                   objects[obj][i] = static_cast<char>((obj * 37 + i) & 255);
                }
-               __m_banked_reserve(aligned[obj], ids, count, chunk, &selector, &partial, required);
+               __m_banked_reserve(padding[obj] + aligned[obj], ids, count, chunk, &selector, &partial, required);
                // Independent bytewise reference based on the logical address, including padding.
-               for(size_t i = 0; i < aligned[obj]; ++i, ++global_offset)
+               while(global_offset % alignment)
+               {
+                  const unsigned bank = ids[(global_offset / chunk) % effective % count];
+                  expected[bank].push_back(0);
+                  ++global_offset;
+               }
+               for(size_t i = 0; i < ((size + alignment - 1) / alignment) * alignment; ++i, ++global_offset)
                {
                   const unsigned bank = ids[(global_offset / chunk) % effective % count];
                   expected[bank].push_back(i < size ? (obj * 37 + i) & 255 : 0);
@@ -71,6 +83,7 @@ int main()
             partial = selector = 0;
             for(unsigned obj = 0; obj < 9; ++obj)
             {
+               __m_banked_transfer(padding[obj], 0, nullptr, banks, ids, count, chunk, &selector, &partial, used, 0);
                __m_banked_transfer(aligned[obj], sizes[obj], objects[obj], banks, ids, count, chunk, &selector,
                                    &partial, used, 0);
             }
@@ -92,6 +105,7 @@ int main()
             partial = selector = 0;
             for(unsigned obj = 0; obj < 9; ++obj)
             {
+               __m_banked_transfer(padding[obj], 0, nullptr, banks, ids, count, chunk, &selector, &partial, used, 1);
                __m_banked_transfer(aligned[obj], sizes[obj], objects[obj], banks, ids, count, chunk, &selector,
                                    &partial, used, 1);
                for(size_t i = 0; i < sizes[obj]; ++i)

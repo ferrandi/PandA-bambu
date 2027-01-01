@@ -25,6 +25,12 @@ static inline int __m_banked_space_fits(size_t chunks, size_t chunk_size, size_t
    return chunk_size != 0 && chunks <= capacity / chunk_size;
 }
 
+static inline size_t __m_banked_padding(size_t address, size_t alignment)
+{
+   const size_t remainder = address % alignment;
+   return remainder ? alignment - remainder : 0;
+}
+
 static inline void __m_banked_reserve(size_t memory_size, const unsigned* banks, unsigned bank_count,
                                       unsigned chunk_size, unsigned* selector, unsigned* partial,
                                       size_t* required_chunks)
