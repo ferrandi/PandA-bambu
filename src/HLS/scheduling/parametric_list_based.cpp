@@ -3393,6 +3393,7 @@ DesignFlowStep_Status parametric_list_based::InternalExec()
    auto ctrl_steps = 0u;
    /// compute single basic loop pipelinable
    CustomUnorderedSet<OpGraph::vertex_descriptor> LPBB;
+   CustomUnorderedSet<OpGraph::vertex_descriptor> EndlessLPBB;
    CustomUnorderedMap<OpGraph::vertex_descriptor, unsigned> tabu_table_dummy;
    std::vector<std::pair<OpGraph::vertex_descriptor, OpGraph::vertex_descriptor>> emptyVector;
 
@@ -3404,12 +3405,14 @@ DesignFlowStep_Status parametric_list_based::InternalExec()
                   "-->Scheduling Information of function " + FB->CGetBehavioralHelper()->GetFunctionName() + ":");
 
    /// A single-block loop that only branches to itself: it ends, if ever, inside a function that it calls. The
-   /// controller of a pipelined loop needs the exit edge.
+   /// controller of a pipelined loop needs the exit edge. The graph with the feedback edges is used, because the exit
+   /// of an inner loop can be the back edge of the loop around it.
+   const auto fbbg = FB->GetBBGraph(FunctionBehavior::FBB);
    const auto never_exits = [&](const LoopConstRef& loop) {
       const auto header = loop->getHeader();
-      for(const auto& oe : bbg.out_edges(header))
+      for(const auto& oe : fbbg.out_edges(header))
       {
-         if(bbg.target(oe) != header)
+         if(fbbg.target(oe) != header)
          {
             return false;
          }
@@ -3435,7 +3438,8 @@ DesignFlowStep_Status parametric_list_based::InternalExec()
                                         "block" :
                                     std::string("it contains other loops; unroll them fully to pipeline it")));
          }
-         if(loop->isPipelinable() && never_exits(loop))
+         if(loop->isPipelinable() && never_exits(loop) &&
+            bbg.CGetNodeInfo(loop->getHeader()).block->pipeline_conf.mode == bloc::PipelineMode::None)
          {
             INDENT_OUT_MEX(OUTPUT_LEVEL_VERY_PEDANTIC, output_level,
                            "---  Loop (BB" + STR(bbg.CGetNodeInfo(loop->getHeader()).block->number) +
@@ -3443,6 +3447,11 @@ DesignFlowStep_Status parametric_list_based::InternalExec()
          }
          else if(loop->isPipelinable())
          {
+            if(never_exits(loop))
+            {
+               /// requested by the user: an error only if its pipeline would be faster than the plain schedule
+               EndlessLPBB.insert(loop->getHeader());
+            }
             if(parameters->IsParameter("LP-BB-list"))
             {
                auto LP_BB_list = parameters->GetParameter<std::string>("LP-BB-list");
@@ -3544,10 +3553,6 @@ DesignFlowStep_Status parametric_list_based::InternalExec()
       else if(loop->numBlocks() != 1)
       {
          THROW_ERROR(request + " not possible: the loop body has " + STR(loop->numBlocks()) + " basic blocks");
-      }
-      else if(never_exits(loop))
-      {
-         THROW_ERROR(request + " not possible: the loop never exits");
       }
       else
       {
@@ -3797,6 +3802,13 @@ DesignFlowStep_Status parametric_list_based::InternalExec()
          std::vector<std::pair<OpGraph::vertex_descriptor, OpGraph::vertex_descriptor>> toBeScheduled;
          auto doLP = false;
          doLP = compute_minmaxII(bb_operations, operations, ctrl_steps, BBI.block->number, minII, maxII, toBeScheduled);
+         if(doLP && EndlessLPBB.count(vi) && !FB->is_function_pipelined())
+         {
+            THROW_ERROR("Loop pipelining" +
+                        (LPMode == bloc::PipelineMode::Fixed ? " with II=" + STR(BBI.block->pipeline_conf.ii) : "") +
+                        " requested by the user for loop (BB" + STR(BBI.block->number) +
+                        ") not possible: the loop never exits");
+         }
          /// false when minII >= maxII: pipelining cannot beat the plain schedule, which is kept
          if(!doLP && LPMode != bloc::PipelineMode::None && !FB->is_function_pipelined())
          {

@@ -16,7 +16,7 @@ __attribute__((noinline)) void lp_endless_check(int value)
 
 /* The loop is one basic block that only branches to itself: the program ends inside the function that it calls. The
    controller of a pipelined loop needs an exit, so without a request the loop is not pipelined, and with one bambu
-   stops. */
+   stops, unless the plain schedule is already as fast as the pipeline. */
 __attribute__((noinline)) void lp_endless(int value)
 {
    while(1)
