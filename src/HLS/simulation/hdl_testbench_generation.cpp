@@ -203,6 +203,9 @@ DesignFlowStep_Status HDLTestbenchGeneration::Exec()
            "\"\"");
    tb_fsm->SetParameter("RESET_ACTIVE", parameters->getOption<bool>(OPT_reset_level) ? "1" : "0");
    tb_fsm->SetParameter("CLOCK_PERIOD", "2.0");
+   if(parameters->getOption<bool>(OPT_enable_ramulator))
+      tb_fsm->SetParameter("RAMULATOR_PERIOD_PS",
+                           std::to_string(parameters->getOption<double>(OPT_clock_period) * 1000.0));
    tb_fsm->SetParameter("MAX_SIM_CYCLES", parameters->getOption<std::string>(OPT_max_sim_cycles));
    const auto fsm_clock = tb_fsm->find_member(CLOCK_PORT_NAME, port_o_K, tb_fsm);
    tb_top->add_connection(clock_port, fsm_clock);
@@ -330,8 +333,9 @@ DesignFlowStep_Status HDLTestbenchGeneration::Exec()
    if(ramulator_memory)
    {
       const auto model = resolve_ramulator_model(parameters);
-      const char* names[] = {"READ_FORWARD", "WRITE_FORWARD", "READ_RETURN", "WRITE_RETURN"};
-      for(size_t i = 0; i < model.cycles.size(); ++i) tb_mem->SetParameter(names[i], std::to_string(model.cycles[i]));
+      const char* names[] = {"READ_FORWARD_FS", "WRITE_FORWARD_FS", "READ_RETURN_FS", "WRITE_RETURN_FS"};
+      for(size_t i = 0; i < model.delay_fs.size(); ++i)
+         tb_mem->SetParameter(names[i], "64'd" + std::to_string(model.delay_fs[i]));
    }
    // The testbench is Verilog even when the kernel uses another HDL. ModelSim
    // rejects unsized decimal literals that exceed 32 bits.
@@ -998,7 +1002,11 @@ typedef int unsigned ptr_t;
       tb_writer->write("`ifndef VERILATOR\n");
       tb_writer->write("module clocked_" CST_STR_BAMBU_TESTBENCH ";\n");
       tb_writer->write(STR(STD_OPENING_CHAR));
-      tb_writer->write("parameter HALF_CLOCK_PERIOD=1.0;\n");
+      if(parameters->getOption<bool>(OPT_enable_ramulator))
+         tb_writer->write("parameter HALF_CLOCK_PERIOD=" +
+                          std::to_string(parameters->getOption<double>(OPT_clock_period) / 2.0) + ";\n");
+      else
+         tb_writer->write("parameter HALF_CLOCK_PERIOD=1.0;\n");
       tb_writer->write("\nreg " CLOCK_PORT_NAME ";\n");
       tb_writer->write("initial " CLOCK_PORT_NAME " = 1;\n");
       tb_writer->write("always # HALF_CLOCK_PERIOD " CLOCK_PORT_NAME " = !" CLOCK_PORT_NAME ";\n\n");

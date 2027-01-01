@@ -41,7 +41,14 @@ if [ "x$(bambu_results /application/backend@vcd)" != "x" ]; then
 else
   VPPFLAGS+=" --x-assign fast --x-initial fast --noassert"
 fi
-if test ${VERILATOR_VERSION} -ge 5; then
+if $(bambu_results /application/testbench@ramulator) ; then
+  if test ${VERILATOR_VERSION} -lt 5; then
+    echo "Ramulator co-simulation requires Verilator 5 with timing support" >&2
+    return 1
+  fi
+  VPPFLAGS+=" --timing"
+  OPT+=" -DBAMBU_RAMULATOR_PERIOD_PS=$(bambu_results /application/target@period_ps)"
+elif test ${VERILATOR_VERSION} -ge 5; then
   VPPFLAGS+=" --no-timing"
 fi
 

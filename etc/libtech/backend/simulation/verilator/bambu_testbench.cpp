@@ -1,4 +1,9 @@
 #include <memory>
+#ifdef BAMBU_RAMULATOR_PERIOD_PS
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#endif
 
 #ifndef CLOCK_PORT_NAME
 #error CLOCK_PORT_NAME must be defined
@@ -44,14 +49,37 @@ int main(int argc, char** argv, char** env)
    tfp->open(VCD_OUT_FILENAME);
 #endif
    top->CLOCK_PORT_NAME = 1;
+#ifdef BAMBU_RAMULATOR_PERIOD_PS
+   const long double half_period = BAMBU_RAMULATOR_PERIOD_PS * 0.5L *
+                                   std::pow(10.0L, -12 - Verilated::timeprecision());
+   if(half_period < 1)
+   {
+      std::fprintf(stderr, "Accelerator half-period is below the simulator time precision\n");
+      return 1;
+   }
+   vluint64_t clock_edge = 0, clock_edges = 0;
+#endif
    while(!Verilated::gotFinish())
    {
+#ifdef BAMBU_RAMULATOR_PERIOD_PS
+      Verilated::time(main_time);
+      if(main_time == clock_edge)
+      {
+         top->CLOCK_PORT_NAME = !top->CLOCK_PORT_NAME;
+         clock_edge = static_cast<vluint64_t>(std::llround(++clock_edges * half_period));
+      }
+#else
       top->CLOCK_PORT_NAME = !top->CLOCK_PORT_NAME;
+#endif
       top->eval();
 #if VM_TRACE
       tfp->dump(main_time);
 #endif
+#ifdef BAMBU_RAMULATOR_PERIOD_PS
+      main_time = top->eventsPending() ? std::min(clock_edge, top->nextTimeSlot()) : clock_edge;
+#else
       main_time += HALF_CLOCK_PERIOD;
+#endif
    }
 #if VM_TRACE
    tfp->dump(main_time);

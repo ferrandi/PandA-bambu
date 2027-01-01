@@ -121,11 +121,12 @@ def parallelism(path, banks=4, minimum_parallel=2, minimum_banks=2):
 
 
 def memory_isolation(log, expected_active, accelerator_cycles=None):
-    """Require independent backend activity and one shared accelerator time base."""
+    """Require independent backend activity and a shared time base."""
     pattern = (r"\[MDPI-MEMORY\] ID=(\d+),CYCLES=(\d+),DRAM_TICKS=(\d+),"
-               r"READS=(\d+),COMPLETED=(\d+),WRITES=(\d+)")
+               r"READS=(\d+),COMPLETED=(\d+),WRITES=(\d+)(?:,TIMEBASE=(DRAM|ACCELERATOR))?")
+    records = re.findall(pattern, log)
     memories = [dict(zip(("id", "cycles", "dram_ticks", "reads", "completed", "writes"),
-                         map(int, match))) for match in re.findall(pattern, log)]
+                         map(int, match[:-1]))) for match in records]
     if not memories or len({m["id"] for m in memories}) != len(memories):
         raise ValueError("missing or duplicate independent memory backend summaries")
     initialized = list(map(int, re.findall(r"Ramulator2 successfully initialized for interface (\d+)", log)))
@@ -134,21 +135,28 @@ def memory_isolation(log, expected_active, accelerator_cycles=None):
     active = [m for m in memories if m["reads"] or m["writes"]]
     if len(active) != expected_active or any(m["reads"] and m["completed"] == 0 for m in active):
         raise ValueError(f"expected {expected_active} independent active memories with completed reads or writes: {memories}")
-    if len({m["cycles"] for m in memories}) != 1 or memories[0]["cycles"] <= 0:
+    time_bases = {match[-1] or "ACCELERATOR" for match in records}
+    if len(time_bases) != 1 or len({m["cycles"] for m in memories}) != 1 or memories[0]["cycles"] <= 0:
         raise ValueError(f"independent memories do not share accelerator time: {memories}")
-    # The posedge-only clock includes at most two setup/terminal sampling edges
-    # outside the reported kernel interval. Every backend must still have exactly
-    # the same time and exactly floor(cycles * accelerator_period / DRAM_period) ticks.
-    if accelerator_cycles is not None and not -2 <= accelerator_cycles - memories[0]["cycles"] <= 2:
-        raise ValueError(f"memory time disagrees with simulated accelerator cycles: {memories}")
+    native_ticks = "DRAM" in time_bases
     clock_records = re.findall(r"\[MDPI-CLOCK\] ID=(\d+),ACCELERATOR_PERIOD_FS=(\d+),DRAM_PERIOD_FS=(\d+)", log)
     clocks = {int(idx): (int(accelerator), int(dram)) for idx, accelerator, dram in clock_records}
     if len(clocks) != len(clock_records) or set(clocks) != {m["id"] for m in memories}:
         raise ValueError("missing or duplicate memory clock periods")
     for memory in memories:
         accelerator, dram = clocks[memory["id"]]
-        if min(accelerator, dram) <= 0 or memory["dram_ticks"] != memory["cycles"] * accelerator // dram:
+        if min(accelerator, dram) <= 0:
             raise ValueError(f"memory clock advanced incorrectly: {memories}")
+        cycles = memory["cycles"]
+        expected_ticks = cycles if native_ticks else cycles * accelerator // dram
+        if memory["dram_ticks"] != expected_ticks:
+            raise ValueError(f"memory clock advanced incorrectly: {memories}")
+        # Account for the setup and terminal accelerator edges and for the
+        # last partial memory period at simulation termination.
+        elapsed_fs = cycles * (dram if native_ticks else accelerator)
+        if (accelerator_cycles is not None and
+                abs(elapsed_fs - accelerator_cycles * accelerator) > 2 * accelerator + (dram if native_ticks else 0)):
+            raise ValueError(f"memory time disagrees with simulated accelerator cycles: {memories}")
     return memories
 
 

@@ -39,6 +39,14 @@ class EvidenceChecks(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "share accelerator time"):
             memory_isolation(first + second.replace("CYCLES=100", "CYCLES=200"), 2)
 
+    def test_native_clock_can_stop_between_accelerator_edges(self):
+        log = ("Ramulator2 successfully initialized for interface 3\n"
+               "[MDPI-CLOCK] ID=3,ACCELERATOR_PERIOD_FS=5000,DRAM_PERIOD_FS=3000\n"
+               "[MDPI-MEMORY] ID=3,CYCLES=166,DRAM_TICKS=166,READS=20,COMPLETED=20,WRITES=0,TIMEBASE=DRAM\n")
+        self.assertEqual(len(memory_isolation(log, 1, 100)), 1)
+        with self.assertRaisesRegex(ValueError, "clock advanced incorrectly"):
+            memory_isolation(log.replace("TICKS=166", "TICKS=266"), 1, 100)
+
     def test_hbm_indices_are_reproducible_race_free_permutations(self):
         with tempfile.TemporaryDirectory() as temporary:
             first, second = Path(temporary) / 'first.xml', Path(temporary) / 'second.xml'

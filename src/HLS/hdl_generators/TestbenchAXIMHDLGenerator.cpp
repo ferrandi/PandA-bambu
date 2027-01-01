@@ -177,8 +177,8 @@ void TestbenchAXIMHDLGenerator::InternalExec(std::ostream& out, structural_objec
       const auto model = resolve_ramulator_model(HLSMgr->get_parameter());
       static unsigned int axi_port_id_counter = 0;
       out << "TestbenchMEMAXIRamulatorIntegrated #(.index(index),\n"
-          << ".READ_FORWARD(" << model.cycles[0] << "), .WRITE_FORWARD(" << model.cycles[1] << "),\n"
-          << ".READ_RETURN(" << model.cycles[2] << "), .WRITE_RETURN(" << model.cycles[3] << "),\n"
+          << ".READ_FORWARD_FS(64'd" << model.delay_fs[0] << "), .WRITE_FORWARD_FS(64'd" << model.delay_fs[1] << "),\n"
+          << ".READ_RETURN_FS(64'd" << model.delay_fs[2] << "), .WRITE_RETURN_FS(64'd" << model.delay_fs[3] << "),\n"
           << ".AXI_PORT_ID(" << axi_port_id_counter++ << "),\n"
           << ".QUEUE_SIZE(" << (HLSMgr->get_parameter()->getOption<unsigned int>(OPT_tb_queue_size) + 1) << "),\n"
           << ".BITSIZE_bid(BITSIZE_" << port_prefix << "_bid),\n"

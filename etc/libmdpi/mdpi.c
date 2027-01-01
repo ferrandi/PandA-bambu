@@ -430,3 +430,32 @@ void m_memory_tick(unsigned long long cycle)
    __m_memory_cycle_valid = 1;
    __m_memory_reset_sent = 0;
 }
+
+unsigned int m_memory_period_ps(void)
+{
+   unsigned int period;
+   if(!__m_memory_ready) return 0;
+   __ipc_reserve();
+   __m_ipc_operation.type = MDPI_OP_TYPE_MEM_PERIOD_PS;
+   __ipc_request();
+   __ipc_wait(MDPI_IPC_STATE_RESPONSE);
+   terminate_if_not(MDPI_OP_TYPE_MEM_PERIOD_PS);
+   period = (unsigned int)__m_ipc_operation.payload.memory_time;
+   __ipc_release();
+   return period;
+}
+
+void m_memory_tick_native(unsigned long long tick)
+{
+   if(!__m_memory_ready || (__m_memory_cycle_valid && tick == __m_memory_cycle)) return;
+   __ipc_reserve();
+   __m_ipc_operation.type = MDPI_OP_TYPE_MEM_NATIVE_TICK;
+   __m_ipc_operation.payload.memory_time = tick;
+   __ipc_request();
+   __ipc_wait(MDPI_IPC_STATE_RESPONSE);
+   terminate_if_not(MDPI_OP_TYPE_MEM_NATIVE_TICK);
+   __ipc_release();
+   __m_memory_cycle = tick;
+   __m_memory_cycle_valid = 1;
+   __m_memory_reset_sent = 0;
+}
