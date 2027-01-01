@@ -761,6 +761,15 @@ namespace llvm
          do_unrolling &= LoopEndCount <= PEEL_THRESHOLD || (fromConstant && llvm::isa<llvm::AllocaInst>(dst_base) &&
                                                             isOnlyRead(dst_base, InsertBefore, Visited));
 
+         // At least the alignment of the type, but the one of the object when it is greater: with -m32 a 64-bit integer
+         // is aligned to 4, also in an array aligned to 8
+#if PANDA_LLVM_CLANG_MAJOR < 12
+         const auto OpAlign = static_cast<unsigned>(DL->getABITypeAlignment(LoopOpType));
+#else
+         const auto OpAlign = static_cast<unsigned>(DL->getABITypeAlign(LoopOpType).value());
+#endif
+         const auto SrcOpAlign = std::max(OpAlign, static_cast<unsigned>(llvm::MinAlign(src_align, LoopOpSize)));
+         const auto DstOpAlign = std::max(OpAlign, static_cast<unsigned>(llvm::MinAlign(dst_align, LoopOpSize)));
          if((NoLoop && LoopEndCount <= NOLOOP_THRESHOLD) ||
             (do_unrolling && !src_volatile && !dst_volatile && (srcIsAlloca || srcGlobal) &&
              !llvm::isa<llvm::Constant>(dst_base) && PeelCandidate))
@@ -774,15 +783,10 @@ namespace llvm
             {
                auto* SrcGEP =
                    Builder.CreateInBoundsGEP(LoopOpType, srcAddress, llvm::ConstantInt::get(TypeOfCopyLen, LI));
-               auto* Load =
-#if PANDA_LLVM_CLANG_MAJOR <= 11
-                   Builder.CreateLoad(SrcGEP, src_volatile);
-#else
-                   Builder.CreateLoad(LoopOpType, SrcGEP, src_volatile);
-#endif
+               auto* Load = createAlignedLoadLocal(Builder, LoopOpType, SrcGEP, SrcOpAlign, src_volatile);
                auto* DstGEP =
                    Builder.CreateInBoundsGEP(LoopOpType, dstAddress, llvm::ConstantInt::get(TypeOfCopyLen, LI));
-               Builder.CreateStore(Load, DstGEP, dst_volatile);
+               createAlignedStoreLocal(Builder, Load, DstGEP, DstOpAlign, dst_volatile);
             }
          }
          else if(LoopEndCount != 0)
@@ -812,14 +816,9 @@ namespace llvm
             LoopIndex->addIncoming(llvm::ConstantInt::get(TypeOfCopyLen, 0U), PreLoopBB);
             // Loop Body
             auto* SrcGEP = LoopBuilder.CreateInBoundsGEP(LoopOpType, src_addr, LoopIndex);
-            auto* Load =
-#if PANDA_LLVM_CLANG_MAJOR <= 11
-                LoopBuilder.CreateLoad(SrcGEP, src_volatile);
-#else
-                LoopBuilder.CreateLoad(LoopOpType, SrcGEP, src_volatile);
-#endif
+            auto* Load = createAlignedLoadLocal(LoopBuilder, LoopOpType, SrcGEP, SrcOpAlign, src_volatile);
             auto* DstGEP = LoopBuilder.CreateInBoundsGEP(LoopOpType, dst_addr, LoopIndex);
-            LoopBuilder.CreateStore(Load, DstGEP, dst_volatile);
+            createAlignedStoreLocal(LoopBuilder, Load, DstGEP, DstOpAlign, dst_volatile);
 
             auto* NewIndex = LoopBuilder.CreateAdd(LoopIndex, llvm::ConstantInt::get(TypeOfCopyLen, 1U));
             LoopIndex->addIncoming(NewIndex, LoopBB);
@@ -1268,9 +1267,17 @@ namespace llvm
             llvm::SmallVector<bool, 4> NoLoop;
             if(!MemCalls.empty())
             {
-               const auto FunctionPipelined = isPipelinedFunction(F, PipelinedFunctions, AllPipelined);
                llvm::DominatorTree DT(F);
                llvm::LoopInfo LI(DT);
+               // A function that keeps a loop, its own or the one of an intrinsic that cannot be expanded without it,
+               // is not pipelined by bambu: its intrinsics are expanded as in any other function.
+               const auto FunctionPipelined =
+                   isPipelinedFunction(F, PipelinedFunctions, AllPipelined) && LI.empty() &&
+                   std::none_of(MemCalls.begin(), MemCalls.end(), [](const llvm::MemIntrinsic* MemCall) {
+                      const auto Len = llvm::dyn_cast<llvm::ConstantInt>(MemCall->getLength());
+                      // no access is wider than 8 bytes
+                      return !Len || Len->getValue().ugt(8 * NOLOOP_THRESHOLD);
+                   });
                for(auto MemCall : MemCalls)
                {
                   NoLoop.push_back(FunctionPipelined || isInPipelinedLoop(LI.getLoopFor(MemCall->getParent())));
