@@ -679,11 +679,12 @@ namespace llvm
             {
                Pieces = &DstPieces;
             }
-            // The side of unknown type may be an interface, which takes accesses of one size: fields of different
-            // sizes are copied byte by byte, still without a loop.
+            // The side of unknown type may be an interface, which takes aligned accesses of one size: fields of
+            // different sizes, or larger than the alignment of that side, are copied byte by byte, still without a
+            // loop.
             llvm::SmallVector<MemPiece, 16> BytePieces;
-            if(Pieces && (SrcLayout == AccessedLayout::Unknown || DstLayout == AccessedLayout::Unknown) &&
-               !haveSameSize(*Pieces))
+            if(Pieces && ((SrcLayout == AccessedLayout::Unknown && !canAccessUnknown(*Pieces, src_align)) ||
+                          (DstLayout == AccessedLayout::Unknown && !canAccessUnknown(*Pieces, dst_align))))
             {
                getUniformPieces(Len, 1, BytePieces);
                Pieces = Len <= FIELD_THRESHOLD ? &BytePieces : nullptr;
@@ -916,6 +917,13 @@ namespace llvm
          return true;
       }
 
+      /// Whether an object of unknown type with the given alignment can be accessed by Pieces: they have one size, not
+      /// larger than the alignment
+      static bool canAccessUnknown(const llvm::SmallVectorImpl<MemPiece>& Pieces, unsigned Align)
+      {
+         return haveSameSize(Pieces) && Pieces.front().Size <= Align;
+      }
+
       /// Pieces of Size bytes covering Len bytes
       static void getUniformPieces(uint64_t Len, uint64_t Size, llvm::SmallVectorImpl<MemPiece>& Pieces)
       {
@@ -965,6 +973,11 @@ namespace llvm
                   if(StoreSize == 0 || StoreSize > 8 || !llvm::isPowerOf2_64(StoreSize))
                   {
                      StoreSize = std::min<uint64_t>(DstAlign, 8);
+                  }
+                  // An object that is not local or global may be an interface, which takes only aligned accesses
+                  if(!pointsIntoLocalOrGlobal(dst_addr))
+                  {
+                     StoreSize = std::min<uint64_t>(StoreSize, DstAlign);
                   }
                   // A volatile memset keeps writing bytes: the number and the size of its accesses do not change
                   if(IsVolatile)
