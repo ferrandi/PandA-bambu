@@ -225,7 +225,7 @@ class CompilerWrapper
    /**
     * The options of the memory intrinsic expansion plugin: where architecture.xml is, and the functions pipelined
     * with --pipelining, whose memset and memcpy are expanded without loops.
-    * @return the options, without -mllvm
+    * @return the options, without -mllvm, quoted for the shell
     */
    std::vector<std::string> expandmemops_args() const;
 

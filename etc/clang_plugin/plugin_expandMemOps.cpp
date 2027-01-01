@@ -1157,15 +1157,15 @@ namespace llvm
          bool Optimize = false;
          const auto OpSize = getLoopOperandSizeInBytesLocal(getMemcpyLoopLoweringTypeLocal(
              Memmove->getContext(), CopyLen, src_align, dst_align, src_addr, dst_addr, DL, false, Optimize));
+         if(Len / OpSize + Len % OpSize > NOLOOP_THRESHOLD)
+         {
+            return false;
+         }
          llvm::SmallVector<MemPiece, 16> Pieces;
          getUniformPieces(Len, OpSize, Pieces);
          for(auto Offset = Len - Len % OpSize; Offset < Len; ++Offset)
          {
             Pieces.push_back({Offset, 1, nullptr});
-         }
-         if(Pieces.size() > NOLOOP_THRESHOLD)
-         {
-            return false;
          }
          LLVM_DEBUG(llvm::dbgs() << "memmove expanded into " << Pieces.size() << " loads and stores\n");
          llvm::IRBuilder<> Builder(Memmove);

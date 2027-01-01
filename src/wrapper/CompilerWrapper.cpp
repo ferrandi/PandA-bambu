@@ -2329,7 +2329,8 @@ std::string CompilerWrapper::load_plugin(const std::string& plugin_name) const
 std::vector<std::string> CompilerWrapper::expandmemops_args() const
 {
    std::vector<std::string> args;
-   args.push_back("-panda-expandmemops-outputdir=" + Param->getOption<std::string>(OPT_output_temporary_directory));
+   args.push_back(shell_escape_argument("-panda-expandmemops-outputdir=" +
+                                        Param->getOption<std::string>(OPT_output_temporary_directory)));
    if(Param->isOption(OPT_pipelining))
    {
       auto pipelined = Param->getOption<std::string>(OPT_pipelining);
@@ -2339,7 +2340,7 @@ std::vector<std::string> CompilerWrapper::expandmemops_args() const
       }
       if(!pipelined.empty())
       {
-         args.push_back("-panda-expandmemops-pipelined=" + pipelined);
+         args.push_back(shell_escape_argument("-panda-expandmemops-pipelined=" + pipelined));
       }
    }
    return args;
