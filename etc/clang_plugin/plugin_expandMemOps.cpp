@@ -31,6 +31,7 @@
 #include "plugin_includes.hpp"
 
 #include <llvm/ADT/STLExtras.h>
+#include <llvm/ADT/SmallPtrSet.h>
 #include <llvm/Analysis/TargetTransformInfo.h>
 #include <llvm/IR/Constants.h>
 #include <llvm/IR/DataLayout.h>
@@ -748,12 +749,17 @@ namespace llvm
          do_unrolling = true;
 #endif
          // Peel the copy from a whole local or global object into a non-global destination, only when it has few
-         // elements: longer copies stay a loop, also from a constant global.
+         // elements: longer copies stay a loop, also from a constant global. The copy of a constant global into a
+         // local object that is only read afterwards is peeled whatever its length: bambu turns these stores of
+         // constants into the initialization of the memory.
          const auto src_base = src_addr->stripPointerCasts();
          const auto dst_base = dst_addr->stripPointerCasts();
          const auto srcIsAlloca = llvm::isa<llvm::AllocaInst>(src_base);
          const auto srcGlobal = llvm::isa<llvm::GlobalVariable>(src_base);
-         do_unrolling &= (LoopEndCount <= PEEL_THRESHOLD);
+         llvm::SmallPtrSet<const llvm::Value*, 16> Visited;
+         const auto fromConstant = srcGlobal && llvm::cast<llvm::GlobalVariable>(src_base)->isConstant();
+         do_unrolling &= LoopEndCount <= PEEL_THRESHOLD || (fromConstant && llvm::isa<llvm::AllocaInst>(dst_base) &&
+                                                            isOnlyRead(dst_base, InsertBefore, Visited));
 
          if((NoLoop && LoopEndCount <= NOLOOP_THRESHOLD) ||
             (do_unrolling && !src_volatile && !dst_volatile && (srcIsAlloca || srcGlobal) &&
@@ -912,6 +918,55 @@ namespace llvm
             if(P.Size != Pieces.front().Size || P.Offset % P.Size != 0)
             {
                return false;
+            }
+         }
+         return true;
+      }
+
+      /// Whether the object at Addr is only read, also by the functions it is passed to, apart from the intrinsic Copy
+      static bool isOnlyRead(const llvm::Value* Addr, const llvm::Instruction* Copy,
+                             llvm::SmallPtrSetImpl<const llvm::Value*>& Visited)
+      {
+         if(!Visited.insert(Addr).second)
+         {
+            return true;
+         }
+         for(const auto U : Addr->users())
+         {
+            if(U == Copy || llvm::isa<llvm::LoadInst>(U))
+            {
+               continue;
+            }
+            if(llvm::isa<llvm::BitCastInst>(U) || llvm::isa<llvm::GetElementPtrInst>(U))
+            {
+               if(!isOnlyRead(U, Copy, Visited))
+               {
+                  return false;
+               }
+               continue;
+            }
+            if(const auto II = llvm::dyn_cast<llvm::IntrinsicInst>(U))
+            {
+               const auto MT = llvm::dyn_cast<llvm::MemTransferInst>(II);
+               if(II->getIntrinsicID() == llvm::Intrinsic::lifetime_start ||
+                  II->getIntrinsicID() == llvm::Intrinsic::lifetime_end || (MT && MT->getRawDest() != Addr))
+               {
+                  continue;
+               }
+               return false;
+            }
+            const auto CI = llvm::dyn_cast<llvm::CallInst>(U);
+            const auto Callee = CI ? CI->getCalledFunction() : nullptr;
+            if(!Callee || Callee->isDeclaration() || Callee->isVarArg())
+            {
+               return false;
+            }
+            for(const auto& Arg : Callee->args())
+            {
+               if(CI->getArgOperand(Arg.getArgNo()) == Addr && !isOnlyRead(&Arg, Copy, Visited))
+               {
+                  return false;
+               }
             }
          }
          return true;
