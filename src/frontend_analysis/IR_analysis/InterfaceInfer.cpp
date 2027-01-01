@@ -69,7 +69,9 @@
 
 #include <algorithm>
 #include <array>
+#include <deque>
 #include <limits>
+#include <map>
 #include <memory>
 #include <regex>
 #include <sstream>
@@ -196,6 +198,555 @@ namespace
       }
       bit_offset = byte_offset * 8;
       return true;
+   }
+
+   /// Closed interval of integer values; an unbounded range carries no information.
+   struct ValueRange
+   {
+      bool bounded = false;
+      integer_cst_t lo = 0;
+      integer_cst_t hi = 0;
+
+      static ValueRange Of(const integer_cst_t& low, const integer_cst_t& high)
+      {
+         ValueRange range;
+         range.bounded = low <= high;
+         range.lo = low;
+         range.hi = high;
+         return range;
+      }
+
+      bool operator==(const ValueRange& other) const
+      {
+         return bounded == other.bounded && (!bounded || (lo == other.lo && hi == other.hi));
+      }
+   };
+
+   ValueRange unionRange(const ValueRange& a, const ValueRange& b)
+   {
+      if(!a.bounded || !b.bounded)
+      {
+         return {};
+      }
+      return ValueRange::Of(std::min(a.lo, b.lo), std::max(a.hi, b.hi));
+   }
+
+   /// Floor of a / b, for b > 0.
+   integer_cst_t floorDiv(const integer_cst_t& a, const integer_cst_t& b)
+   {
+      auto q = a / b;
+      if(a < 0 && q * b != a)
+      {
+         --q;
+      }
+      return q;
+   }
+
+   /// Bit size of the integer type of node, 0 if it is not an integer.
+   unsigned long long integerBitsize(const ir_nodeConstRef& node)
+   {
+      const auto type = ir_helper::CGetType(node);
+      if(ir_helper::IsBooleanType(type))
+      {
+         return 1;
+      }
+      if(type->get_kind() != integer_ty_node_K)
+      {
+         return 0;
+      }
+      const auto bitsize = ir_helper::Size(type);
+      return bitsize <= std::numeric_limits<APInt::bw_t>::max() / 2 ? bitsize : 0;
+   }
+
+   /// Shift range by a multiple of 2^bitsize into [window_min, window_min + 2^bitsize), as the wrap-around of integer
+   /// arithmetic does; unbounded if the range crosses a wrap-around point.
+   ValueRange wrapToWindow(const ValueRange& range, unsigned long long bitsize, const integer_cst_t& window_min)
+   {
+      if(!range.bounded || !bitsize)
+      {
+         return {};
+      }
+      const auto modulus = integer_cst_t(1) << integer_cst_t(bitsize);
+      const auto shift = floorDiv(range.lo - window_min, modulus) * modulus;
+      const auto hi = range.hi - shift;
+      return hi < window_min + modulus ? ValueRange::Of(range.lo - shift, hi) : ValueRange{};
+   }
+
+   integer_cst_t signedWindowMin(unsigned long long bitsize)
+   {
+      return -(integer_cst_t(1) << integer_cst_t(bitsize - 1));
+   }
+
+   /// The values of range as the integer type of node reads them (its signedness decides the window).
+   ValueRange canonicalRange(const ValueRange& range, const ir_nodeConstRef& node)
+   {
+      const auto bitsize = integerBitsize(node);
+      if(!bitsize)
+      {
+         return {};
+      }
+      return wrapToWindow(range, bitsize, ir_helper::IsSignedIntegerType(node) ? signedWindowMin(bitsize) : 0);
+   }
+
+   /// The values of range modulo the width of the integer type of node, in the window of the type or, if the range
+   /// crosses its wrap-around point, in the window of the other signedness. Additions, subtractions, multiplications
+   /// and left shifts give the same bits for both readings.
+   ValueRange moduloRange(const ValueRange& range, const ir_nodeConstRef& node)
+   {
+      const auto canonical = canonicalRange(range, node);
+      const auto bitsize = integerBitsize(node);
+      if(canonical.bounded || bitsize < 2)
+      {
+         return canonical;
+      }
+      return wrapToWindow(range, bitsize,
+                          ir_helper::IsSignedIntegerType(node) ? integer_cst_t(0) : signedWindowMin(bitsize));
+   }
+
+   /// Range of the values an integer expression can take, from the masks, remainders and arithmetic that define it,
+   /// modulo the width of its type (see moduloRange). The type of a leaf alone never bounds it: a plain int index stays
+   /// unbounded.
+   ValueRange computeIntegerRange(const ir_nodeConstRef& node, unsigned& budget)
+   {
+      if(!budget)
+      {
+         return {};
+      }
+      --budget;
+      const auto constant_value = [](const ir_nodeConstRef& operand, integer_cst_t& value) {
+         if(operand->get_kind() != constant_int_val_node_K)
+         {
+            return false;
+         }
+         value = ir_helper::GetConstValue(operand, ir_helper::IsSignedIntegerType(operand));
+         return true;
+      };
+      // Range of operand as its own type reads it, for the operations that depend on signedness.
+      const auto canonical_operand = [&](const ir_nodeConstRef& operand) {
+         return canonicalRange(computeIntegerRange(operand, budget), operand);
+      };
+      const auto kind = node->get_kind();
+      if(kind == constant_int_val_node_K)
+      {
+         integer_cst_t value;
+         constant_value(node, value);
+         return ValueRange::Of(value, value);
+      }
+      if(kind == ssa_node_K)
+      {
+         const auto def_stmt = GetPointerS<const ssa_node>(node)->GetDefStmt();
+         if(def_stmt && def_stmt->get_kind() == assign_stmt_K)
+         {
+            return moduloRange(computeIntegerRange(GetPointerS<const assign_stmt>(def_stmt)->op1, budget), node);
+         }
+         if(def_stmt && def_stmt->get_kind() == phi_stmt_K)
+         {
+            const auto gp = GetPointerS<const phi_stmt>(def_stmt);
+            if(gp->virtual_flag || gp->CGetDefEdgesList().empty())
+            {
+               return {};
+            }
+            ValueRange result;
+            bool first = true;
+            for(const auto& def_edge : gp->CGetDefEdgesList())
+            {
+               const auto incoming = canonical_operand(def_edge.first);
+               result = first ? incoming : unionRange(result, incoming);
+               first = false;
+               if(!result.bounded)
+               {
+                  return {};
+               }
+            }
+            return result;
+         }
+         return {};
+      }
+      if(kind == nop_node_K)
+      {
+         // An integer conversion extends or truncates the value as its operand type reads it.
+         return moduloRange(canonical_operand(GetPointerS<const unary_node>(node)->op), node);
+      }
+      if(kind == select_node_K)
+      {
+         const auto te = GetPointerS<const ternary_node>(node);
+         const auto true_range = canonical_operand(te->op1);
+         return true_range.bounded ? unionRange(true_range, canonical_operand(te->op2)) : ValueRange{};
+      }
+      if(kind == add_node_K || kind == sub_node_K || kind == mul_node_K)
+      {
+         const auto be = GetPointerS<const binary_node>(node);
+         const auto x = computeIntegerRange(be->op0, budget);
+         if(!x.bounded)
+         {
+            return {};
+         }
+         const auto y = computeIntegerRange(be->op1, budget);
+         if(!y.bounded)
+         {
+            return {};
+         }
+         if(kind == add_node_K)
+         {
+            return ValueRange::Of(x.lo + y.lo, x.hi + y.hi);
+         }
+         if(kind == sub_node_K)
+         {
+            return ValueRange::Of(x.lo - y.hi, x.hi - y.lo);
+         }
+         const std::array<integer_cst_t, 4> products = {x.lo * y.lo, x.lo * y.hi, x.hi * y.lo, x.hi * y.hi};
+         return ValueRange::Of(*std::min_element(products.begin(), products.end()),
+                               *std::max_element(products.begin(), products.end()));
+      }
+      if(kind == min_node_K || kind == max_node_K)
+      {
+         const auto be = GetPointerS<const binary_node>(node);
+         const auto x = canonical_operand(be->op0);
+         const auto y = canonical_operand(be->op1);
+         if(!x.bounded || !y.bounded)
+         {
+            return {};
+         }
+         return kind == min_node_K ? ValueRange::Of(std::min(x.lo, y.lo), std::min(x.hi, y.hi)) :
+                                     ValueRange::Of(std::max(x.lo, y.lo), std::max(x.hi, y.hi));
+      }
+      if(kind == shl_node_K || kind == shr_node_K)
+      {
+         const auto be = GetPointerS<const binary_node>(node);
+         integer_cst_t amount;
+         if(!constant_value(be->op1, amount) || amount < 0 || amount >= 64)
+         {
+            return {};
+         }
+         if(kind == shl_node_K)
+         {
+            const auto x = computeIntegerRange(be->op0, budget);
+            if(!x.bounded)
+            {
+               return {};
+            }
+            const auto factor = integer_cst_t(1) << amount;
+            return ValueRange::Of(x.lo * factor, x.hi * factor);
+         }
+         // Only nonnegative values, where logical and arithmetic shifts agree.
+         const auto x = canonical_operand(be->op0);
+         return x.bounded && x.lo >= 0 ? ValueRange::Of(x.lo >> amount, x.hi >> amount) : ValueRange{};
+      }
+      if(kind == and_node_K)
+      {
+         // The bitwise and of anything with a nonnegative value lies between 0 and that value.
+         const auto be = GetPointerS<const binary_node>(node);
+         const auto x = canonical_operand(be->op0);
+         const auto y = canonical_operand(be->op1);
+         const auto x_nonnegative = x.bounded && x.lo >= 0;
+         const auto y_nonnegative = y.bounded && y.lo >= 0;
+         if(x_nonnegative && y_nonnegative)
+         {
+            return ValueRange::Of(0, std::min(x.hi, y.hi));
+         }
+         if(x_nonnegative || y_nonnegative)
+         {
+            return ValueRange::Of(0, x_nonnegative ? x.hi : y.hi);
+         }
+         return {};
+      }
+      if(kind == irem_node_K)
+      {
+         const auto be = GetPointerS<const binary_node>(node);
+         integer_cst_t divisor;
+         if(!constant_value(be->op1, divisor) || divisor == 0)
+         {
+            return {};
+         }
+         const auto x = canonical_operand(be->op0);
+         if(!x.bounded || x.lo < 0)
+         {
+            return {};
+         }
+         return ValueRange::Of(0, std::min(x.hi, divisor.abs() - 1));
+      }
+      return {};
+   }
+
+   integer_cst_t gcdOf(integer_cst_t a, integer_cst_t b)
+   {
+      a = a.abs();
+      b = b.abs();
+      while(b != 0)
+      {
+         const auto r = a % b;
+         a = b;
+         b = r;
+      }
+      return a;
+   }
+
+   /// Step of an integer expression: the gcd of the differences between the values it can take (0 for a constant,
+   /// 1 when nothing is known).
+   integer_cst_t computeIntegerStep(const ir_nodeConstRef& node, unsigned& budget)
+   {
+      if(!budget)
+      {
+         return 1;
+      }
+      --budget;
+      const auto kind = node->get_kind();
+      if(kind == constant_int_val_node_K)
+      {
+         return 0;
+      }
+      if(kind == ssa_node_K)
+      {
+         const auto def_stmt = GetPointerS<const ssa_node>(node)->GetDefStmt();
+         if(def_stmt && def_stmt->get_kind() == assign_stmt_K)
+         {
+            return computeIntegerStep(GetPointerS<const assign_stmt>(def_stmt)->op1, budget);
+         }
+         return 1;
+      }
+      if(kind == nop_node_K)
+      {
+         return computeIntegerStep(GetPointerS<const unary_node>(node)->op, budget);
+      }
+      if(kind == add_node_K || kind == sub_node_K)
+      {
+         const auto be = GetPointerS<const binary_node>(node);
+         return gcdOf(computeIntegerStep(be->op0, budget), computeIntegerStep(be->op1, budget));
+      }
+      if(kind == mul_node_K || kind == shl_node_K)
+      {
+         const auto be = GetPointerS<const binary_node>(node);
+         const auto op1_constant = be->op1->get_kind() == constant_int_val_node_K;
+         const auto op0_constant = kind == mul_node_K && be->op0->get_kind() == constant_int_val_node_K;
+         if(!op1_constant && !op0_constant)
+         {
+            return 1;
+         }
+         const auto& constant_operand = op1_constant ? be->op1 : be->op0;
+         const auto& variable_operand = op1_constant ? be->op0 : be->op1;
+         const auto value =
+             ir_helper::GetConstValue(constant_operand, ir_helper::IsSignedIntegerType(constant_operand));
+         const auto variable_step = computeIntegerStep(variable_operand, budget);
+         if(kind == mul_node_K)
+         {
+            return variable_step * value.abs();
+         }
+         return value >= 0 && value < 64 ? variable_step * (integer_cst_t(1) << value) : integer_cst_t(1);
+      }
+      return 1;
+   }
+
+   /// Offsets a pointer can have from the address of a parameter: a range when it is bounded, and the gcd of the
+   /// differences between the possible offsets, which stays meaningful when the range is not bounded.
+   struct OffsetSet
+   {
+      ValueRange range;
+      integer_cst_t step = 0;
+
+      bool operator==(const OffsetSet& other) const
+      {
+         return range == other.range && step == other.step;
+      }
+   };
+
+   /// Byte extent reached by the memory accesses made through a pointer parameter, relative to the parameter address.
+   struct PointerAccessExtent
+   {
+      /// True when at least one access has a bounded offset.
+      bool has_bounded = false;
+      /// Lowest byte offset and one past the highest byte offset of the accesses with a bounded offset.
+      integer_cst_t begin = 0;
+      integer_cst_t end = 0;
+      /// First access whose offset could not be bounded, and the gcd of the steps of all such accesses.
+      ir_nodeConstRef unbounded_access;
+      integer_cst_t unbounded_step = 0;
+   };
+
+   /// Follow the pointer parameter param_ssa through casts, address arithmetic, phis, selects and calls to functions
+   /// with a body, and compute the range of bytes its loads and stores reach.
+   PointerAccessExtent computePointerAccessExtent(const ir_nodeRef& param_ssa, const application_managerConstRef& AppM)
+   {
+      PointerAccessExtent extent;
+      const auto TM = AppM->get_ir_manager();
+      // Union of the offsets each pointer can have; after a few changes (a pointer updated in a loop) the range is
+      // widened to unbounded, so the walk terminates.
+      constexpr unsigned max_updates = 8;
+      std::map<unsigned int, std::pair<OffsetSet, unsigned>> offsets;
+      std::deque<ir_nodeRef> worklist;
+      const auto propagate = [&](const ir_nodeRef& pointer, const OffsetSet& offset) {
+         if(pointer->get_kind() != ssa_node_K)
+         {
+            return;
+         }
+         auto it = offsets.find(pointer->index);
+         if(it == offsets.end())
+         {
+            offsets.emplace(pointer->index, std::make_pair(offset, 1U));
+            worklist.push_back(pointer);
+            return;
+         }
+         auto& [current, updates] = it->second;
+         OffsetSet merged;
+         merged.range = unionRange(current.range, offset.range);
+         merged.step = gcdOf(current.step, offset.step);
+         if(current.range.bounded && offset.range.bounded)
+         {
+            merged.step = gcdOf(merged.step, current.range.lo - offset.range.lo);
+         }
+         if(merged == current)
+         {
+            return;
+         }
+         if(++updates > max_updates)
+         {
+            merged.range = ValueRange{};
+         }
+         current = merged;
+         worklist.push_back(pointer);
+      };
+      const auto record = [&](const OffsetSet& offset, unsigned long long bits, const ir_nodeConstRef& stmt) {
+         if(!offset.range.bounded)
+         {
+            if(!extent.unbounded_access)
+            {
+               extent.unbounded_access = stmt;
+               extent.unbounded_step = offset.step;
+            }
+            else
+            {
+               extent.unbounded_step = gcdOf(extent.unbounded_step, offset.step);
+            }
+            return;
+         }
+         const auto access_end = offset.range.hi + integer_cst_t((bits + 7ULL) / 8ULL);
+         extent.begin = extent.has_bounded ? std::min(extent.begin, offset.range.lo) : offset.range.lo;
+         extent.end = extent.has_bounded ? std::max(extent.end, access_end) : access_end;
+         extent.has_bounded = true;
+      };
+      const auto follow_call = [&](const ir_nodeRef& fn, const std::vector<ir_nodeRef>& args, const ir_nodeRef& pointer,
+                                   const OffsetSet& offset) {
+         const auto callee = fn->get_kind() == addr_node_K ? GetPointerS<const addr_node>(fn)->op : fn;
+         if(callee->get_kind() != function_val_node_K)
+         {
+            return;
+         }
+         const auto call_fd = GetPointerS<const function_val_node>(callee);
+         if(!call_fd->body)
+         {
+            return;
+         }
+         for(size_t arg_index = 0; arg_index < args.size() && arg_index < call_fd->list_of_args.size(); ++arg_index)
+         {
+            if(args.at(arg_index)->index != pointer->index)
+            {
+               continue;
+            }
+            const auto callee_ssa_id = AppM->getSSAFromParm(call_fd->index, call_fd->list_of_args.at(arg_index)->index);
+            if(callee_ssa_id)
+            {
+               propagate(TM->GetIRNode(callee_ssa_id), offset);
+            }
+         }
+      };
+      OffsetSet origin;
+      origin.range = ValueRange::Of(0, 0);
+      propagate(param_ssa, origin);
+      while(!worklist.empty())
+      {
+         const auto pointer = worklist.front();
+         worklist.pop_front();
+         const auto offset = offsets.at(pointer->index).first;
+         for(const auto& use : GetPointerS<const ssa_node>(pointer)->CGetUseStmts())
+         {
+            const auto& use_stmt = use.first;
+            if(use_stmt->get_kind() == assign_stmt_K)
+            {
+               const auto ga = GetPointerS<const assign_stmt>(use_stmt);
+               if(ga->op0->get_kind() == mem_access_node_K &&
+                  GetPointerS<const mem_access_node>(ga->op0)->op->index == pointer->index)
+               {
+                  record(offset, ir_helper::Size(ir_helper::CGetType(ga->op1)), use_stmt);
+               }
+               else if(ga->op1->get_kind() == mem_access_node_K &&
+                       GetPointerS<const mem_access_node>(ga->op1)->op->index == pointer->index)
+               {
+                  record(offset, ir_helper::Size(ir_helper::CGetType(ga->op0)), use_stmt);
+               }
+               else if(ga->op1->get_kind() == call_node_K)
+               {
+                  const auto ce = GetPointerS<const call_node>(ga->op1);
+                  follow_call(ce->fn, ce->args, pointer, offset);
+               }
+               else if(ga->op0->get_kind() == ssa_node_K && ir_helper::IsPointerType(ga->op0))
+               {
+                  const auto op1_kind = ga->op1->get_kind();
+                  if(op1_kind == ssa_node_K || op1_kind == nop_node_K || op1_kind == bitcast_node_K ||
+                     op1_kind == select_node_K)
+                  {
+                     propagate(ga->op0, offset);
+                  }
+                  else if(op1_kind == gep_node_K)
+                  {
+                     const auto be = GetPointerS<const binary_node>(ga->op1);
+                     if(be->op0->index == pointer->index)
+                     {
+                        unsigned budget = 256;
+                        // Address arithmetic wraps: the offset is a signed value of its width.
+                        const auto offset_bits = integerBitsize(be->op1);
+                        const auto index_range = offset_bits ? wrapToWindow(computeIntegerRange(be->op1, budget),
+                                                                            offset_bits, signedWindowMin(offset_bits)) :
+                                                               ValueRange{};
+                        budget = 256;
+                        OffsetSet derived;
+                        // The step of a wrapping offset is a step modulo 2^offset_bits.
+                        auto index_step = computeIntegerStep(be->op1, budget);
+                        if(index_step != 0 && offset_bits)
+                        {
+                           index_step = gcdOf(index_step, integer_cst_t(1) << integer_cst_t(offset_bits));
+                        }
+                        derived.step = gcdOf(offset.step, index_step);
+                        if(index_range.bounded && offset.range.bounded)
+                        {
+                           derived.range =
+                               ValueRange::Of(offset.range.lo + index_range.lo, offset.range.hi + index_range.hi);
+                        }
+                        propagate(ga->op0, derived);
+                     }
+                  }
+               }
+            }
+            else if(use_stmt->get_kind() == call_stmt_K)
+            {
+               const auto gc = GetPointerS<const call_stmt>(use_stmt);
+               follow_call(gc->fn, gc->args, pointer, offset);
+            }
+            else if(use_stmt->get_kind() == phi_stmt_K)
+            {
+               const auto gp = GetPointerS<const phi_stmt>(use_stmt);
+               if(!gp->virtual_flag)
+               {
+                  propagate(gp->res, offset);
+               }
+            }
+         }
+      }
+      return extent;
+   }
+
+   /// True if type, or any field of it, is an array: a variable index can then stay inside one object.
+   bool hasArrayComponent(const ir_nodeConstRef& type)
+   {
+      if(ir_helper::IsArrayEquivType(type))
+      {
+         return true;
+      }
+      if(ir_helper::IsStructType(type))
+      {
+         const auto field_types = ir_helper::CGetFieldTypes(ir_helper::CGetType(type));
+         return std::any_of(field_types.begin(), field_types.end(),
+                            [](const ir_nodeConstRef& field_type) { return hasArrayComponent(field_type); });
+      }
+      return false;
    }
 
    bool hasRegularAggregateElementLayout(std::vector<std::pair<unsigned long long, unsigned long long>> element_ranges,
@@ -1245,6 +1796,21 @@ DesignFlowStep_Status InterfaceInfer::Exec()
                {
                   info.bitwidth = 8ULL * std::stoull(parm_attrs.at(FunctionArchitecture::parm_size_in_bytes));
                }
+               if(!unused_port &&
+                  (interface_type == "ptrdefault" || isScalarPointerProtocolWithoutReadback(interface_type)))
+               {
+                  const auto original_typename =
+                      parm_attrs.find(FunctionArchitecture::parm_original_typename) != parm_attrs.end() ?
+                          parm_attrs.at(FunctionArchitecture::parm_original_typename) :
+                          std::string();
+                  // A pointer or reference to an array (int (*)[N], int (&)[N]) declares the extent of the array.
+                  const auto extent_known = parm_attrs.find(FunctionArchitecture::parm_extent_known);
+                  const auto points_to_array = (extent_known != parm_attrs.end() && extent_known->second == "1") ||
+                                               original_typename.find(")[") != std::string::npos;
+                  checkPointerAccessExtent(arg_ssa, arg_type, arg_name, fsymbol, interface_type,
+                                           parm_attrs.at(FunctionArchitecture::parm_size_in_bytes), original_typename,
+                                           points_to_array);
+               }
 
                info.factor = std::max(
                    info.type == datatype::generic ?
@@ -1576,6 +2142,84 @@ DesignFlowStep_Status InterfaceInfer::Exec()
       return DesignFlowStep_Status::SUCCESS;
    }
    return DesignFlowStep_Status::UNCHANGED;
+}
+
+void InterfaceInfer::checkPointerAccessExtent(const ir_nodeRef& arg_ssa, const ir_nodeConstRef& arg_type,
+                                              const std::string& arg_name, const std::string& fsymbol,
+                                              const std::string& interface_type, std::string& size_in_bytes,
+                                              const std::string& type_name, bool points_to_array) const
+{
+   const auto declared_bytes = std::stoull(size_in_bytes);
+   if(!declared_bytes)
+   {
+      // Reported later: the size of a void* parameter cannot be inferred at all.
+      return;
+   }
+   const auto extent = computePointerAccessExtent(arg_ssa, AppM);
+   const auto ptd_type = ir_helper::CGetPointedType(arg_type);
+   const auto is_fixed_protocol = interface_type != "ptrdefault";
+   const auto interface_desc =
+       is_fixed_protocol ? "its '" + interface_type + "' interface" : std::string("the interface inferred for it");
+   const auto parameter_desc = "Parameter '" + arg_name + "' of function '" + fsymbol + "'";
+   const auto source_type = type_name.empty() ? ir_helper::PrintType(arg_type) : type_name;
+   const auto size_desc = "its type '" + source_type + "' gives it a size of " + STR(declared_bytes) + " bytes";
+   const auto element_type = source_type.size() > 1 && (source_type.back() == '*' || source_type.back() == '&') ?
+                                 source_type.substr(0, source_type.size() - 1) :
+                                 ir_helper::PrintType(ptd_type);
+   const auto array_fix = "declare the parameter as an array with the number of elements the function accesses (for "
+                          "example '" +
+                          element_type + " " + arg_name + "[N]')";
+   const auto address_fix =
+       "give the parameter an interface with addresses, such as '#pragma HLS interface port=" + arg_name +
+       " mode=m_axi offset=direct', and set its co-simulation size with m_param_alloc or "
+       "--tb-param-size";
+   if(extent.has_bounded && extent.begin < 0)
+   {
+      THROW_ERROR_USAGE(parameter_desc + " is accessed before its first byte, at offset " + STR(extent.begin) +
+                        ". To fix it, " + array_fix + " and index it from 0.");
+   }
+   if(extent.unbounded_access)
+   {
+      const auto access_stmt = GetPointerS<const node_stmt>(extent.unbounded_access);
+      const auto access_loc = access_stmt->line_number ?
+                                  " at " + access_stmt->include_name + ":" + STR(access_stmt->line_number) :
+                                  " (IR statement '" + extent.unbounded_access->ToString() + "')";
+      const auto access_desc = parameter_desc + " is accessed with a variable index whose range bambu cannot bound" +
+                               access_loc + ", but " + size_desc + ", and " + interface_desc +
+                               " covers only these bytes.";
+      const auto fix_desc = " To fix it, " + array_fix + ", or bound the index with a mask (for example 'i & (N - 1)'" +
+                            "), or " + address_fix + ".";
+      // A variable index can stay inside one object only if the object contains an array and the index does not
+      // step over whole objects. The array a parameter is declared to point to is indexed this way by design.
+      const auto steps_over_objects =
+          extent.unbounded_step != 0 && extent.unbounded_step % integer_cst_t(declared_bytes) == 0;
+      if(is_fixed_protocol || steps_over_objects || (!points_to_array && !hasArrayComponent(ptd_type)))
+      {
+         THROW_ERROR_USAGE(access_desc + fix_desc);
+      }
+      if(!points_to_array)
+      {
+         THROW_WARNING(access_desc + " An access beyond the first element would not reach the right data." + fix_desc);
+      }
+   }
+   if(extent.has_bounded && extent.end > declared_bytes)
+   {
+      const auto needed_bytes = static_cast<unsigned long long>(extent.end);
+      if(is_fixed_protocol)
+      {
+         THROW_ERROR_USAGE(parameter_desc + " is accessed up to byte " + STR(needed_bytes) + ", but " + size_desc +
+                           ", and interface '" + interface_type +
+                           "' transfers only these bytes. To fix it, use an interface with addresses ('array', "
+                           "'bus' or 'm_axi'), or " +
+                           array_fix + ".");
+      }
+      const auto inferred_bytes = ((needed_bytes + declared_bytes - 1ULL) / declared_bytes) * declared_bytes;
+      INDENT_OUT_MEX(OUTPUT_LEVEL_MINIMUM, output_level,
+                     "---Parameter " + arg_name + " is accessed up to byte " + STR(needed_bytes) + ": size set to " +
+                         STR(inferred_bytes) + " bytes (" + STR(inferred_bytes / declared_bytes) + " x " +
+                         STR(declared_bytes) + " bytes)");
+      size_in_bytes = STR(inferred_bytes);
+   }
 }
 
 void InterfaceInfer::ChasePointerInterfaceRecurse(CustomOrderedSet<unsigned>& Visited, ir_nodeRef ssa_ref,

@@ -44,3 +44,10 @@ csroa_struct_elements.cpp --benchmark-name=csroa_struct_elements --top-fname=top
 csroa_argument_phi_select.cpp --benchmark-name=csroa_argument_phi_select --top-fname=top --generate-tb=BENCHMARKS_ROOT/csroa_argument_phi_select_tb.cpp
 BENCHMARK_ENV=MANTIS_EXPECT_LOOP_II=2 ../bambu_specific_test5/loop_pipeline_binding.cpp --generate-tb=BENCHMARKS_ROOT/../bambu_specific_test5/tb_loop_pipeline_binding.cpp --top-fname=lp_perfect_nest --benchmark-name=loop_pipeline_perfect_nest_merged
 BENCHMARK_ENV=MANTIS_EXPECT_FAILURE=1,MANTIS_EXPECT_FAILURE_REGEX=not.possible:.the.nested.loop..BB[0-9]*..has.the.same.request ../bambu_specific_test5/loop_pipeline_binding.cpp --generate-tb=BENCHMARKS_ROOT/../bambu_specific_test5/tb_loop_pipeline_binding.cpp --top-fname=lp_split_counter --benchmark-name=loop_pipeline_split_by_compiler_expected_failure
+infer_index_struct.c --benchmark-name=infer_index_struct --top-fname=top_struct --generate-tb=BENCHMARKS_ROOT/infer_index_struct_tb.c
+infer_index_int.c --benchmark-name=infer_index_int --top-fname=top_int --generate-tb=BENCHMARKS_ROOT/infer_index_int_tb.c
+infer_index_int_read.c --benchmark-name=infer_index_int_read --top-fname=top_int_read --generate-tb=BENCHMARKS_ROOT/infer_index_int_read_tb.c
+infer_index_int_offset.c --benchmark-name=infer_index_int_offset --top-fname=top_int_offset --generate-tb=BENCHMARKS_ROOT/infer_index_int_offset_tb.c
+infer_index_array_ref.cpp --benchmark-name=infer_index_array_ref --top-fname=top_array_ref --generate-tb=BENCHMARKS_ROOT/infer_index_array_ref_tb.cpp
+BENCHMARK_ENV=MANTIS_EXPECT_FAILURE=1,MANTIS_EXPECT_FAILURE_REGEX=accessed.with.a.variable.index.whose.range.bambu.cannot.bound infer_index_struct.c -DUNBOUNDED_INDEX --benchmark-name=infer_index_struct_unbounded_expected_failure --top-fname=top_struct --generate-tb=BENCHMARKS_ROOT/infer_index_struct_tb.c
+BENCHMARK_ENV=MANTIS_EXPECT_FAILURE=1,MANTIS_EXPECT_FAILURE_REGEX=accessed.with.a.variable.index.whose.range.bambu.cannot.bound infer_index_int.c -DUNBOUNDED_INDEX --benchmark-name=infer_index_int_unbounded_expected_failure --top-fname=top_int --generate-tb=BENCHMARKS_ROOT/infer_index_int_tb.c
