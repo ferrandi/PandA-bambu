@@ -270,6 +270,7 @@ double      sinh(double);
 float       sinhf(float);
 
 double      sqrt(double);
+long double sqrtl(long double);
 float       sqrtf(float);
 
 double      tan(double);

@@ -59,6 +59,7 @@ void CSimTestbenchCWriter::InternalWriteHeader()
    indented_output_stream->Append("#include <mdpi/mdpi_debug.h>\n\n");
    indented_output_stream->Append("#include <assert.h>\n");
    indented_output_stream->Append("#include <stdlib.h>\n");
+   indented_output_stream->Append("#include <string.h>\n");
 
    CWriter::InternalWriteHeader();
 }
@@ -124,8 +125,18 @@ void CSimTestbenchCWriter::InternalWriteFile()
          arg_decls += raw_typename + " " + arg_name + ";\n";
          const auto setup_interface =
              arg_interface == "default" && ir_helper::IsPointerType(arg) ? "ptr" : arg_interface;
-         arg_setup += "if_setup_" + setup_interface + "(" + std::to_string(if_idx) + ", " + arg_name + ", " +
-                      arg_bitsize + ");\n";
+         if(arg_interface == "default" && (raw_typename == "float" || raw_typename == "double"))
+         {
+            const auto raw_name = "__bambu_csim_raw_" + std::to_string(if_idx);
+            arg_setup += "unsigned long long " + raw_name + " = bambu_artificial_ParmMgr_Read(" +
+                         std::to_string(if_idx) + ", " + arg_bitsize + ", NULL);\n";
+            arg_setup += "memcpy(&" + arg_name + ", &" + raw_name + ", sizeof(" + arg_name + "));\n";
+         }
+         else
+         {
+            arg_setup += "if_setup_" + setup_interface + "(" + std::to_string(if_idx) + ", " + arg_name + ", " +
+                         arg_bitsize + ");\n";
+         }
          if(if_idx > 0)
          {
             dut_call += ", ";
