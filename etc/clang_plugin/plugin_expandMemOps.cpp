@@ -825,7 +825,8 @@ namespace llvm
 #endif
          const auto SrcOpAlign = std::max(OpAlign, static_cast<unsigned>(llvm::MinAlign(src_align, LoopOpSize)));
          const auto DstOpAlign = std::max(OpAlign, static_cast<unsigned>(llvm::MinAlign(dst_align, LoopOpSize)));
-         if((NoLoop && LoopEndCount <= NOLOOP_THRESHOLD) ||
+         // One element needs no loop
+         if(LoopEndCount == 1 || (NoLoop && LoopEndCount <= NOLOOP_THRESHOLD) ||
             (do_unrolling && !src_volatile && !dst_volatile && (srcIsAlloca || srcGlobal) &&
              !llvm::isa<llvm::Constant>(dst_base) && PeelCandidate))
          {
@@ -873,14 +874,29 @@ namespace llvm
             auto* SrcGEP = LoopBuilder.CreateInBoundsGEP(LoopOpType, src_addr, LoopIndex);
             auto* Load = createAlignedLoadLocal(LoopBuilder, LoopOpType, SrcGEP, SrcOpAlign, src_volatile);
             auto* DstGEP = LoopBuilder.CreateInBoundsGEP(LoopOpType, dst_addr, LoopIndex);
-            createAlignedStoreLocal(LoopBuilder, Load, DstGEP, DstOpAlign, dst_volatile);
+            auto* Store = createAlignedStoreLocal(LoopBuilder, Load, DstGEP, DstOpAlign, dst_volatile);
+            llvm::MDNode* Copy = nullptr;
+            if(!src_volatile && !dst_volatile)
+            {
+               // The two sides of a memcpy are either disjoint or the same object, so an element never depends on the
+               // ones before it. This is not what alias.scope and noalias say: they would exclude the same object,
+               // and LLVM may then remove a store that is needed. Only the serializer of the bambu IR reads this. The
+               // branch has the mark too: it is there only as long as this loop is.
+               Copy = llvm::MDNode::getDistinct(Ctx, llvm::ArrayRef<llvm::Metadata*>());
+               Load->setMetadata(MEMCPY_LOOP_METADATA, Copy);
+               Store->setMetadata(MEMCPY_LOOP_METADATA, Copy);
+            }
 
             auto* NewIndex = LoopBuilder.CreateAdd(LoopIndex, llvm::ConstantInt::get(TypeOfCopyLen, 1U));
             LoopIndex->addIncoming(NewIndex, LoopBB);
 
             // Create the loop branch condition.
             llvm::Constant* LoopEndCI = llvm::ConstantInt::get(TypeOfCopyLen, LoopEndCount);
-            LoopBuilder.CreateCondBr(LoopBuilder.CreateICmpULT(NewIndex, LoopEndCI), LoopBB, PostLoopBB);
+            auto* Branch = LoopBuilder.CreateCondBr(LoopBuilder.CreateICmpULT(NewIndex, LoopEndCI), LoopBB, PostLoopBB);
+            if(Copy)
+            {
+               Branch->setMetadata(MEMCPY_LOOP_METADATA, Copy);
+            }
          }
 
          if(RemainingBytes)

@@ -72,6 +72,9 @@
 #define IRC(code) ir_codes::code
 #define LOCAL_BUFFER_LEN 512
 
+/// Metadata on the load, on the store and on the branch of the loop that the expandMemOps plugin makes for a memcpy
+#define MEMCPY_LOOP_METADATA "bambu.memcpy"
+
 namespace llvm
 {
    class AllocaInst;
@@ -637,12 +640,13 @@ namespace llvm
       /// Walks the MemorySSA reaching-def chain of MA. originSeam, when set, is the
       /// ac_channel seam call whose dependencies are being serialized (kept through
       /// the whole recursion); funcAA is the alias analysis reused for the
-      /// seam-vs-seam ordering checks (nullptr disables them).
+      /// seam-vs-seam ordering checks (nullptr disables them). copyLoad, when set, is
+      /// the load of the loop of a memcpy: it does not depend on the store of that loop.
       void serialize_ir_aliased_reaching_defs(llvm::MemoryAccess* MA, llvm::MemorySSA& MSSA,
                                               std::set<llvm::MemoryAccess*>& visited,
                                               const llvm::Function* currentFunction, bool isMemDefVal,
                                               const llvm::MemoryLocation* Loc, llvm::CallInst* originSeam,
-                                              llvm::AAResults* funcAA);
+                                              llvm::AAResults* funcAA, const llvm::LoadInst* copyLoad = nullptr);
       /// True when the edge from the origin ac_channel seam call to the defMemAcc def
       /// can be dropped: the def is another recognized seam call and the alias
       /// analysis proves that the two calls may not mod/ref any common memory.
