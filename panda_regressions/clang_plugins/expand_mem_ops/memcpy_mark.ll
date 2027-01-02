@@ -56,10 +56,11 @@ entry:
 
 ; CASE: memcpy_one_element
 ; One element, here a byte of an integer, is copied without a loop, and has no mark: the accesses are in the loop of
-; the function, where a load can read what an earlier memcpy has written.
+; the function, where a load can read what an earlier memcpy has written. The copy is volatile because LLVM turns the
+; others of one element into a load and a store before the expansion.
 ; PASSES: expandMemOps,verify
-; EXPECT-BLOCK: copy load i8, ptr %{{[a-z0-9]+}}, align 4
-; EXPECT-BLOCK: copy store i8 %{{[0-9]+}}, ptr %{{[a-z0-9]+}}, align 4
+; EXPECT-BLOCK: copy load volatile i8, ptr %{{[a-z0-9]+}}
+; EXPECT-BLOCK: copy store volatile i8 %{{[0-9]+}}, ptr %{{[a-z0-9]+}}
 ; EXPECT-BLOCK: copy br i1 %c, label %copy, label %end
 ; EXPECT-IMPLICIT-NOT: call void
 ; EXPECT-IMPLICIT-NOT: !bambu.memcpy
@@ -76,7 +77,7 @@ copy:
   %kd = add i32 %k, %d
   %s = getelementptr inbounds [40 x i32], ptr @x, i32 0, i32 %k
   %t = getelementptr inbounds [40 x i32], ptr @x, i32 0, i32 %kd
-  call void @llvm.memcpy.p0.p0.i32(ptr align 4 %t, ptr align 4 %s, i32 1, i1 false)
+  call void @llvm.memcpy.p0.p0.i32(ptr align 4 %t, ptr align 4 %s, i32 1, i1 true)
   %k1 = add nuw i32 %k, 1
   %c = icmp ult i32 %k1, %n
   br i1 %c, label %copy, label %end

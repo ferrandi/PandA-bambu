@@ -3682,13 +3682,13 @@ namespace llvm
    /// memcpy. The two sides of a memcpy are either disjoint or the same object, so an iteration never reads what an
    /// earlier one has written. In an outer loop an execution of the loop can read what the one before has written: the
    /// controller starts it only when the stores of the other are finished. So the block must still be that loop:
-   /// - its branch must have the mark: LLVM can unroll the loop, or remove it when it has one iteration, and leave its
+   /// - its branch has the mark: LLVM can unroll the loop, or remove it when it has one iteration, and leave its
    ///   accesses in an outer loop, where the load can read what an earlier memcpy has written;
-   /// - no other access must have the mark: inlining and unrolling give copies of the loop the same mark, and the
-   /// copies
-   ///   stay ordered;
-   /// - it must not leave at the first iteration, otherwise bambu would remove the loop, with the same result.
-   /// The value must have no other use, otherwise the store could look dead when only such a read needs it.
+   /// - no other access has the mark: inlining and unrolling give copies of the loop the same mark;
+   /// - it does not leave at the first iteration, otherwise bambu would remove the loop, with the same result. The
+   ///   plugin makes loops with a constant number of iterations, at least two: a condition that is not known is not
+   ///   the one of a loop with one iteration.
+   /// The value has no other use, otherwise the store could look dead when only such a read needs it.
    static bool isStoreOfSameMemcpyLoop(const llvm::LoadInst* Load, const llvm::MemoryAccess* Def)
    {
       const auto Mark = Load->getMetadata(MEMCPY_LOOP_METADATA);
