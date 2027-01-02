@@ -1,0 +1,86 @@
+; Author: Fabrizio Ferrandi <fabrizio.ferrandi@polimi.it>
+; ExpandMemOpsPass marks the load, the store and the branch of the loop that it makes for a memcpy of a constant length:
+; the serializer of the bambu IR does not order the elements of such a loop with each other. The two sides of a memmove
+; may overlap, so its loop has no mark; a volatile copy and a copy of a variable length have none either.
+target datalayout = "e-m:e-p:32:32-p270:32:32-p271:32:32-p272:64:64-f64:32:64-f80:32-n8:16:32-S128"
+target triple = "i386-pc-linux-gnu"
+
+; CASE: memcpy_loop
+; PASSES: expandMemOps,verify
+; EXPECT: load i8, ptr %{{[0-9]+}}, align 1, !bambu.memcpy !0
+; EXPECT: store i8 %{{[0-9]+}}, ptr %{{[0-9]+}}, align 1, !bambu.memcpy !0
+; EXPECT: br i1 %{{[0-9]+}}, label %load-store-loop, label %memcpy-split, !bambu.memcpy !0
+declare void @llvm.memcpy.p0.p0.i32(ptr nocapture, ptr nocapture readonly, i32, i1)
+
+define void @top(ptr %d, ptr %s) {
+entry:
+  call void @llvm.memcpy.p0.p0.i32(ptr %d, ptr %s, i32 100, i1 false)
+  ret void
+}
+
+; CASE: memmove_loop
+; PASSES: expandMemOps,verify
+; EXPECT-IMPLICIT-NOT: call void
+; EXPECT-IMPLICIT-NOT: !bambu.memcpy
+declare void @llvm.memmove.p0.p0.i32(ptr nocapture, ptr nocapture readonly, i32, i1)
+
+define void @top(ptr %d, ptr %s) {
+entry:
+  call void @llvm.memmove.p0.p0.i32(ptr %d, ptr %s, i32 100, i1 false)
+  ret void
+}
+
+; CASE: memcpy_volatile
+; PASSES: expandMemOps,verify
+; EXPECT-IMPLICIT-NOT: call void
+; EXPECT-IMPLICIT-NOT: !bambu.memcpy
+declare void @llvm.memcpy.p0.p0.i32(ptr nocapture, ptr nocapture readonly, i32, i1)
+
+define void @top(ptr %d, ptr %s) {
+entry:
+  call void @llvm.memcpy.p0.p0.i32(ptr %d, ptr %s, i32 100, i1 true)
+  ret void
+}
+
+; CASE: memcpy_variable
+; PASSES: expandMemOps,verify
+; EXPECT-IMPLICIT-NOT: call void
+; EXPECT-IMPLICIT-NOT: !bambu.memcpy
+declare void @llvm.memcpy.p0.p0.i32(ptr nocapture, ptr nocapture readonly, i32, i1)
+
+define void @top(ptr %d, ptr %s, i32 %n) {
+entry:
+  call void @llvm.memcpy.p0.p0.i32(ptr %d, ptr %s, i32 %n, i1 false)
+  ret void
+}
+
+; CASE: memcpy_one_element
+; One element, here a byte of an integer, is copied without a loop, and has no mark: the accesses are in the loop of
+; the function, where a load can read what an earlier memcpy has written.
+; PASSES: expandMemOps,verify
+; EXPECT-BLOCK: copy load i8, ptr %{{[a-z0-9]+}}, align 4
+; EXPECT-BLOCK: copy store i8 %{{[0-9]+}}, ptr %{{[a-z0-9]+}}, align 4
+; EXPECT-BLOCK: copy br i1 %c, label %copy, label %end
+; EXPECT-IMPLICIT-NOT: call void
+; EXPECT-IMPLICIT-NOT: !bambu.memcpy
+@x = internal global [40 x i32] zeroinitializer, align 4
+
+declare void @llvm.memcpy.p0.p0.i32(ptr nocapture, ptr nocapture readonly, i32, i1)
+
+define void @top(i32 %d, i32 %n) {
+entry:
+  br label %copy
+
+copy:
+  %k = phi i32 [ 0, %entry ], [ %k1, %copy ]
+  %kd = add i32 %k, %d
+  %s = getelementptr inbounds [40 x i32], ptr @x, i32 0, i32 %k
+  %t = getelementptr inbounds [40 x i32], ptr @x, i32 0, i32 %kd
+  call void @llvm.memcpy.p0.p0.i32(ptr align 4 %t, ptr align 4 %s, i32 1, i1 false)
+  %k1 = add nuw i32 %k, 1
+  %c = icmp ult i32 %k1, %n
+  br i1 %c, label %copy, label %end
+
+end:
+  ret void
+}

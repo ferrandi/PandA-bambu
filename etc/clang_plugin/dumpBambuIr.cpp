@@ -3626,12 +3626,69 @@ namespace llvm
       }
    }
 
+   /// The value of V in the first iteration of the single-block loop BB, or nullptr when it is not known to be a
+   /// constant.
+   static llvm::Constant* getFirstIterationValue(llvm::Value* V, const llvm::BasicBlock* BB, const llvm::DataLayout& DL,
+                                                 unsigned Depth = 4)
+   {
+      if(const auto C = llvm::dyn_cast<llvm::Constant>(V))
+      {
+         return C;
+      }
+      const auto I = llvm::dyn_cast<llvm::Instruction>(V);
+      if(!I || I->getParent() != BB || Depth == 0)
+      {
+         return nullptr;
+      }
+      if(const auto Phi = llvm::dyn_cast<llvm::PHINode>(I))
+      {
+         llvm::Constant* First = nullptr;
+         for(unsigned i = 0; i < Phi->getNumIncomingValues(); ++i)
+         {
+            if(Phi->getIncomingBlock(i) != BB)
+            {
+               const auto C = llvm::dyn_cast<llvm::Constant>(Phi->getIncomingValue(i));
+               if(!C || (First && First != C))
+               {
+                  return nullptr;
+               }
+               First = C;
+            }
+         }
+         return First;
+      }
+      if(!llvm::isa<llvm::CmpInst>(I) && !llvm::isa<llvm::BinaryOperator>(I) && !llvm::isa<llvm::CastInst>(I))
+      {
+         return nullptr;
+      }
+      llvm::SmallVector<llvm::Constant*, 2> Ops;
+      for(const auto& Op : I->operands())
+      {
+         const auto C = getFirstIterationValue(Op.get(), BB, DL, Depth - 1);
+         if(!C)
+         {
+            return nullptr;
+         }
+         Ops.push_back(C);
+      }
+      if(const auto Cmp = llvm::dyn_cast<llvm::CmpInst>(I))
+      {
+         return llvm::ConstantFoldCompareInstOperands(Cmp->getPredicate(), Ops[0], Ops[1], DL);
+      }
+      return llvm::ConstantFoldInstOperands(I, Ops, DL);
+   }
+
    /// True when Def is the store, and Load the load, of the single-block loop that the expandMemOps plugin made for a
    /// memcpy. The two sides of a memcpy are either disjoint or the same object, so an iteration never reads what an
-   /// earlier one has written. The block is checked because inlining and unrolling give copies of the loop the same
-   /// mark: two copies are in different blocks, and stay ordered. In an outer loop an execution of the loop can read
-   /// what the one before has written: the controller starts it only when the stores of the other are finished. The
-   /// value must have no other use, otherwise the store could look dead when only such a read needs it.
+   /// earlier one has written. In an outer loop an execution of the loop can read what the one before has written: the
+   /// controller starts it only when the stores of the other are finished. So the block must still be that loop:
+   /// - its branch must have the mark: LLVM can unroll the loop, or remove it when it has one iteration, and leave its
+   ///   accesses in an outer loop, where the load can read what an earlier memcpy has written;
+   /// - no other access must have the mark: inlining and unrolling give copies of the loop the same mark, and the
+   /// copies
+   ///   stay ordered;
+   /// - it must not leave at the first iteration, otherwise bambu would remove the loop, with the same result.
+   /// The value must have no other use, otherwise the store could look dead when only such a read needs it.
    static bool isStoreOfSameMemcpyLoop(const llvm::LoadInst* Load, const llvm::MemoryAccess* Def)
    {
       const auto Mark = Load->getMetadata(MEMCPY_LOOP_METADATA);
@@ -3643,10 +3700,22 @@ namespace llvm
          return false;
       }
       const auto BB = Load->getParent();
+      const auto Branch = llvm::dyn_cast<llvm::BranchInst>(BB->getTerminator());
+      if(!Branch || !Branch->isConditional() || Branch->getMetadata(MEMCPY_LOOP_METADATA) != Mark ||
+         (Branch->getSuccessor(0) != BB && Branch->getSuccessor(1) != BB))
+      {
+         return false;
+      }
       const auto Marked = std::count_if(BB->begin(), BB->end(), [&](const llvm::Instruction& I) {
          return I.getMetadata(MEMCPY_LOOP_METADATA) == Mark;
       });
-      return Marked == 2 && std::find(llvm::succ_begin(BB), llvm::succ_end(BB), BB) != llvm::succ_end(BB);
+      if(Marked != 3)
+      {
+         return false;
+      }
+      const auto First = llvm::dyn_cast_or_null<llvm::ConstantInt>(
+          getFirstIterationValue(Branch->getCondition(), BB, BB->getModule()->getDataLayout()));
+      return !First || Branch->getSuccessor(First->isZero() ? 1 : 0) == BB;
    }
 
    void DumpBambuIR::serialize_ir_aliased_reaching_defs(llvm::MemoryAccess* MA, llvm::MemorySSA& MSSA,

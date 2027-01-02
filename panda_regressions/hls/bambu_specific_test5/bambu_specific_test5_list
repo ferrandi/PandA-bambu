@@ -213,6 +213,10 @@ BENCHMARK_ENV="MANTIS_POST_CHECK=python3 -B 'BENCHMARKS_ROOT/check_max_states.py
 BENCHMARK_ENV="MANTIS_POST_CHECK=python3 -B 'BENCHMARKS_ROOT/check_max_states.py' lp_mem_table.v 40" loop_pipeline_memset.cpp --generate-tb=BENCHMARKS_ROOT/tb_loop_pipeline_memset.cpp --top-fname=lp_mem_table --extra-cc-options=-DLP_MEM_TABLE --benchmark-name=loop_pipeline_memset_table
 BENCHMARK_ENV=MANTIS_EXPECT_LOOP_II=2 loop_pipeline_memcpy.cpp --generate-tb=BENCHMARKS_ROOT/tb_loop_pipeline_memcpy.cpp --top-fname=lp_cpy_same --benchmark-name=loop_pipeline_memcpy_same
 BENCHMARK_ENV=MANTIS_EXPECT_LOOP_II=1 loop_pipeline_memcpy.cpp --generate-tb=BENCHMARKS_ROOT/tb_loop_pipeline_memcpy.cpp --top-fname=lp_cpy_chain --extra-cc-options=-DLP_CPY_CHAIN --benchmark-name=loop_pipeline_memcpy_chain
+loop_pipeline_memcpy_unrolled.cpp BENCHMARKS_ROOT/loop_pipeline_memcpy_unrolled_b.cpp --generate-tb=BENCHMARKS_ROOT/tb_loop_pipeline_memcpy_unrolled.cpp --top-fname=lp_cpy_unrolled --benchmark-name=loop_pipeline_memcpy_unrolled
+memcpy_mark_outer_loop.ll --benchmark-name=memcpy_marked_accesses --top-fname=memcpy_marked_accesses --generate-tb="a=10,d=1,n=30"
+memcpy_mark_outer_loop.ll --benchmark-name=memcpy_one_element --top-fname=memcpy_one_element --generate-tb="a=10,d=1,n=30"
+memcpy_mark_outer_loop.ll --benchmark-name=memcpy_one_iteration --top-fname=memcpy_one_iteration --generate-tb="a=10,d=1,n=30"
 BENCHMARK_ENV="MANTIS_POST_CHECK=python3 -B 'BENCHMARKS_ROOT/../bambu_specific_test7/check_sds_arrays.py' 4" ../bambu_specific_test7/memset_element_stores.cpp --benchmark-name=memset_element_stores --top-fname=top --generate-tb=BENCHMARKS_ROOT/../bambu_specific_test7/memset_element_stores_tb.cpp
 BENCHMARK_ENV=MANTIS_EXPECT_LOOP_II=1 loop_pipeline_inner_exit.c --top-fname=lp_inner_exit --generate-tb=BENCHMARKS_ROOT/loop_pipeline_inner_exit.c --benchmark-name=loop_pipeline_inner_exit
 BENCHMARK_ENV=MANTIS_EXPECT_LOOP_II=1 loop_pipeline_inner_exit.c --top-fname=lp_inner_exit --generate-tb=BENCHMARKS_ROOT/loop_pipeline_inner_exit.c -DLP_INNER_EXIT_PIPELINE --benchmark-name=loop_pipeline_inner_exit_pragma

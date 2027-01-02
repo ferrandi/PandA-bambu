@@ -72,7 +72,7 @@
 #define IRC(code) ir_codes::code
 #define LOCAL_BUFFER_LEN 512
 
-/// Metadata on the load and on the store of the loop that the expandMemOps plugin makes for a memcpy
+/// Metadata on the load, on the store and on the branch of the loop that the expandMemOps plugin makes for a memcpy
 #define MEMCPY_LOOP_METADATA "bambu.memcpy"
 
 namespace llvm
