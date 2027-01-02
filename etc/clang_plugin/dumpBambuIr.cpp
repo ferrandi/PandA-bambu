@@ -3622,15 +3622,38 @@ namespace llvm
       {
          const auto Loc = llvm::MemoryLocation::get(inst);
          serialize_ir_aliased_reaching_defs(startingMA, MSSA, visited, inst->getFunction(), isMemDefVal, &Loc, nullptr,
-                                            nullptr);
+                                            nullptr, llvm::dyn_cast<llvm::LoadInst>(inst));
       }
+   }
+
+   /// True when Def is the store, and Load the load, of the single-block loop that the expandMemOps plugin made for a
+   /// memcpy. The two sides of a memcpy are either disjoint or the same object, so an iteration never reads what an
+   /// earlier one has written. The block is checked because inlining and unrolling give copies of the loop the same
+   /// mark: two copies are in different blocks, and stay ordered. In an outer loop an execution of the loop can read
+   /// what the one before has written: the controller starts it only when the stores of the other are finished. The
+   /// value must have no other use, otherwise the store could look dead when only such a read needs it.
+   static bool isStoreOfSameMemcpyLoop(const llvm::LoadInst* Load, const llvm::MemoryAccess* Def)
+   {
+      const auto Mark = Load->getMetadata(MEMCPY_LOOP_METADATA);
+      const auto DefInst = llvm::dyn_cast<llvm::MemoryUseOrDef>(Def);
+      const auto Store = DefInst ? llvm::dyn_cast_or_null<llvm::StoreInst>(DefInst->getMemoryInst()) : nullptr;
+      if(!Mark || !Store || Store->getMetadata(MEMCPY_LOOP_METADATA) != Mark ||
+         Store->getParent() != Load->getParent() || Store->getValueOperand() != Load || !Load->hasOneUse())
+      {
+         return false;
+      }
+      const auto BB = Load->getParent();
+      const auto Marked = std::count_if(BB->begin(), BB->end(), [&](const llvm::Instruction& I) {
+         return I.getMetadata(MEMCPY_LOOP_METADATA) == Mark;
+      });
+      return Marked == 2 && std::find(llvm::succ_begin(BB), llvm::succ_end(BB), BB) != llvm::succ_end(BB);
    }
 
    void DumpBambuIR::serialize_ir_aliased_reaching_defs(llvm::MemoryAccess* MA, llvm::MemorySSA& MSSA,
                                                         std::set<llvm::MemoryAccess*>& visited,
                                                         const llvm::Function* currentFunction, bool isMemDefVal,
                                                         const llvm::MemoryLocation* Loc, llvm::CallInst* originSeam,
-                                                        llvm::AAResults* funcAA)
+                                                        llvm::AAResults* funcAA, const llvm::LoadInst* copyLoad)
    {
       if(MSSA.isLiveOnEntryDef(MA))
       {
@@ -3660,7 +3683,8 @@ namespace llvm
          /// each other. The edge is then not serialized, but the visit continues: an
          /// earlier def of the same channel is still reachable through this one,
          /// including across a MemoryPhi.
-         bool excluded = (originSeam && funcAA != nullptr) && seamOrderingExcluded(defMemAcc, originSeam, *funcAA);
+         bool excluded = ((originSeam && funcAA != nullptr) && seamOrderingExcluded(defMemAcc, originSeam, *funcAA)) ||
+                         (copyLoad && isStoreOfSameMemcpyLoop(copyLoad, defMemAcc));
          if(!excluded)
          {
             bool isDefault = false;
@@ -3676,7 +3700,7 @@ namespace llvm
             }
          }
          serialize_ir_aliased_reaching_defs(defMemAcc, MSSA, visited, currentFunction, isMemDefVal, Loc, originSeam,
-                                            funcAA);
+                                            funcAA, copyLoad);
       };
 
       if(defMA->getValueID() == llvm::Value::MemoryDefVal)
@@ -3720,7 +3744,7 @@ namespace llvm
                else
                {
                   serialize_ir_aliased_reaching_defs(val, MSSA, visited, currentFunction, isMemDefVal, Loc, originSeam,
-                                                     funcAA);
+                                                     funcAA, copyLoad);
                }
             }
          }

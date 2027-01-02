@@ -873,7 +873,16 @@ namespace llvm
             auto* SrcGEP = LoopBuilder.CreateInBoundsGEP(LoopOpType, src_addr, LoopIndex);
             auto* Load = createAlignedLoadLocal(LoopBuilder, LoopOpType, SrcGEP, SrcOpAlign, src_volatile);
             auto* DstGEP = LoopBuilder.CreateInBoundsGEP(LoopOpType, dst_addr, LoopIndex);
-            createAlignedStoreLocal(LoopBuilder, Load, DstGEP, DstOpAlign, dst_volatile);
+            auto* Store = createAlignedStoreLocal(LoopBuilder, Load, DstGEP, DstOpAlign, dst_volatile);
+            if(!src_volatile && !dst_volatile)
+            {
+               // The two sides of a memcpy are either disjoint or the same object, so an element never depends on the
+               // ones before it. This is not what alias.scope and noalias say: they would exclude the same object,
+               // and LLVM may then remove a store that is needed. Only the serializer of the bambu IR reads this.
+               auto* Copy = llvm::MDNode::getDistinct(Ctx, llvm::ArrayRef<llvm::Metadata*>());
+               Load->setMetadata(MEMCPY_LOOP_METADATA, Copy);
+               Store->setMetadata(MEMCPY_LOOP_METADATA, Copy);
+            }
 
             auto* NewIndex = LoopBuilder.CreateAdd(LoopIndex, llvm::ConstantInt::get(TypeOfCopyLen, 1U));
             LoopIndex->addIncoming(NewIndex, LoopBB);
