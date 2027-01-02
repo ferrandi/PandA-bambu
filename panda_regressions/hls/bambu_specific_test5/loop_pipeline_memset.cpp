@@ -1,6 +1,6 @@
 /* memset, memcpy and memmove are expanded after the loops of a pipelined function or loop are unrolled: they are
- * expanded without loops there. A structure is set and copied field by field, without a loop, also elsewhere. The
- * function is selected with --top-fname, and the testbench with --extra-cc-options=-DLP_MEM_<variant>. Testbench:
+ * expanded without loops there. A structure is set, and copied into another one, field by field, without a loop, also
+ * elsewhere. The function is selected with --top-fname, and the testbench with --extra-cc-options=-DLP_MEM_<variant>. Testbench:
  * tb_loop_pipeline_memset.cpp. */
 
 /* pipelined function: the array zeroed with = {0} is set by stores, not by a loop */
@@ -34,14 +34,37 @@ struct lp_mem_record
    char c[6];
 };
 
-/* a structure, zeroed and copied: field by field, no loop */
-extern "C" int lp_mem_struct(int x, struct lp_mem_record* out)
+static struct lp_mem_record lp_mem_last;
+
+/* a structure, zeroed and copied into another one: field by field, no loop */
+extern "C" int lp_mem_struct(int x)
 {
+   const int last = lp_mem_last.a + lp_mem_last.b + lp_mem_last.c[x & 3];
+   struct lp_mem_record s = {0};
+   s.c[x & 3] = x;
+   s.b = x;
+   lp_mem_last = s;
+   return last + s.c[(x + 1) & 3];
+}
+
+/* pipelined function: a structure copied through a pointer, whose accesses have one size, is copied byte by byte. It is
+ * a loop elsewhere, but not here */
+extern "C" int lp_mem_struct_pointer(int x, struct lp_mem_record* out)
+{
+#pragma HLS pipeline II = 24
    struct lp_mem_record s = {0};
    s.c[x & 3] = x;
    s.b = x;
    *out = s;
-   return s.a + s.c[(x + 1) & 3];
+   /* the multiplications make the function longer than the II */
+   unsigned r = s.c[(x + 1) & 3] + 3;
+   r = r * r + 1;
+   r = r * r + 2;
+   r = r * r + 3;
+   r = r * r + 4;
+   r = r * r + 5;
+   r = r * r + 6;
+   return r & 1023;
 }
 
 /* a structure copied into an element of a pointer argument: the interface takes accesses of one size, so it is not

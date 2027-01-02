@@ -9,7 +9,8 @@ struct lp_mem_record
    short b;
    char c[6];
 };
-extern "C" int lp_mem_struct(int x, struct lp_mem_record* out);
+extern "C" int lp_mem_struct(int x);
+extern "C" int lp_mem_struct_pointer(int x, struct lp_mem_record* out);
 extern "C" int lp_mem_interface(struct lp_mem_record out[4], int i, int x);
 extern "C" int lp_mem_move(int x, unsigned c);
 extern "C" int lp_mem_disabled(int n, unsigned c);
@@ -41,11 +42,13 @@ int main()
       sum += lp_mem_table(t, t * 7 + 1);
 #elif defined(LP_MEM_MOVE)
       sum += lp_mem_move(t * 37 - 5, t * 3 + 1);
-#else
+#elif defined(LP_MEM_STRUCT_POINTER)
       struct lp_mem_record r;
       std::memset(&r, 0x55, sizeof r);
-      sum += lp_mem_struct(t * 29 - 7, &r);
+      sum += lp_mem_struct_pointer(t * 29 - 7, &r);
       sum += r.a + r.b + r.c[0] + r.c[1] + r.c[2] + r.c[3] + r.c[4] + r.c[5];
+#else
+      sum += lp_mem_struct(t * 29 - 7);
 #endif
    }
    printf("sum=%d\n", sum);
