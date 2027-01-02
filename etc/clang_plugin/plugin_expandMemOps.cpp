@@ -645,10 +645,11 @@ namespace llvm
 
       /**
        * Expands a memcpy of a constant length. The bytes within one structure are copied field by field, without a
-       * loop. Arrays are copied element by element, when both sides are arrays of integers or floating point values
-       * of the same size; the copy from a whole local or global object is peeled when it has few elements, otherwise
-       * it is a loop. With NoLoop (the memcpy is in a pipelined function or loop, where every loop must be unrolled)
-       * it is peeled when it has at most NOLOOP_THRESHOLD elements. InLoop tells whether the memcpy is in a loop.
+       * loop, or byte by byte when the other side does not allow it. Arrays are copied element by element, when both
+       * sides are arrays of integers or floating point values of the same size; the copy from a whole local or global
+       * object is peeled when it has few elements, otherwise it is a loop. With NoLoop (the memcpy is in a pipelined
+       * function or loop, where every loop must be unrolled) it is peeled when it has at most NOLOOP_THRESHOLD
+       * elements. InLoop tells whether the memcpy is in a loop.
        */
       void createMemCpyLoopKnownSizeLocal(llvm::Instruction* InsertBefore, llvm::Value* src_addr, llvm::Value* dst_addr,
                                           llvm::ConstantInt* CopyLen, unsigned src_align, unsigned dst_align,
@@ -663,6 +664,7 @@ namespace llvm
             return;
          }
 
+         bool CopyBytes = false;
          if(!src_volatile && !dst_volatile && CopyLen->getValue().getActiveBits() <= 64)
          {
             const auto Len = CopyLen->getZExtValue();
@@ -682,14 +684,12 @@ namespace llvm
                Pieces = &DstPieces;
             }
             // The side of unknown type may be an interface, which takes aligned accesses of one size: fields of
-            // different sizes, or larger than the alignment of that side, are copied byte by byte, still without a
-            // loop.
-            llvm::SmallVector<MemPiece, 16> BytePieces;
+            // different sizes, or larger than the alignment of that side, are copied byte by byte.
             if(Pieces && ((SrcLayout == AccessedLayout::Unknown && !canAccessUnknown(*Pieces, src_align)) ||
                           (DstLayout == AccessedLayout::Unknown && !canAccessUnknown(*Pieces, dst_align))))
             {
-               getUniformPieces(Len, 1, BytePieces);
-               Pieces = Len <= FIELD_THRESHOLD ? &BytePieces : nullptr;
+               Pieces = nullptr;
+               CopyBytes = true;
             }
             if(Pieces)
             {
@@ -728,8 +728,10 @@ namespace llvm
 
          bool PeelCandidate = false;
          const auto TypeOfCopyLen = CopyLen->getType();
-         const auto LoopOpType = getMemcpyLoopLoweringTypeLocal(Ctx, CopyLen, src_align, dst_align, src_addr, dst_addr,
-                                                                DL, src_volatile || dst_volatile, PeelCandidate);
+         const auto LoopOpType =
+             CopyBytes ? static_cast<llvm::Type*>(llvm::Type::getInt8Ty(Ctx)) :
+                         getMemcpyLoopLoweringTypeLocal(Ctx, CopyLen, src_align, dst_align, src_addr, dst_addr, DL,
+                                                        src_volatile || dst_volatile, PeelCandidate);
 
          const auto LoopOpSize = getLoopOperandSizeInBytesLocal(LoopOpType);
          const auto LoopEndCount = CopyLen->getZExtValue() / LoopOpSize;
