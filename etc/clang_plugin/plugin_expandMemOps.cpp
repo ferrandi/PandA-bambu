@@ -555,6 +555,48 @@ namespace llvm
          return status == 0 && Names.count(Plain.substr(0, Plain.find('(')));
       }
 
+      /**
+       * Gives a mem* intrinsic a length as wide as the index of its pointers. The expansions compute the addresses with
+       * indices of the type of the length, which is unsigned, while a GEP extends its indices with the sign: with a
+       * length of type i8 the byte 128 would be the byte -128.
+       * @return the intrinsic, or the one that replaces it
+       */
+      static llvm::MemIntrinsic* widenLength(llvm::MemIntrinsic* MI, const llvm::DataLayout* DL)
+      {
+         const auto getIndexBits = [&](const llvm::Value* Addr) -> unsigned {
+#if PANDA_LLVM_CLANG_MAJOR >= 8
+            return DL->getIndexTypeSizeInBits(Addr->getType());
+#else
+            return DL->getPointerTypeSizeInBits(Addr->getType());
+#endif
+         };
+         auto IndexBits = getIndexBits(MI->getRawDest());
+         llvm::SmallVector<llvm::Type*, 3> Types;
+         Types.push_back(MI->getRawDest()->getType());
+         if(const auto Transfer = llvm::dyn_cast<llvm::MemTransferInst>(MI))
+         {
+            IndexBits = std::max(IndexBits, getIndexBits(Transfer->getRawSource()));
+            Types.push_back(Transfer->getRawSource()->getType());
+         }
+         const auto Length = MI->getLength();
+         if(Length->getType()->getIntegerBitWidth() >= IndexBits)
+         {
+            return MI;
+         }
+         llvm::IRBuilder<> Builder(MI);
+         const auto IndexTy = Builder.getIntNTy(IndexBits);
+         Types.push_back(IndexTy);
+         llvm::SmallVector<llvm::Value*, 5> Args(MI->arg_begin(), MI->arg_end());
+         // the length is the third argument of all of them
+         Args[2] = Builder.CreateZExt(Length, IndexTy);
+         const auto Wide =
+             Builder.CreateCall(llvm::Intrinsic::getDeclaration(MI->getModule(), MI->getIntrinsicID(), Types), Args);
+         Wide->setAttributes(MI->getAttributes());
+         Wide->copyMetadata(*MI);
+         MI->eraseFromParent();
+         return llvm::cast<llvm::MemIntrinsic>(Wide);
+      }
+
       /// Alignment of the destination of a memory intrinsic.
       unsigned getDestAlignLocal(llvm::MemIntrinsic* MI, const llvm::DataLayout* DL)
       {
@@ -1322,6 +1364,10 @@ namespace llvm
                      });
                   }
                }
+            }
+            for(auto& MemCall : MemCalls)
+            {
+               MemCall = widenLength(MemCall, DL);
             }
             // The mem* intrinsic calls in a pipelined function, or in a pipelined loop, are expanded without loops:
             // every loop there must be unrolled, and these loops are created after the unrolling. Decided before the
