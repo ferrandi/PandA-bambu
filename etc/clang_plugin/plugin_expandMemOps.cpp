@@ -480,8 +480,8 @@ namespace llvm
       }
 
       /// The functions pipelined as a whole: by #pragma HLS pipeline at function scope (architecture.xml) or by
-      /// --pipelining. AllPipelined is set by --pipelining=@ll.
-      void readPipelinedFunctions(std::set<std::string>& Names, bool& AllPipelined)
+      /// --pipelining. Options has only the names of --pipelining. AllPipelined is set by --pipelining=@ll.
+      void readPipelinedFunctions(std::set<std::string>& Names, std::set<std::string>& Options, bool& AllPipelined)
       {
          AllPipelined = false;
          if(!ExpandMemOpsOutdir.empty())
@@ -518,13 +518,17 @@ namespace llvm
             if(!Name.empty())
             {
                Names.insert(Name);
+               Options.insert(Name);
             }
             Begin = End + 1;
          }
       }
 
-      /// Whether F is pipelined as a whole; its name is looked up as it is and demangled without the parameters
-      static bool isPipelinedFunction(const llvm::Function& F, const std::set<std::string>& Names, bool AllPipelined)
+      /// Whether F is pipelined as a whole, as FunctionBehavior of bambu decides it: its name is looked up as it is and
+      /// demangled without the parameters, and a name given by --pipelining is also a prefix of the functions whose
+      /// name starts with __float
+      static bool isPipelinedFunction(const llvm::Function& F, const std::set<std::string>& Names,
+                                      const std::set<std::string>& Options, bool AllPipelined)
       {
          if(AllPipelined)
          {
@@ -532,6 +536,11 @@ namespace llvm
          }
          const auto Name = F.getName().str();
          if(Names.count(Name))
+         {
+            return true;
+         }
+         if(Name.find("__float") == 0 && std::any_of(Options.begin(), Options.end(),
+                                                     [&](const std::string& Option) { return Name.find(Option) == 0; }))
          {
             return true;
          }
@@ -1273,8 +1282,9 @@ namespace llvm
          auto DL = &M.getDataLayout();
          auto res = false;
          std::set<std::string> PipelinedFunctions;
+         std::set<std::string> PipeliningOptions;
          bool AllPipelined = false;
-         readPipelinedFunctions(PipelinedFunctions, AllPipelined);
+         readPipelinedFunctions(PipelinedFunctions, PipeliningOptions, AllPipelined);
          auto currFuncIterator = M.getFunctionList().begin();
          while(currFuncIterator != M.getFunctionList().end())
          {
@@ -1325,7 +1335,7 @@ namespace llvm
                // A function that keeps a loop, its own or the one of an intrinsic that cannot be expanded without it,
                // is not pipelined by bambu: its intrinsics are expanded as in any other function.
                const auto FunctionPipelined =
-                   isPipelinedFunction(F, PipelinedFunctions, AllPipelined) && LI.empty() &&
+                   isPipelinedFunction(F, PipelinedFunctions, PipeliningOptions, AllPipelined) && LI.empty() &&
                    std::none_of(MemCalls.begin(), MemCalls.end(),
                                 [&](llvm::MemIntrinsic* MemCall) { return alwaysNeedsLoop(MemCall, DL); });
                for(auto MemCall : MemCalls)
