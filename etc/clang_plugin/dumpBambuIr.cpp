@@ -4329,10 +4329,10 @@ namespace llvm
       queue_and_serialize_index("type", IR_TYPE_NODE(t));
    }
 
-   static void computeLoopLabels(std::map<const llvm::Loop*, unsigned>& loopLabes, llvm::Loop* curLoop,
+   static void computeLoopLabels(std::map<const llvm::BasicBlock*, unsigned>& loopLabes, llvm::Loop* curLoop,
                                  unsigned int& label)
    {
-      loopLabes[curLoop] = label;
+      loopLabes[curLoop->getHeader()] = label;
       label++;
       for(auto it = curLoop->begin(); it != curLoop->end(); ++it)
       {
@@ -4757,7 +4757,9 @@ namespace llvm
       const auto sl = reinterpret_cast<const statement_list_node*>(t);
       llvm::Function* currentFunction = const_cast<llvm::Function*>(sl->F);
       auto& LI = GetLI(*currentFunction);
-      std::map<const llvm::Loop*, unsigned> loopLabes;
+      /// Labels are keyed by loop header: with the legacy pass manager GetMSSA computes the loops again, so the Loop
+      /// objects seen here are no longer the ones found below
+      std::map<const llvm::BasicBlock*, unsigned> loopLabes;
       if(!LI.empty())
       {
          unsigned int label = 1;
@@ -4789,7 +4791,7 @@ namespace llvm
          else
          {
             Loop* L = LI.getLoopFor(&BB);
-            serialize_int("loop_id", loopLabes.find(L)->second);
+            serialize_int("loop_id", loopLabes.at(L->getHeader()));
             serialize_loop_metadata(L);
          }
          if(llvm::pred_begin(&BB) == llvm::pred_end(&BB))
